@@ -1,0 +1,270 @@
+"""执行编排器：把计划变成动作，处理反馈、失败恢复与中断。
+
+线程模型（阶段 D 审查结论 #2）：
+- 机器人线程独占 env.step（执行技能、安全取消动作、视频落盘）；
+- 对话/主线程只调用 pause/resume/cancel/patch_target 和读缓存快照；
+- 快照由机器人线程通过 step_listener 周期性刷入带锁缓存。
+
+失败恢复（审查结论 #3）：技能单次尝试，编排器按错误码恢复并输出叙事：
+  GRASP_MISSED  → 原步骤重试一次（播报"第一次抓取没有成功…"）
+  OBJECT_DROPPED→ 补一个 pick 再继续
+  VERIFY_FAILED → 按当前场景重新生成计划执行一次
+  其余          → 报告失败并请求用户协助
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Callable, Optional
+
+import sapien
+
+from lingxi.agent.planner import Plan, PlanStep, make_plan, patch_plan_target
+from lingxi.dialogue.resolver import describe
+from lingxi.skills.base import SkillErrorCode
+from lingxi.skills.core import CARRY_Z, LIFT_Z, SKILL_REGISTRY
+
+
+class RobotState(str, Enum):
+    IDLE = "idle"
+    EXECUTING = "executing"
+    PAUSED = "paused"
+    CANCELLING = "cancelling"
+
+
+@dataclass
+class ExecEvent:
+    kind: str          # plan_started/step_started/step_done/say/retry/replan/patched/
+    message: str = ""  # paused/resumed/plan_done/plan_failed/plan_cancelled/video_saved
+    data: dict = field(default_factory=dict)
+
+
+STEP_NARRATION = {
+    "pick": "正在抓取{obj}…",
+    "place_in": "正在把{obj}放入{tgt}…",
+    "verify": "正在验证结果…",
+}
+
+
+class Orchestrator:
+    def __init__(self, session, on_event: Optional[Callable[[ExecEvent], None]] = None,
+                 video_dir: Optional[Path] = None, log_path: Optional[Path] = None):
+        self.session = session
+        self.control = session.control
+        self.state = RobotState.IDLE
+        self.on_event = on_event or (lambda e: None)
+        self.video_dir = Path(video_dir) if video_dir else None
+        self._log_file = open(log_path, "a", encoding="utf-8") if log_path else None
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._patch_target: Optional[str] = None
+        self._task_count = 0
+        self._snapshot: list[dict] = session.world.snapshot()
+        self._snap_counter = 0
+        session.step_listeners.append(self._refresh_snapshot)
+
+    # ---------------- 快照（跨线程安全读） ----------------
+    def _refresh_snapshot(self):
+        self._snap_counter += 1
+        if self._snap_counter % 10 == 0:
+            snap = self.session.world.snapshot()
+            with self._lock:
+                self._snapshot = snap
+
+    def snapshot(self) -> list[dict]:
+        if self.state == RobotState.IDLE:
+            return self.session.world.snapshot()  # 空闲时主线程直读是安全的
+        with self._lock:
+            return self._snapshot
+
+    @property
+    def busy(self) -> bool:
+        return self.state != RobotState.IDLE
+
+    # ---------------- 对外控制接口（主线程调用） ----------------
+    def submit(self, plan: Plan) -> bool:
+        with self._lock:
+            if self.state != RobotState.IDLE:
+                return False
+            self.state = RobotState.EXECUTING
+        self.control.reset()
+        self._patch_target = None
+        self._thread = threading.Thread(target=self._run_plan, args=(plan,), daemon=True)
+        self._thread.start()
+        return True
+
+    def pause(self) -> bool:
+        if self.state != RobotState.EXECUTING:
+            return False
+        self.control.request_pause()
+        self.state = RobotState.PAUSED
+        self._emit("paused", "已在安全点暂停。")
+        return True
+
+    def resume(self) -> bool:
+        if self.state != RobotState.PAUSED:
+            return False
+        self.state = RobotState.EXECUTING
+        self.control.resume()
+        self._emit("resumed", "继续执行。")
+        return True
+
+    def cancel(self) -> bool:
+        if self.state not in (RobotState.EXECUTING, RobotState.PAUSED):
+            return False
+        self.state = RobotState.CANCELLING
+        self.control.request_cancel()
+        return True
+
+    def patch_target(self, new_target_id: str) -> bool:
+        """执行中改目标容器（局部修改，不整体重来）。"""
+        if self.state not in (RobotState.EXECUTING, RobotState.PAUSED):
+            return False
+        self._patch_target = new_target_id
+        # 若正在执行 place 段，打断当前技能（循环里识别为 patch 而非取消）
+        self.control.request_cancel()
+        if self.state == RobotState.PAUSED:
+            self.state = RobotState.EXECUTING
+        return True
+
+    def wait(self, timeout: Optional[float] = None):
+        if self._thread:
+            self._thread.join(timeout)
+
+    # ---------------- 机器人线程 ----------------
+    def _run_plan(self, plan: Plan):
+        self._task_count += 1
+        self._emit("plan_started", plan.explanation,
+                   {"steps": [s.skill for s in plan.steps]})
+        steps = deque(plan.steps)
+        retry_budget, replan_budget = 1, 1
+        outcome = "plan_failed"
+        outcome_msg = ""
+
+        while steps:
+            self._apply_patch_if_any(plan, steps)
+            step = steps[0]
+            self._emit("step_started", self._narrate(step), {"skill": step.skill})
+            kwargs = dict(step.args)
+            if step.skill == "pick":
+                kwargs["max_retries"] = 0  # 重试叙事由编排器负责
+            result = SKILL_REGISTRY[step.skill]["fn"](self.session, **kwargs)
+            self._log({"type": "skill_result", **result.to_dict()})
+
+            if result.success:
+                steps.popleft()
+                self._emit("step_done", result.message, {"skill": step.skill})
+                continue
+
+            if result.error_code == SkillErrorCode.CANCELLED:
+                if self._patch_target:
+                    self.control.reset()   # patch 引发的打断：清标志，循环顶部改目标重跑
+                    continue
+                self._safe_cancel(plan)
+                outcome, outcome_msg = "plan_cancelled", "任务已取消。"
+                break
+
+            # ---- 失败恢复 ----
+            code = result.error_code
+            if code == SkillErrorCode.GRASP_MISSED and retry_budget > 0:
+                retry_budget -= 1
+                self._emit("retry", "第一次抓取没有成功，我会调整接近位置并重试一次。")
+                continue
+            if code == SkillErrorCode.OBJECT_DROPPED and replan_budget > 0:
+                replan_budget -= 1
+                obj = step.args.get("object_id", plan.goal.object_id)
+                self._emit("replan", f"{describe(obj)}在移动过程中掉落了，我重新抓取。")
+                steps.appendleft(PlanStep("pick", {"object_id": obj}))
+                continue
+            if code == SkillErrorCode.VERIFY_FAILED and replan_budget > 0:
+                replan_budget -= 1
+                self._emit("replan", "结果不符合预期，我按当前场景重新规划再试一次。")
+                try:
+                    new_plan = make_plan(plan.goal, self.session.world.snapshot())
+                    steps = deque(new_plan.steps)
+                    continue
+                except Exception as e:  # noqa: BLE001
+                    outcome_msg = f"重新规划失败：{e}"
+                    break
+            outcome_msg = f"{result.message}。需要你的协助。"
+            break
+        else:
+            outcome, outcome_msg = "plan_done", self._done_message(plan)
+
+        self._flush_video()
+        with self._lock:
+            self.state = RobotState.IDLE
+        self._emit(outcome, outcome_msg)
+
+    def _apply_patch_if_any(self, plan: Plan, steps: deque):
+        if not self._patch_target:
+            return
+        new_target = self._patch_target
+        self._patch_target = None
+        remaining = patch_plan_target(plan, list(steps), new_target,
+                                      self.session.world.snapshot())
+        steps.clear()
+        steps.extend(remaining)
+        self._emit("patched", f"好的，改放到{describe(new_target)}。",
+                   {"new_target": new_target})
+
+    def _safe_cancel(self, plan: Plan):
+        """取消的安全语义：夹着物体则放回拾取原位，再回安全高度。"""
+        self.control.reset()
+        held = self.session.world.grasped_id()
+        try:
+            if held and plan.pickup_xy:
+                self._emit("say", f"我先把{describe(held)}放回原处。")
+                tcp_q = self.session.base_env.agent.tcp.pose.sp.q
+                x, y = plan.pickup_xy
+                self.session.move_to_pose(sapien.Pose([x, y, CARRY_Z], tcp_q))
+                self.session.move_to_pose(sapien.Pose([x, y, 0.06], tcp_q))
+                self.session.open_gripper()
+                self.session.move_to_pose(sapien.Pose([x, y, LIFT_Z], tcp_q))
+                self.session.settle(8)
+            else:
+                tcp = self.session.base_env.agent.tcp.pose.sp
+                self.session.move_to_pose(sapien.Pose([tcp.p[0], tcp.p[1], LIFT_Z], tcp.q))
+        except Exception as e:  # noqa: BLE001 - 安全动作失败不应吞掉取消流程
+            self._log({"type": "safe_cancel_error", "error": str(e)})
+
+    # ---------------- 输出 ----------------
+    def _narrate(self, step: PlanStep) -> str:
+        tpl = STEP_NARRATION.get(step.skill, step.skill)
+        return tpl.format(obj=describe(step.args.get("object_id", "")),
+                          tgt=describe(step.args.get("target_id", "")))
+
+    def _done_message(self, plan: Plan) -> str:
+        if plan.goal.target_id:
+            return f"{describe(plan.goal.object_id)}已经放入{describe(plan.goal.target_id)}，任务完成。"
+        return f"我已经拿起了{describe(plan.goal.object_id)}。"
+
+    def _flush_video(self):
+        if not self.video_dir:
+            self.session.frames = []
+            return
+        path = self.video_dir / f"task_{self._task_count:02d}.mp4"
+        saved = self.session.flush_video(path)
+        if saved:
+            self._emit("video_saved", str(saved))
+
+    def _emit(self, kind: str, message: str = "", data: Optional[dict] = None):
+        event = ExecEvent(kind, message, data or {})
+        self._log({"type": "event", "kind": kind, "message": message, **(data or {})})
+        self.on_event(event)
+
+    def _log(self, record: dict):
+        if self._log_file:
+            record["ts"] = time.time()
+            self._log_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+            self._log_file.flush()
+
+    def close(self):
+        if self._log_file:
+            self._log_file.close()

@@ -1,0 +1,96 @@
+"""计划生成与合法性校验（确定性模板，不依赖 LLM）。
+
+当前动作空间（pick / place_in）下，TaskGoal → 步骤序列是可枚举的模板展开；
+LLM 规划器推迟到多步复合任务（P1）。校验独立于生成，LLM 生成的计划未来也走同一校验。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional
+
+from lingxi.dialogue.manager import TaskGoal
+from lingxi.dialogue.resolver import describe
+from lingxi.skills.core import SKILL_REGISTRY
+
+
+@dataclass
+class PlanStep:
+    skill: str
+    args: dict
+
+
+@dataclass
+class Plan:
+    goal: TaskGoal
+    steps: list[PlanStep]
+    explanation: str                     # 执行前向用户说明的话
+    pickup_xy: Optional[tuple] = None    # 取消时安全放回的位置（拾取原位）
+
+
+class PlanError(Exception):
+    """计划不合法（含原因说明，可直接播报给用户）。"""
+
+
+def _find(snapshot: list[dict], oid: str) -> Optional[dict]:
+    return next((e for e in snapshot if e["id"] == oid), None)
+
+
+def make_plan(goal: TaskGoal, snapshot: list[dict]) -> Plan:
+    """TaskGoal → 合法计划。不合法时抛 PlanError。"""
+    obj = _find(snapshot, goal.object_id)
+    if obj is None or "pickable" not in obj["affordances"]:
+        raise PlanError(f"场景中没有可抓取的 {describe(goal.object_id)}")
+    if obj["state"].get("grasped"):
+        raise PlanError(f"{describe(goal.object_id)} 已经在夹爪中")
+
+    steps: list[PlanStep] = []
+    pickup_xy = tuple(obj["state"]["position"][:2])
+
+    if goal.action.value == "pick":
+        steps.append(PlanStep("pick", {"object_id": goal.object_id}))
+        explanation = f"我将抓取{describe(goal.object_id)}"
+    elif goal.action.value == "place_in":
+        tgt = _find(snapshot, goal.target_id or "")
+        if tgt is None or "container" not in tgt["affordances"]:
+            raise PlanError("目标容器不存在")
+        if obj["state"].get("inside") == goal.target_id:
+            raise PlanError(f"{describe(goal.object_id)} 已经在{describe(goal.target_id)}里了")
+        steps.append(PlanStep("pick", {"object_id": goal.object_id}))
+        steps.append(PlanStep("place_in", {"object_id": goal.object_id,
+                                           "target_id": goal.target_id}))
+        steps.append(PlanStep("verify", {"condition": "object_inside_target",
+                                         "object_id": goal.object_id,
+                                         "target_id": goal.target_id}))
+        explanation = f"我将抓取{describe(goal.object_id)}，并把它放入{describe(goal.target_id)}"
+    else:
+        raise PlanError(f"不支持的动作 {goal.action}")
+
+    validate_plan(steps, snapshot)
+    return Plan(goal=goal, steps=steps, explanation=explanation, pickup_xy=pickup_xy)
+
+
+def validate_plan(steps: list[PlanStep], snapshot: list[dict]) -> None:
+    """独立校验：技能已注册、引用对象存在。不合法抛 PlanError。"""
+    ids = {e["id"] for e in snapshot}
+    for step in steps:
+        if step.skill not in SKILL_REGISTRY:
+            raise PlanError(f"未注册的技能 {step.skill}")
+        for key in ("object_id", "target_id"):
+            oid = step.args.get(key)
+            if oid is not None and oid not in ids:
+                raise PlanError(f"计划引用了不存在的对象 {oid}")
+
+
+def patch_plan_target(plan: Plan, remaining: list[PlanStep], new_target_id: str,
+                      snapshot: list[dict]) -> list[PlanStep]:
+    """局部修改：把剩余步骤中的目标容器换掉（对象已抓起时不需要重来）。"""
+    patched = []
+    for step in remaining:
+        args = dict(step.args)
+        if "target_id" in args:
+            args["target_id"] = new_target_id
+        patched.append(PlanStep(step.skill, args))
+    validate_plan(patched, snapshot)
+    plan.goal.target_id = new_target_id
+    return patched

@@ -44,6 +44,7 @@ class DialogueTurn:
     state: DialogueState
     goal: Optional[TaskGoal] = None
     control: Optional[str] = None
+    patch_target_id: Optional[str] = None  # control=modify 时解析出的新目标容器
 
 
 @dataclass
@@ -70,8 +71,17 @@ class DialogueManager:
         intent = self.parser.parse(user_text, snapshot, awaiting_clarification=awaiting)
 
         if intent.intent == IntentType.CONTROL and intent.control:
+            patch_id = None
+            if intent.control.value == "modify" and intent.target_query:
+                res = resolve_target(intent.target_query, snapshot)
+                if res.status != ResolutionStatus.RESOLVED:
+                    return DialogueTurn(
+                        reply="你想改放到哪个盒子？左边的灰色盒子还是右边的黄色盒子？",
+                        state=self.state)
+                patch_id = res.matched_id
             return DialogueTurn(reply=f"收到，{self._control_ack(intent)}",
-                                state=self.state, control=intent.control.value)
+                                state=self.state, control=intent.control.value,
+                                patch_target_id=patch_id)
         if intent.intent in (IntentType.CHITCHAT, IntentType.UNSUPPORTED):
             return DialogueTurn(reply=intent.reply_text or "好的。", state=self.state)
         if intent.intent == IntentType.CLARIFY_ANSWER and self._pending:

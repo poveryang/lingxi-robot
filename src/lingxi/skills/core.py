@@ -70,6 +70,10 @@ def pick(session, object_id: str, max_retries: int = 1) -> SkillResult:
         return _fail("pick", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
                      f"{object_id} 不可抓取")
     holding = session.world.grasped_id()
+    if holding == object_id:
+        # 幂等：目标物体已在夹爪中（如 patch 打断重跑），视为成功
+        return SkillResult(skill="pick", success=True, phase="done",
+                           message=f"{object_id} 已在夹爪中")
     if holding is not None:
         return _fail("pick", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
                      f"夹爪已持有 {holding}，需先放下")
@@ -98,7 +102,10 @@ def _pick_once(session, object_id: str, attempt: int) -> SkillResult:
         return _fail("pick", "descend", SkillErrorCode.PLAN_FAILED, "下降段规划失败")
     session.close_gripper()
 
-    if not session.world.is_grasped(object_id):
+    grasp_ok = session.world.is_grasped(object_id)
+    if grasp_ok and session.consume_fault("grasp_miss"):
+        grasp_ok = False  # 故障注入：失败恢复演示强制一次"没抓稳"
+    if not grasp_ok:
         # 夹空：抬回接近位姿，把重试的决定留给调用方
         session.open_gripper()
         session.move_to_pose(reach_pose)

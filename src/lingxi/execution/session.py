@@ -42,6 +42,19 @@ class RobotSession:
         self.capture_every = capture_every
         self.frames: list[np.ndarray] = []
         self.total_steps = 0
+        # 步间监听器（编排器挂载快照刷新等；在机器人线程内调用，可安全读 env）
+        self.step_listeners: list = []
+        # 故障注入队列（失败恢复演示用，如 "grasp_miss"）
+        self.fault_queue: list[str] = []
+
+    def inject_fault(self, name: str):
+        self.fault_queue.append(name)
+
+    def consume_fault(self, name: str) -> bool:
+        if name in self.fault_queue:
+            self.fault_queue.remove(name)
+            return True
+        return False
 
     # ---------------- 底层步进 ----------------
     def _step(self, action: np.ndarray):
@@ -50,6 +63,8 @@ class RobotSession:
         self.total_steps += 1
         if self.total_steps % self.capture_every == 0:
             self.capture_frame()
+        for fn in self.step_listeners:
+            fn()
 
     def capture_frame(self):
         frame = self.env.render()
