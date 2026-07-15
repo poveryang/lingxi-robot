@@ -1,0 +1,82 @@
+"""歧义解析器：确定性匹配，LLM 无权挑选对象。
+
+匹配对象数量 = 0 → NOT_FOUND
+匹配对象数量 = 1 → RESOLVED
+匹配对象数量 > 1 → AMBIGUOUS（必须询问）
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Optional
+
+from lingxi.agent.schemas import ObjectQuery, TargetQuery
+
+
+class ResolutionStatus(str, Enum):
+    RESOLVED = "resolved"
+    NOT_FOUND = "not_found"
+    AMBIGUOUS = "ambiguous"
+
+
+@dataclass
+class Resolution:
+    status: ResolutionStatus
+    matched_id: Optional[str] = None
+    candidates: list[dict] = field(default_factory=list)
+
+
+def _match_entry(entry: dict, **conditions) -> bool:
+    attrs = entry["attributes"]
+    for key, expected in conditions.items():
+        if expected is None:
+            continue
+        if attrs.get(key) != expected:
+            return False
+    return True
+
+
+def resolve_object(query: ObjectQuery, snapshot: list[dict]) -> Resolution:
+    """在场景图中匹配可抓取物体。"""
+    if query.object_id:
+        hits = [e for e in snapshot if e["id"] == query.object_id
+                and "pickable" in e["affordances"]]
+    else:
+        hits = [e for e in snapshot
+                if "pickable" in e["affordances"]
+                and not e["state"].get("grasped")
+                and _match_entry(e, color=query.color, shape=query.shape)]
+    return _to_resolution(hits)
+
+
+def resolve_target(query: TargetQuery, snapshot: list[dict]) -> Resolution:
+    """在场景图中匹配容器。"""
+    if query.target_id:
+        hits = [e for e in snapshot if e["id"] == query.target_id
+                and "container" in e["affordances"]]
+    else:
+        hits = [e for e in snapshot
+                if "container" in e["affordances"]
+                and _match_entry(e, position_hint=query.position_hint, color=query.color)]
+    return _to_resolution(hits)
+
+
+def _to_resolution(hits: list[dict]) -> Resolution:
+    if not hits:
+        return Resolution(ResolutionStatus.NOT_FOUND)
+    if len(hits) == 1:
+        return Resolution(ResolutionStatus.RESOLVED, matched_id=hits[0]["id"])
+    return Resolution(ResolutionStatus.AMBIGUOUS, candidates=hits)
+
+
+# 中文名称表：澄清问题的模板措辞用
+CN_NAME = {
+    "red_cube_01": "红色方块", "red_cylinder_01": "红色圆柱体", "blue_cube_01": "蓝色方块",
+    "left_bin_01": "左边的灰色盒子", "right_bin_01": "右边的黄色盒子",
+}
+
+
+def describe(entry_or_id) -> str:
+    oid = entry_or_id if isinstance(entry_or_id, str) else entry_or_id["id"]
+    return CN_NAME.get(oid, oid)

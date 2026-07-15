@@ -1,0 +1,61 @@
+"""歧义解析器单元测试：纯逻辑，不依赖 LLM 和仿真。"""
+
+import numpy as np
+
+from lingxi.agent.schemas import ObjectQuery, TargetQuery
+from lingxi.dialogue.resolver import ResolutionStatus, resolve_object, resolve_target
+from lingxi.scene.world_model import build_snapshot
+from lingxi.simulation.desk_scene import BIN_LAYOUT, CUBE_HALF, OBJECT_LAYOUT
+
+
+def _snapshot(grasped_id=None):
+    pos = {oid: np.array([x, y, CUBE_HALF]) for oid, (x, y) in OBJECT_LAYOUT.items()}
+    pos.update({bid: np.array([x, y, 0.0]) for bid, (x, y) in BIN_LAYOUT.items()})
+    return build_snapshot(pos, grasped_id=grasped_id)
+
+
+class TestResolveObject:
+    def test_red_is_ambiguous(self):
+        # 主演示核心：两个红色物体必须触发询问
+        res = resolve_object(ObjectQuery(color="red"), _snapshot())
+        assert res.status == ResolutionStatus.AMBIGUOUS
+        assert {c["id"] for c in res.candidates} == {"red_cube_01", "red_cylinder_01"}
+
+    def test_red_cube_is_unique(self):
+        res = resolve_object(ObjectQuery(color="red", shape="cube"), _snapshot())
+        assert res.status == ResolutionStatus.RESOLVED
+        assert res.matched_id == "red_cube_01"
+
+    def test_green_not_found(self):
+        # Schema 层就限制了枚举，这里用形状测 NOT_FOUND 路径
+        res = resolve_object(ObjectQuery(color="blue", shape="cylinder"), _snapshot())
+        assert res.status == ResolutionStatus.NOT_FOUND
+
+    def test_no_conditions_matches_all(self):
+        res = resolve_object(ObjectQuery(), _snapshot())
+        assert res.status == ResolutionStatus.AMBIGUOUS
+        assert len(res.candidates) == 3
+
+    def test_grasped_object_excluded(self):
+        res = resolve_object(ObjectQuery(color="red"), _snapshot(grasped_id="red_cylinder_01"))
+        assert res.status == ResolutionStatus.RESOLVED
+        assert res.matched_id == "red_cube_01"
+
+    def test_by_explicit_id(self):
+        res = resolve_object(ObjectQuery(object_id="blue_cube_01"), _snapshot())
+        assert res.status == ResolutionStatus.RESOLVED
+
+
+class TestResolveTarget:
+    def test_left_bin(self):
+        res = resolve_target(TargetQuery(position_hint="left"), _snapshot())
+        assert res.status == ResolutionStatus.RESOLVED
+        assert res.matched_id == "left_bin_01"
+
+    def test_by_color(self):
+        res = resolve_target(TargetQuery(color="yellow"), _snapshot())
+        assert res.matched_id == "right_bin_01"
+
+    def test_unspecified_is_ambiguous(self):
+        res = resolve_target(TargetQuery(), _snapshot())
+        assert res.status == ResolutionStatus.AMBIGUOUS

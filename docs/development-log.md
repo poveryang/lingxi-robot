@@ -89,3 +89,32 @@
 - place_on / place_next_to 两个技能变体：place_in 框架已稳，排阶段 B 末补齐或 D 初顺带
 - LLM API 连通性冒烟测试：明天第一批
 - 阶段 C 起点：歧义解析器（纯逻辑可先行）+ LLM Schema
+
+## 2026-07-15（续）— 阶段 C：自然语言与主动询问（DeepSeek）
+
+**LLM 选型（用户决策）**：DeepSeek `deepseek-v4-flash` 起步（能力不够再切 `deepseek-v4-pro`），
+OpenAI 兼容接口；未来可能换 qwen3.7-plus/qwen3.6-flash + fun-asr-realtime + cosyvoice-v3-flash
+语音栈（qwen3.7-max 只用于复杂规划/关键演示场景）。阶段 C 不含 ASR/TTS。
+
+**完成事项：**
+
+1. 连通性冒烟：key 有效，v4-flash/v4-pro 可用，JSON 模式正常，主演示句子一次解析正确
+2. `agent/llm_client.py`：live（写穿缓存）/ cached（纯离线）双模式 → 降级 Level 2 就绪
+3. `agent/schemas.py`：UserIntent Pydantic Schema（task/clarify_answer/control/chitchat/unsupported），
+   LLM 只输出查询条件，不允许挑选对象
+4. `dialogue/resolver.py`：确定性歧义解析（0=未找到/1=唯一/N=询问）+ 9 个单元测试
+5. `agent/parser.py`：场景图注入 prompt + few-shot + 校验失败回喂重试一次
+6. `dialogue/manager.py`：对话状态机 IDLE/WAITING_CLARIFICATION/READY_TO_EXECUTE，
+   输出 TaskGoal 供阶段 D 消费；控制指令（pause/resume/cancel/modify）识别透传
+7. `scripts/run_dialogue_demo.py`：文本对话 demo，主演示对话与规划书台词一致
+
+**阶段 C 退出条件验收（tests/scenarios/test_stage_c.py，6/6 通过）：**
+
+- 多对象匹配不随机执行（红色歧义 → 主动询问 → 澄清后唯一解析）✅
+- 指令不明确主动询问（缺目标容器时反问）✅
+- 超能力范围拒绝（"把桌子搬走"→ 解释边界 + 替代建议）✅
+- 附加：pause/cancel 控制指令识别、唯一对象免澄清直达 ✅
+- cached 模式离线复跑 6/6 通过（现场断网保底可用）
+
+**成本观察**：全部开发 + 验收调用消耗 tokens 极少（v4-flash 输出 $0.28/M），
+缓存命中后复跑零成本。

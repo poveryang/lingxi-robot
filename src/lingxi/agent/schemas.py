@@ -1,0 +1,62 @@
+"""结构化意图 Schema：LLM 输出的唯一合法形态。
+
+设计原则（规划书 6.3/6.4）：LLM 只把自然语言翻译成"查询条件"，
+不直接挑选对象——匹配和歧义判定由程序完成。
+"""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
+
+class IntentType(str, Enum):
+    TASK = "task"                      # 新任务：抓取/放置类
+    CLARIFY_ANSWER = "clarify_answer"  # 对澄清问题的回答
+    CONTROL = "control"                # 暂停/继续/取消/修改
+    CHITCHAT = "chitchat"              # 问候、闲聊、询问能力
+    UNSUPPORTED = "unsupported"        # 超出能力范围的请求
+
+
+class ActionType(str, Enum):
+    PICK = "pick"            # 只抓起
+    PLACE_IN = "place_in"    # 抓起并放入容器
+
+
+class ObjectQuery(BaseModel):
+    """对可抓取物体的描述条件（全部可选，程序按交集匹配）。"""
+    color: Optional[Literal["red", "blue", "gray", "yellow"]] = None
+    shape: Optional[Literal["cube", "cylinder"]] = None
+    object_id: Optional[str] = None  # 用户明确指名时（如"红色方块"唯一解析后追问）
+
+
+class TargetQuery(BaseModel):
+    """对目标容器的描述条件。"""
+    position_hint: Optional[Literal["left", "right"]] = None
+    color: Optional[Literal["gray", "yellow"]] = None
+    target_id: Optional[str] = None
+
+
+class ControlType(str, Enum):
+    PAUSE = "pause"
+    RESUME = "resume"
+    CANCEL = "cancel"
+    MODIFY = "modify"
+
+
+class UserIntent(BaseModel):
+    """LLM 意图解析的输出 Schema。"""
+    intent: IntentType
+    action: Optional[ActionType] = None
+    object_query: Optional[ObjectQuery] = None
+    target_query: Optional[TargetQuery] = None
+    control: Optional[ControlType] = None
+    # clarify_answer 时：用户在候选中的选择描述（仍是查询条件，交由程序匹配）
+    reply_text: str = Field(default="", description="给用户的自然语言答复（chitchat/unsupported 时必填）")
+
+
+def intent_json_schema() -> dict:
+    """给 prompt 用的 JSON Schema。"""
+    return UserIntent.model_json_schema()
