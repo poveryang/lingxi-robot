@@ -38,3 +38,54 @@
 
 - 阶段 B：自定义 DeskCollaboration 场景（红方块/红圆柱/蓝方块/双容器/RGB-D 相机）
 - 包装 pick / place_in / verify 技能与技能状态机
+
+## 2026-07-15（续）— 阶段 B 开工前全盘审查
+
+按"每阶段开工前重新审视计划"的原则，审查结论及计划修正：
+
+1. **中断的并发模型必须在阶段 B 定型（最重要的修正）**。P0 #14-16 的"执行中打断"
+   要求执行器不能是阻塞式函数调用：技能状态机按小步推进（每个运动段/若干 env.step
+   为一步），步间检查控制标志（pause/cancel/patch）。若阶段 B 写成阻塞调用，
+   阶段 D 将被迫重写执行器。→ 技能基类直接设计成可步进 + 步间控制点。
+2. **持久会话与 episodic env 的矛盾**：ManiSkill 任务默认有 time limit 且按 episode
+   reset；灵犀的对话是长会话、任务间不允许 reset。→ 自定义 env 关闭超时截断，
+   reset 仅用于"一键重置演示"。
+3. **视频录制自建**：RecordEpisode 在 reset/close 时落盘，不适合长会话交互。
+   → 执行器每步抓相机帧进环形缓冲，任务结束时用 imageio 写 mp4。
+4. **verify 时机**：place 后物体可能仍在下落/弹跳，需先跑若干 settle 步再做几何判定。
+5. **P0 #9 与阶段 B 范围的差口**：P0 要求 5 技能，阶段 B 计划只有 3 个。place_on /
+   place_next_to 与 place_in 共享框架，在 place_in 稳定后补上（B 末或 D 初），不改架构。
+6. **仿真后端固定 physx_cpu**：mplib 运动规划按单场景 CPU 仿真工作，显式固定后端，
+   避免 auto 在其他机器上选到 GPU 后端导致行为不一致。
+7. **LLM API 连通性提前验证**：原计划阶段 C 才碰 API；若这台服务器出网受限，
+   18 号才发现就晚了。→ 提前为独立冒烟测试（5 分钟），排进明天第一批。
+
+时间预算复核：B(07-16~17) C(18~19) D(20~22) E(23~25)，26 缓冲，27 演示彩排——可行，
+其中阶段 B 的 place_in 容器碰撞是最大技术风险，对策为调场景（浅容器、拉开间距）而非调算法。
+
+## 2026-07-15（续）— 阶段 B 完成（提前于计划）
+
+**交付物：**
+
+- `src/lingxi/simulation/desk_scene.py`：DeskCollaboration-v1 自定义环境
+  （3 可抓物 + 双容器 + 640×480 前置 RGB-D 相机；physx_cpu；确定性布局，spawn_noise 可选）。
+  命名约定经截图验证：**画面左 = -y**，left_bin（灰）在左、right_bin（黄）在右
+- `src/lingxi/scene/world_model.py`：真值场景图；几何判定为纯函数，可脱离仿真单测
+- `src/lingxi/skills/base.py`：SkillResult + 枚举化错误码 + ControlHandle
+  （步间控制点，pause/cancel 语义已具备并有单测，阶段 D 直接挂接）
+- `src/lingxi/execution/session.py`：RobotSession 可步进执行器——规划一律 dry_run
+  取轨迹逐步执行，每步之间是控制点；自建帧缓冲替代 RecordEpisode
+- `src/lingxi/skills/core.py`：pick（含 GRASP_MISSED 内部重试一次）/ place_in
+  （含 settle 后真值后验）/ verify；SKILL_REGISTRY 供阶段 C 生成 LLM Schema
+
+**验收结果（scripts/run_scripted_demo.py）：**
+
+- 固定种子 42 连跑 10/10 通过；变种子 5/5；红圆柱→右容器 3/3；蓝方块→右容器 3/3
+- 单元测试 14 通过（场景图 9 + ControlHandle 5）；集成测试 5 通过（含 4 项前置条件拒绝路径）
+- 单次任务约 168 仿真步，视频落盘正常
+
+**遗留（按审查结论排期）：**
+
+- place_on / place_next_to 两个技能变体：place_in 框架已稳，排阶段 B 末补齐或 D 初顺带
+- LLM API 连通性冒烟测试：明天第一批
+- 阶段 C 起点：歧义解析器（纯逻辑可先行）+ LLM Schema

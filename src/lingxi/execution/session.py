@@ -1,0 +1,106 @@
+"""RobotSession：可步进的机器人执行会话。
+
+与官方 PandaArmMotionPlanningSolver 的关键区别：
+- 规划一律 dry_run 拿到轨迹，由本类逐步执行，每个 sim 步之间是控制点
+  （检查暂停/取消），而不是把整条轨迹阻塞式跑完；
+- 每步抓取渲染帧进缓冲，任务粒度落盘 mp4（长会话不依赖 RecordEpisode）。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import sapien
+
+from mani_skill.examples.motionplanning.panda.motionplanner import (
+    PandaArmMotionPlanningSolver,
+)
+
+from lingxi.scene.world_model import WorldModel
+from lingxi.skills.base import ControlHandle
+
+OPEN, CLOSED = 1, -1
+
+
+class RobotSession:
+    def __init__(self, env, capture_every: int = 2):
+        self.env = env
+        self.base_env = env.unwrapped
+        self.planner = PandaArmMotionPlanningSolver(
+            env,
+            debug=False,
+            vis=False,
+            base_pose=self.base_env.agent.robot.pose,
+            visualize_target_grasp_pose=False,
+            print_env_info=False,
+        )
+        self.world = WorldModel(env)
+        self.control = ControlHandle()
+        self.gripper_state = OPEN
+        self.capture_every = capture_every
+        self.frames: list[np.ndarray] = []
+        self.total_steps = 0
+
+    # ---------------- 底层步进 ----------------
+    def _step(self, action: np.ndarray):
+        self.control.checkpoint()
+        self.env.step(action)
+        self.total_steps += 1
+        if self.total_steps % self.capture_every == 0:
+            self.capture_frame()
+
+    def capture_frame(self):
+        frame = self.env.render()
+        if hasattr(frame, "cpu"):
+            frame = frame.cpu().numpy()
+        self.frames.append(frame[0] if frame.ndim == 4 else frame)
+
+    def _arm_qpos(self) -> np.ndarray:
+        n_arm = len(self.planner.planner.joint_vel_limits)
+        return self.base_env.agent.robot.get_qpos()[0, :n_arm].cpu().numpy()
+
+    # ---------------- 运动原语（全部可步进） ----------------
+    def move_to_pose(self, pose: sapien.Pose, refine_steps: int = 0) -> bool:
+        """规划并逐步执行到目标 TCP 位姿。返回是否规划成功。"""
+        result = self.planner.move_to_pose_with_screw(pose, dry_run=True)
+        if result == -1:
+            result = self.planner.move_to_pose_with_RRTConnect(pose, dry_run=True)
+            if result == -1:
+                return False
+        n = result["position"].shape[0]
+        for i in range(n + refine_steps):
+            qpos = result["position"][min(i, n - 1)]
+            self._step(np.hstack([qpos, self.gripper_state]))
+        return True
+
+    def set_gripper(self, state: int, t: int = 8):
+        self.gripper_state = state
+        qpos = self._arm_qpos()
+        for _ in range(t):
+            self._step(np.hstack([qpos, self.gripper_state]))
+
+    def open_gripper(self):
+        self.set_gripper(OPEN)
+
+    def close_gripper(self):
+        self.set_gripper(CLOSED)
+
+    def settle(self, t: int = 12):
+        """保持当前位形空转若干步，等物理稳定（放置后必须调用再验证）。"""
+        qpos = self._arm_qpos()
+        for _ in range(t):
+            self._step(np.hstack([qpos, self.gripper_state]))
+
+    # ---------------- 视频 ----------------
+    def flush_video(self, path: str | Path, fps: int = 30) -> Optional[Path]:
+        import imageio.v2 as iio
+
+        if not self.frames:
+            return None
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        iio.mimwrite(path, self.frames, fps=fps, macro_block_size=1)
+        self.frames = []
+        return path

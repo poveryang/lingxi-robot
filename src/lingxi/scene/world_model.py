@@ -1,0 +1,101 @@
+"""真值场景图：把仿真状态翻译成结构化对象列表。
+
+设计原则：
+- 几何判定是纯函数（可单元测试，不需要开仿真）；
+- WorldModel 只是薄封装，从 env 读位姿后调用纯函数；
+- 输出格式即规划书第 8 节的对象 JSON，直接喂给歧义解析器和 LLM。
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+import numpy as np
+
+from lingxi.simulation.desk_scene import (
+    BIN_FLOOR_HALF_H,
+    BIN_INNER_HALF,
+    BIN_LAYOUT,
+    BIN_WALL_HALF_H,
+    OBJECT_META,
+)
+
+PICKABLE_IDS = [oid for oid, m in OBJECT_META.items() if "pickable" in m["affordances"]]
+CONTAINER_IDS = [oid for oid, m in OBJECT_META.items() if "container" in m["affordances"]]
+
+# 物体中心落入此高度以下且 xy 在内腔中，判定为"在容器内"
+BIN_TOP_Z = 2 * BIN_FLOOR_HALF_H + 2 * BIN_WALL_HALF_H  # 壁沿高度
+
+
+def is_point_in_bin(point: np.ndarray, bin_pos: np.ndarray,
+                    inner_half: float = BIN_INNER_HALF,
+                    top_z: float = BIN_TOP_Z) -> bool:
+    """纯几何判定：点是否在容器内腔中（xy 在内腔、z 低于壁沿上方一点）。"""
+    dx, dy = abs(point[0] - bin_pos[0]), abs(point[1] - bin_pos[1])
+    # z 上界放宽半个物体高度：物体落底后中心略高于底板
+    return bool(dx <= inner_half and dy <= inner_half and point[2] <= top_z + 0.03)
+
+
+def containment_of(obj_pos: np.ndarray, bin_positions: dict[str, np.ndarray]) -> Optional[str]:
+    for bin_id, bpos in bin_positions.items():
+        if is_point_in_bin(obj_pos, bpos):
+            return bin_id
+    return None
+
+
+def build_snapshot(positions: dict[str, np.ndarray],
+                   grasped_id: Optional[str] = None) -> list[dict]:
+    """从 {对象ID: 位置} 生成结构化场景图（纯函数）。"""
+    bin_positions = {bid: positions[bid] for bid in CONTAINER_IDS if bid in positions}
+    snapshot = []
+    for obj_id, meta in OBJECT_META.items():
+        if obj_id not in positions:
+            continue
+        pos = positions[obj_id]
+        entry = {
+            "id": obj_id,
+            "category": meta["category"],
+            "attributes": {"color": meta["color"], "shape": meta["shape"]},
+            "affordances": list(meta["affordances"]),
+            "state": {
+                "visible": True,
+                "grasped": obj_id == grasped_id,
+                "position": [round(float(v), 4) for v in pos],
+            },
+        }
+        if "position_hint" in meta:
+            entry["attributes"]["position_hint"] = meta["position_hint"]
+        if obj_id in PICKABLE_IDS:
+            entry["state"]["inside"] = (
+                None if obj_id == grasped_id
+                else containment_of(pos, bin_positions)
+            )
+        snapshot.append(entry)
+    return snapshot
+
+
+class WorldModel:
+    """从环境读取真值并生成场景图。"""
+
+    def __init__(self, env):
+        self.env = env.unwrapped
+
+    def positions(self) -> dict[str, np.ndarray]:
+        return {oid: actor.pose.sp.p for oid, actor in self.env.objects.items()}
+
+    def grasped_id(self) -> Optional[str]:
+        for oid in PICKABLE_IDS:
+            if bool(self.env.agent.is_grasping(self.env.objects[oid]).item()):
+                return oid
+        return None
+
+    def snapshot(self) -> list[dict]:
+        return build_snapshot(self.positions(), self.grasped_id())
+
+    def containment(self, obj_id: str) -> Optional[str]:
+        pos = self.positions()
+        bins = {bid: pos[bid] for bid in CONTAINER_IDS}
+        return containment_of(pos[obj_id], bins)
+
+    def is_grasped(self, obj_id: str) -> bool:
+        return bool(self.env.agent.is_grasping(self.env.objects[obj_id]).item())

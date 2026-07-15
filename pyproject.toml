@@ -32,6 +32,8 @@ packages = ["src/lingxi"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow: 需要启动仿真的慢速测试"]
+addopts = "-m 'not slow'"
 
 [tool.ruff]
 line-length = 100
