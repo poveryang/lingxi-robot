@@ -1,0 +1,39 @@
+# 主演示场景：桌面协作 v1（规划书第 3 节）
+scene:
+  id: desk_collaboration_v1
+  type: tabletop_manipulation
+  robot: panda
+
+camera:
+  name: front_rgbd
+  width: 640
+  height: 480
+
+objects:
+  - id: red_cube_01
+    category: cube
+    attributes: { color: red, shape: cube }
+    affordances: [pickable, stackable]
+  - id: red_cylinder_01
+    category: cylinder
+    attributes: { color: red, shape: cylinder }
+    affordances: [pickable]
+  - id: blue_cube_01
+    category: cube
+    attributes: { color: blue, shape: cube }
+    affordances: [pickable, stackable]
+  - id: left_bin_01
+    category: bin
+    attributes: { color: gray, position_hint: left }
+    affordances: [container]
+  - id: right_bin_01
+    category: bin
+    attributes: { color: yellow, position_hint: right }
+    affordances: [container]
+
+capabilities:
+  - pick
+  - place_in
+  - place_on
+  - place_next_to
+  - verify

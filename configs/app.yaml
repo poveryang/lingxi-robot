@@ -1,0 +1,26 @@
+# 灵犀桌面机器人 — 应用配置
+app:
+  name: lingxi
+  artifacts_dir: artifacts
+
+simulation:
+  env_id: DeskCollaboration-v1   # 阶段 B 自定义场景；阶段 A 冒烟测试用 PickCube-v1
+  robot: panda
+  sim_backend: auto              # auto / cpu / gpu
+  render_backend: gpu
+  seed: 42                       # 演示时固定随机种子
+  video:
+    save: true
+    fps: 30
+
+llm:
+  provider: anthropic
+  model: ${LINGXI_LLM_MODEL}
+  mode: ${LINGXI_LLM_MODE}       # live | cached | scripted
+  cache_dir: artifacts/logs/llm_cache
+
+interaction:
+  require_confirmation_on_ambiguity: true
+  explain_before_execution: true
+  report_progress: true
+  max_retries: 1

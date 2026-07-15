@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets
+.env
+
+# Artifacts (videos/images/logs are generated, keep dir structure only)
+artifacts/videos/*
+artifacts/images/*
+artifacts/logs/*
+!artifacts/**/.gitkeep
+
+# Misc
+.DS_Store
