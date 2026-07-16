@@ -1,14 +1,18 @@
-"""灵犀 Gradio 演示界面（阶段 E）。
+"""灵犀 Gradio 演示界面（阶段 E，体验修复版）。
 
-布局：左侧相机实时画面 + 状态面板；右侧对话 + 控制按钮。
-线程安全约定：env.render 只在机器人线程（执行中）或确认空闲时调用；
-执行事件经线程安全队列由定时器刷入对话流。
+设计要点（对应用户反馈的四个问题）：
+- 服务端持有唯一权威对话记录（chat_log + 锁），所有处理器/定时器都返回全量记录，
+  杜绝并发事件互相覆盖导致的消息丢失；
+- 不设全局单并发：对话处理（含 LLM 延迟）与画面刷新互不排队，只用锁保护对话状态；
+- 画面定时器 0.25s（约 4fps），只读 last_frame，不跨线程调 render；
+- 重置走 session.sync_after_reset()：空转数步刷新物理接触缓存，
+  消除 env.reset 后 is_grasping 误报（"以为手里抓着东西"）。
+- 全链路 JSONL 日志（obs.JsonlLogger）：llm / dialogue / exec / ui 同一文件。
 """
 
 from __future__ import annotations
 
 import threading
-import time
 from collections import deque
 from pathlib import Path
 
@@ -16,10 +20,13 @@ import gradio as gr
 import gymnasium as gym
 
 import lingxi.simulation.desk_scene  # noqa: F401 - 注册环境
+from lingxi.agent.llm_client import LLMClient
+from lingxi.agent.parser import IntentParser
 from lingxi.agent.planner import PlanError, make_plan
 from lingxi.dialogue.manager import DialogueManager
 from lingxi.execution.orchestrator import Orchestrator, RobotState
 from lingxi.execution.session import RobotSession
+from lingxi.obs import new_session_logger
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
@@ -29,6 +36,7 @@ STATE_CN = {"idle": "空闲", "executing": "执行中", "paused": "已暂停", "
 class LingxiApp:
     def __init__(self, seed: int = 42):
         self.seed = seed
+        self.logger = new_session_logger("ui")
         self.env = gym.make(
             "DeskCollaboration-v1", obs_mode="none", control_mode="pd_joint_pos",
             render_mode="rgb_array", reward_mode="none", sim_backend="physx_cpu",
@@ -41,19 +49,32 @@ class LingxiApp:
             self.session,
             on_event=self._events.append,
             video_dir=REPO_ROOT / "artifacts" / "videos",
-            log_path=REPO_ROOT / "artifacts" / "logs" / f"ui_session_{int(time.time())}.jsonl",
+            logger=self.logger,
         )
-        self.dm = DialogueManager()
-        self._ui_lock = threading.Lock()
+        self.dm = DialogueManager(
+            parser=IntentParser(LLMClient(logger=self.logger)), logger=self.logger)
+        # 服务端权威对话记录
+        self._chat_lock = threading.Lock()
+        self.chat_log: list[dict] = []
+        # 对话状态锁（dm/orch 提交互斥；不覆盖 LLM 调用以外的刷新路径）
+        self._dm_lock = threading.Lock()
         self._refresh_idle_frame()
+
+    # ---------------- 对话记录（唯一权威） ----------------
+    def _append(self, role: str, content: str):
+        with self._chat_lock:
+            self.chat_log = self.chat_log + [{"role": role, "content": content}]
+
+    def history(self) -> list[dict]:
+        with self._chat_lock:
+            return self.chat_log
 
     # ---------------- 画面与状态 ----------------
     def _refresh_idle_frame(self):
-        """仅在机器人空闲（无线程步进）时安全调用 render。"""
         if self.orch.state == RobotState.IDLE:
             try:
                 self.session.capture_frame()
-                self.session.frames = []  # 空闲刷新不进视频
+                self.session.frames = []
             except Exception:  # noqa: BLE001
                 pass
 
@@ -65,7 +86,7 @@ class LingxiApp:
     def status_text(self) -> str:
         state = STATE_CN.get(self.orch.state.value, self.orch.state.value)
         queued = len(self.orch._queue)
-        lines = [f"**机器人状态**：{state}" + (f"（队列中还有 {queued} 个任务）" if queued else "")]
+        lines = [f"**机器人状态**：{state}" + (f"（队列 {queued} 个任务）" if queued else "")]
         lines.append("**场景对象**：")
         for e in self.orch.snapshot():
             mark = ""
@@ -77,12 +98,12 @@ class LingxiApp:
         return "\n".join(lines)
 
     # ---------------- 对话 ----------------
-    def user_message(self, text: str, history: list):
+    def user_message(self, text: str):
         text = (text or "").strip()
         if not text:
-            return "", history
-        history = history + [{"role": "user", "content": text}]
-        with self._ui_lock:
+            return "", self.history()
+        self._append("user", text)
+        with self._dm_lock:
             turn = self.dm.handle(text, self.orch.snapshot())
             replies = [turn.reply]
             if turn.control:
@@ -104,49 +125,61 @@ class LingxiApp:
                         replies.append(str(e))
                 if turn.state.value != "waiting_clarification":
                     self.dm.reset()
-        history.append({"role": "assistant", "content": "\n".join(replies)})
-        return "", history
+        self._append("assistant", "\n".join(r for r in replies if r))
+        return "", self.history()
 
     # ---------------- 按钮 ----------------
-    def btn_pause(self, history):
-        return self._ctl(history, self.orch.pause, "暂停")
+    def btn_pause(self):
+        return self._ctl(self.orch.pause, "暂停")
 
-    def btn_resume(self, history):
-        return self._ctl(history, self.orch.resume, "继续")
+    def btn_resume(self):
+        return self._ctl(self.orch.resume, "继续")
 
-    def btn_cancel(self, history):
-        return self._ctl(history, self.orch.cancel, "取消")
+    def btn_cancel(self):
+        return self._ctl(self.orch.cancel, "取消")
 
-    def btn_fault(self, history):
+    def btn_fault(self):
         self.session.inject_fault("grasp_miss")
-        return history + [{"role": "assistant", "content": "（已注入一次抓取失败，用于失败恢复演示）"}]
+        self.logger.log("ui", "button", name="fault")
+        self._append("assistant", "（已注入一次抓取失败，用于失败恢复演示）")
+        return self.history()
 
-    def btn_reset(self, history):
+    def btn_reset(self):
+        self.logger.log("ui", "button", name="reset")
         self.orch.cancel()
         self.orch.wait(60)
         self.env.reset(seed=self.seed)
+        self.session.sync_after_reset()     # 关键：刷新接触缓存，消除抓取误报
+        self.orch.force_snapshot_refresh()
         self.dm.reset()
-        self._refresh_idle_frame()
-        return history + [{"role": "assistant", "content": "场景已重置。"}]
+        with self._chat_lock:
+            drained = len(self._events)
+            self._events.clear()            # 丢弃重置前遗留的执行事件
+        self.logger.log("ui", "reset_done", dropped_events=drained)
+        self._append("assistant", "场景已重置。")
+        return self.history()
 
-    def _ctl(self, history, fn, name):
+    def _ctl(self, fn, name):
         ok = fn()
-        msg = f"（{name}指令已发出）" if ok else f"（当前无法{name}：没有正在执行的任务）"
-        return history + [{"role": "assistant", "content": msg}]
+        self.logger.log("ui", "button", name=name, accepted=ok)
+        self._append("assistant",
+                     f"（{name}指令已发出）" if ok else f"（当前无法{name}：没有正在执行的任务）")
+        return self.history()
 
-    # ---------------- 定时刷新 ----------------
-    def tick(self, history: list):
+    # ---------------- 定时刷新（只读 + 事件搬运，不做重活） ----------------
+    def tick(self):
         while self._events:
             ev = self._events.popleft()
             if ev.message and ev.kind != "video_saved":
-                history = history + [{"role": "assistant", "content": ev.message}]
-        return history, self.camera_frame(), self.status_text()
+                self._append("assistant", ev.message)
+        return self.history(), self.camera_frame(), self.status_text()
 
 
 def build_app(seed: int = 42) -> gr.Blocks:
     app = LingxiApp(seed=seed)
     with gr.Blocks(title="灵犀桌面机器人") as demo:
-        gr.Markdown("# 灵犀桌面机器人\n听得懂、问得清、做得到。试试：**把红色的东西放进左边盒子**；执行中可随时说：停一下 / 继续 / 取消 / 改放到右边。")
+        gr.Markdown("# 灵犀桌面机器人\n听得懂、问得清、做得到。试试：**把红色的东西放进左边盒子**；"
+                    "执行中可随时说：停一下 / 继续 / 取消 / 改放到右边。")
         with gr.Row():
             with gr.Column(scale=5):
                 camera = gr.Image(value=app.camera_frame(), label="机器人视角", interactive=False)
@@ -161,15 +194,14 @@ def build_app(seed: int = 42) -> gr.Blocks:
                     b_fault = gr.Button("💥 注入失败")
                     b_reset = gr.Button("🔄 重置场景")
 
-        box.submit(app.user_message, [box, chat], [box, chat])
-        b_pause.click(app.btn_pause, chat, chat)
-        b_resume.click(app.btn_resume, chat, chat)
-        b_cancel.click(app.btn_cancel, chat, chat)
-        b_fault.click(app.btn_fault, chat, chat)
-        b_reset.click(app.btn_reset, chat, chat)
-        timer = gr.Timer(0.5)
-        timer.tick(app.tick, chat, [chat, camera, status])
-        demo.queue(default_concurrency_limit=1)
+        box.submit(app.user_message, box, [box, chat])
+        b_pause.click(app.btn_pause, None, chat)
+        b_resume.click(app.btn_resume, None, chat)
+        b_cancel.click(app.btn_cancel, None, chat)
+        b_fault.click(app.btn_fault, None, chat)
+        b_reset.click(app.btn_reset, None, chat)
+        timer = gr.Timer(0.25)
+        timer.tick(app.tick, None, [chat, camera, status])
     return demo
 
 

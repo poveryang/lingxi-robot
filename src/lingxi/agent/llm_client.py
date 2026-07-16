@@ -33,6 +33,7 @@ class LLMClient:
         mode: Optional[str] = None,
         cache_dir: Path = DEFAULT_CACHE_DIR,
         temperature: float = 0.0,
+        logger=None,
     ):
         self.model = model or os.environ.get("LINGXI_LLM_MODEL", "deepseek-v4-flash")
         self.mode = mode or os.environ.get("LINGXI_LLM_MODE", "live")
@@ -40,6 +41,7 @@ class LLMClient:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._client: Optional[OpenAI] = None
+        self.logger = logger  # JsonlLogger | None
 
     @property
     def client(self) -> OpenAI:
@@ -58,15 +60,18 @@ class LLMClient:
 
     def chat_json(self, messages: list[dict], max_tokens: int = 1024) -> str:
         """JSON 模式对话，返回原始 JSON 字符串。"""
+        import time as _time
+
+        t0 = _time.time()
         cache_path = self._cache_key(messages)
 
-        if self.mode == "cached":
-            if cache_path.exists():
-                return json.loads(cache_path.read_text())["content"]
-            raise LLMCacheMiss(f"缓存未命中（cached 模式）: {cache_path.name}")
-
         if cache_path.exists():  # live 模式也优先命中缓存，省钱且稳定
-            return json.loads(cache_path.read_text())["content"]
+            content = json.loads(cache_path.read_text())["content"]
+            self._log(cache_hit=True, latency_ms=int((_time.time() - t0) * 1000),
+                      content=content)
+            return content
+        if self.mode == "cached":
+            raise LLMCacheMiss(f"缓存未命中（cached 模式）: {cache_path.name}")
 
         resp = self.client.chat.completions.create(
             model=self.model,
@@ -80,4 +85,10 @@ class LLMClient:
             {"content": content, "model": resp.model,
              "usage": resp.usage.total_tokens if resp.usage else None},
             ensure_ascii=False, indent=1))
+        self._log(cache_hit=False, latency_ms=int((_time.time() - t0) * 1000),
+                  tokens=resp.usage.total_tokens if resp.usage else None, content=content)
         return content
+
+    def _log(self, **fields):
+        if self.logger:
+            self.logger.log("llm", "chat_json", model=self.model, mode=self.mode, **fields)

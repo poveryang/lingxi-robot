@@ -54,13 +54,17 @@ STEP_NARRATION = {
 
 class Orchestrator:
     def __init__(self, session, on_event: Optional[Callable[[ExecEvent], None]] = None,
-                 video_dir: Optional[Path] = None, log_path: Optional[Path] = None):
+                 video_dir: Optional[Path] = None, log_path: Optional[Path] = None,
+                 logger=None):
+        from lingxi.obs import JsonlLogger
+
         self.session = session
         self.control = session.control
         self.state = RobotState.IDLE
         self.on_event = on_event or (lambda e: None)
         self.video_dir = Path(video_dir) if video_dir else None
-        self._log_file = open(log_path, "a", encoding="utf-8") if log_path else None
+        self._owns_logger = logger is None and log_path is not None
+        self.logger = logger or (JsonlLogger(Path(log_path)) if log_path else None)
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._queue: deque[Plan] = deque()
@@ -83,6 +87,12 @@ class Orchestrator:
             return self.session.world.snapshot()  # 空闲时主线程直读是安全的
         with self._lock:
             return self._snapshot
+
+    def force_snapshot_refresh(self):
+        """场景重置后调用：丢弃执行期间的陈旧缓存。仅限空闲时使用。"""
+        snap = self.session.world.snapshot()
+        with self._lock:
+            self._snapshot = snap
 
     @property
     def busy(self) -> bool:
@@ -284,11 +294,10 @@ class Orchestrator:
         self.on_event(event)
 
     def _log(self, record: dict):
-        if self._log_file:
-            record["ts"] = time.time()
-            self._log_file.write(json.dumps(record, ensure_ascii=False) + "\n")
-            self._log_file.flush()
+        if self.logger:
+            kind = record.pop("type", "event")
+            self.logger.log("exec", kind, state=self.state.value, **record)
 
     def close(self):
-        if self._log_file:
-            self._log_file.close()
+        if self.logger and self._owns_logger:
+            self.logger.close()

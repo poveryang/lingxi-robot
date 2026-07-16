@@ -190,3 +190,27 @@ OpenAI 兼容接口；未来可能换 qwen3.7-plus/qwen3.6-flash + fun-asr-realt
 - 踩坑：gradio 6.x Chatbot 移除了 type/height 参数（messages 格式已默认）
 - 验证：headless 启动 HTTP 200，gradio_client 冒烟对话正常（DeepSeek 实时应答）
 - 用法：uv run python scripts/run_ui.py，浏览器开 http://<服务器IP>:7860
+
+## 2026-07-15（续）— E2：UI 体验修复 + 全链路观测日志（用户实测反馈）
+
+四个问题的根因与修复：
+
+1. **响应迟缓**：全局 default_concurrency_limit=1 使相机定时刷新与对话在同一队列
+   排队 → 移除全局限制，各事件独立并发，对话状态用 _dm_lock 保护
+2. **消息丢失**：对话记录经 Gradio 组件状态在并发事件间传递，互相覆盖 →
+   改为服务端权威 chat_log（带锁），所有处理器返回全量记录
+3. **画面卡顿**：0.5s 刷新（2fps）→ 0.25s（4fps），且只读 last_frame 不做重活
+4. **重置后误报"手里抓着东西"**（真 bug）：env.reset 后物理接触缓存陈旧，
+   is_grasping 沿用重置前状态 → RobotSession.sync_after_reset() 空转 4 步刷新接触
+   + force_snapshot_refresh 丢弃执行期缓存 + 清空遗留事件队列；
+   run_demo.py /reset 同步修复；新增回归测试 TestResetWhileGrasping
+
+**全链路日志（src/lingxi/obs.py）**：JsonlLogger 单文件贯通
+llm（模型/缓存命中/延迟/原始输出）、dialogue（用户原文/意图/回复/状态迁移/耗时）、
+exec（事件+技能结果）、ui（按钮/重置）。UI 会话一个文件，排查时按 ts 串起完整因果链。
+
+回归 57/57。实测对话往返 2.0s（LLM 延迟为主，缓存命中即时）。
+
+**交互愿景记录**：最终形态语音优先（像人与人交流）。对响应延迟的治理
+（本次并发修复 + LLM 缓存 + 未来 qwen-flash/流式）都是为语音化铺路；
+执行叙事文本已按"可直接播报"风格设计，接 TTS 时零改造。

@@ -164,3 +164,27 @@ class TestPlanQueue:
         # 第二个任务不应执行
         assert session.world.containment("blue_cube_01") is None
         assert not any(e.kind == "plan_done" for e in events)
+
+
+class TestResetWhileGrasping:
+    """用户实测 bug：执行中重置场景后，快照仍显示物体在夹爪中（接触缓存陈旧）。"""
+
+    def test_reset_clears_grasp_state(self, rig):
+        env, session, orch, events = rig
+        plan = make_plan(TaskGoal(ActionType.PLACE_IN, "red_cube_01", "left_bin_01"),
+                         orch.snapshot())
+        assert orch.submit(plan)
+        assert wait_until(lambda: _grasped(orch)), "等待抓起超时"
+        # UI 重置按钮的完整流程
+        orch.cancel()
+        orch.wait(60)
+        env.reset(seed=42)
+        session.sync_after_reset()
+        orch.force_snapshot_refresh()
+
+        snap = orch.snapshot()
+        assert not any(e["state"]["grasped"] for e in snap), \
+            "重置后不应有对象显示为已抓取"
+        assert all(e["state"].get("inside") is None
+                   for e in snap if "pickable" in e["affordances"]), \
+            "重置后对象应回到桌面"

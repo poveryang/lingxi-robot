@@ -80,13 +80,32 @@ class _PendingTask:
 
 
 class DialogueManager:
-    def __init__(self, parser: IntentParser | None = None):
+    def __init__(self, parser: IntentParser | None = None, logger=None):
         self.parser = parser or IntentParser()
         self.state = DialogueState.IDLE
         self._queue: list[_PendingTask] = []
         self._last_question: str = ""
+        self.logger = logger  # JsonlLogger | None
 
     def handle(self, user_text: str, snapshot: list[dict]) -> DialogueTurn:
+        import time as _time
+
+        t0 = _time.time()
+        state_before = self.state.value
+        turn = self._handle(user_text, snapshot)
+        if self.logger:
+            self.logger.log(
+                "dialogue", "turn",
+                user_text=user_text, state_before=state_before,
+                state_after=self.state.value, reply=turn.reply,
+                goals=[(g.action.value, g.object_id, g.target_id) for g in turn.goals],
+                control=turn.control, patch_target=turn.patch_target_id,
+                pending_queue=len(self._queue),
+                latency_ms=int((_time.time() - t0) * 1000),
+            )
+        return turn
+
+    def _handle(self, user_text: str, snapshot: list[dict]) -> DialogueTurn:
         awaiting = (self._last_question
                     if self.state == DialogueState.WAITING_CLARIFICATION else None)
         intent = self.parser.parse(user_text, snapshot, awaiting_clarification=awaiting)

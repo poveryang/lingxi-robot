@@ -110,6 +110,16 @@ class RobotSession:
         for _ in range(t):
             self._step(np.hstack([qpos, self.gripper_state]))
 
+    def sync_after_reset(self):
+        """env.reset() 后必须调用：物理接触缓存是陈旧的（is_grasping 会误报），
+        空转几步刷新接触状态，并复位夹爪/控制/缓冲。仅限机器人线程已停止时调用。"""
+        self.control.reset()
+        self.gripper_state = OPEN
+        self.fault_queue.clear()
+        self.settle(4)          # 刷新接触缓存，消除 is_grasping 误报
+        self.capture_frame()    # 刷新 UI 画面
+        self.frames = []        # 重置动作不进任务视频
+
     # ---------------- 视频 ----------------
     def flush_video(self, path: str | Path, fps: int = 30) -> Optional[Path]:
         import imageio.v2 as iio
