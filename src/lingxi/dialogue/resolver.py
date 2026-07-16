@@ -47,6 +47,10 @@ def resolve_object(query: ObjectQuery, snapshot: list[dict]) -> Resolution:
                 if "pickable" in e["affordances"]
                 and not e["state"].get("grasped")
                 and _match_entry(e, color=query.color, shape=query.shape)]
+        if query.on_table is True:      # 桌面上（不在任何容器内）
+            hits = [e for e in hits if e["state"].get("inside") is None]
+        elif query.on_table is False:   # 在某个容器内
+            hits = [e for e in hits if e["state"].get("inside") is not None]
     return _to_resolution(hits)
 
 

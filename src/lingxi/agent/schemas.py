@@ -30,6 +30,8 @@ class ObjectQuery(BaseModel):
     color: Optional[Literal["red", "blue", "gray", "yellow"]] = None
     shape: Optional[Literal["cube", "cylinder"]] = None
     object_id: Optional[str] = None  # 用户明确指名时（如"红色方块"唯一解析后追问）
+    # 状态条件："桌上剩下的/最后一个"→ on_table=true；"盒子里的"→ on_table=false
+    on_table: Optional[bool] = None
 
 
 class TargetQuery(BaseModel):

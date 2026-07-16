@@ -75,6 +75,7 @@ def main() -> int:
             session.sync_after_reset()  # 刷新接触缓存，消除 is_grasping 误报
             orch.force_snapshot_refresh()
             dm.reset()
+            dm.clear_history()
             print("[场景已重置]")
             continue
 

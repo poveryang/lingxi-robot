@@ -112,3 +112,29 @@ class TestCompoundTasks:
         assert ("red_cube_01", "right_bin_01") in ids
         assert ("blue_cube_01", "left_bin_01") in ids
         assert len(ids) == 2
+
+
+class TestContextualReference:
+    """用户实测对话：状态指代（'桌上最后一个'）与历史指代（'也放进去'）。"""
+
+    def _late_snapshot(self):
+        pos = {oid: np.array([x, y, CUBE_HALF]) for oid, (x, y) in OBJECT_LAYOUT.items()}
+        pos.update({bid: np.array([x, y, 0.0]) for bid, (x, y) in BIN_LAYOUT.items()})
+        pos["red_cube_01"] = pos["left_bin_01"] + np.array([0, 0, 0.03])
+        pos["blue_cube_01"] = pos["right_bin_01"] + np.array([0, 0, 0.03])
+        return build_snapshot(pos)
+
+    def test_last_object_on_table(self, dm):
+        turn = dm.handle("桌上最后一个东西放黄色盒子里", self._late_snapshot())
+        assert len(turn.goals) == 1
+        assert turn.goals[0].object_id == "red_cylinder_01"
+        assert turn.goals[0].target_id == "right_bin_01"
+
+    def test_anaphora_same_target_via_history(self, dm):
+        snap = _snapshot()
+        turn1 = dm.handle("把蓝色方块放进右边的盒子", snap)
+        assert turn1.goals and turn1.goals[0].target_id == "right_bin_01"
+        turn2 = dm.handle("红色圆柱也放进去", snap)
+        assert len(turn2.goals) == 1
+        assert turn2.goals[0].object_id == "red_cylinder_01"
+        assert turn2.goals[0].target_id == "right_bin_01", "'也放进去'应沿用上文目标容器"

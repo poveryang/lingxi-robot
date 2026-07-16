@@ -152,6 +152,7 @@ class LingxiApp:
         self.session.sync_after_reset()     # 关键：刷新接触缓存，消除抓取误报
         self.orch.force_snapshot_refresh()
         self.dm.reset()
+        self.dm.clear_history()  # 历史里的场景事实已随重置失效
         with self._chat_lock:
             drained = len(self._events)
             self._events.clear()            # 丢弃重置前遗留的执行事件
@@ -200,7 +201,7 @@ def build_app(seed: int = 42) -> gr.Blocks:
         b_cancel.click(app.btn_cancel, None, chat)
         b_fault.click(app.btn_fault, None, chat)
         b_reset.click(app.btn_reset, None, chat)
-        timer = gr.Timer(0.25)
+        timer = gr.Timer(0.15)  # ~6-7fps；只做只读搬运，负载可忽略
         timer.tick(app.tick, None, [chat, camera, status])
     return demo
 

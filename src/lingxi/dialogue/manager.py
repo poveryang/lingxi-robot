@@ -80,12 +80,16 @@ class _PendingTask:
 
 
 class DialogueManager:
+    HISTORY_TURNS = 10  # 滚动对话窗口（指代消解用），user+assistant 共 10 条
+
     def __init__(self, parser: IntentParser | None = None, logger=None):
         self.parser = parser or IntentParser()
         self.state = DialogueState.IDLE
         self._queue: list[_PendingTask] = []
         self._last_question: str = ""
         self.logger = logger  # JsonlLogger | None
+        from collections import deque
+        self.history = deque(maxlen=self.HISTORY_TURNS)
 
     def handle(self, user_text: str, snapshot: list[dict]) -> DialogueTurn:
         import time as _time
@@ -93,6 +97,9 @@ class DialogueManager:
         t0 = _time.time()
         state_before = self.state.value
         turn = self._handle(user_text, snapshot)
+        # 对话历史跨任务保留（reset 不清除），是"也/另一个/最后一个"指代消解的依据
+        self.history.append({"role": "user", "content": user_text})
+        self.history.append({"role": "assistant", "content": turn.reply})
         if self.logger:
             self.logger.log(
                 "dialogue", "turn",
@@ -108,7 +115,8 @@ class DialogueManager:
     def _handle(self, user_text: str, snapshot: list[dict]) -> DialogueTurn:
         awaiting = (self._last_question
                     if self.state == DialogueState.WAITING_CLARIFICATION else None)
-        intent = self.parser.parse(user_text, snapshot, awaiting_clarification=awaiting)
+        intent = self.parser.parse(user_text, snapshot, awaiting_clarification=awaiting,
+                                   history=list(self.history))
         intent = self._coerce_clarification(user_text, intent)
 
         if intent.intent == IntentType.CONTROL and intent.control:
@@ -261,6 +269,11 @@ class DialogueManager:
                             control=intent.control.value, patch_target_id=patch_id)
 
     def reset(self):
+        """任务级复位：清空待办队列与澄清状态；对话历史保留（指代消解需要）。"""
         self.state = DialogueState.IDLE
         self._queue = []
         self._last_question = ""
+
+    def clear_history(self):
+        """场景重置时调用：历史里的场景事实已失效，一并清除。"""
+        self.history.clear()

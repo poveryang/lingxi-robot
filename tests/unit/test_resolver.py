@@ -59,3 +59,28 @@ class TestResolveTarget:
     def test_unspecified_is_ambiguous(self):
         res = resolve_target(TargetQuery(), _snapshot())
         assert res.status == ResolutionStatus.AMBIGUOUS
+
+
+class TestOnTableFilter:
+    """状态条件：'桌上剩下的/最后一个' vs '盒子里的'。"""
+
+    def _late_game_snapshot(self):
+        # 用户实测场景：红方块在左盒、蓝方块在右盒、圆柱还在桌上
+        import numpy as np
+        from lingxi.simulation.desk_scene import BIN_LAYOUT, CUBE_HALF, OBJECT_LAYOUT
+        from lingxi.scene.world_model import build_snapshot
+        pos = {oid: np.array([x, y, CUBE_HALF]) for oid, (x, y) in OBJECT_LAYOUT.items()}
+        pos.update({bid: np.array([x, y, 0.0]) for bid, (x, y) in BIN_LAYOUT.items()})
+        pos["red_cube_01"] = pos["left_bin_01"] + np.array([0, 0, 0.03])
+        pos["blue_cube_01"] = pos["right_bin_01"] + np.array([0, 0, 0.03])
+        return build_snapshot(pos)
+
+    def test_on_table_true_matches_only_remaining(self):
+        res = resolve_object(ObjectQuery(on_table=True), self._late_game_snapshot())
+        assert res.status == ResolutionStatus.RESOLVED
+        assert res.matched_id == "red_cylinder_01"
+
+    def test_on_table_false_matches_binned(self):
+        res = resolve_object(ObjectQuery(on_table=False), self._late_game_snapshot())
+        assert res.status == ResolutionStatus.AMBIGUOUS
+        assert {c["id"] for c in res.candidates} == {"red_cube_01", "blue_cube_01"}

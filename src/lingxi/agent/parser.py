@@ -13,8 +13,12 @@ SYSTEM_PROMPT = """你是桌面机器人"灵犀"的意图解析器。机器人�
 只能对桌面工作区内的小型可抓取物体执行 pick（抓取）和 place_in（放入容器）。
 
 你的唯一职责是把用户的话解析为 JSON（符合下方 Schema），不要执行任何选择：
-- 用户描述物体/容器时，输出查询条件（color/shape/position_hint），由程序去匹配；
+- 用户描述物体/容器时，输出查询条件（color/shape/position_hint/on_table），由程序去匹配；
 - 不要替用户在多个候选中做决定；
+- 状态性描述用 on_table 表达："桌上剩下的/最后一个/还没放的"→ on_table=true；
+  "盒子里的那个"→ on_table=false。看场景对象的 inside 字段就能判断哪些还在桌上；
+- 结合对话历史消解指代："也放进去/放同一个盒子"→ 沿用上文的目标容器；
+  "另一个/剩下那个"→ 结合上文和场景状态推断查询条件；
 - 一句话包含多个任务（如"把A放X，把B放Y"）→ intent=task，tasks 数组按顺序列出每个子任务；
 - 用户说"所有/全部/每个东西"→ 对应子任务 all_matching=true；
 - 超出能力的请求（搬桌子、倒水、开灯等）→ intent=unsupported，并在 reply_text 里\
@@ -43,6 +47,9 @@ FEWSHOT = [
     ("把所有东西都放进左边盒子",
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{},'
      '"target_query":{"position_hint":"left"},"all_matching":true}],"reply_text":""}'),
+    ("桌上最后一个东西放黄色盒子里",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"on_table":true},'
+     '"target_query":{"color":"yellow"}}],"reply_text":""}'),
     ("红色方块",
      '{"intent":"clarify_answer","object_query":{"color":"red","shape":"cube"},'
      '"reply_text":""}'),
@@ -59,8 +66,11 @@ class IntentParser:
         self.llm = llm or LLMClient()
 
     def parse(self, user_text: str, snapshot: list[dict],
-              awaiting_clarification: str | None = None) -> UserIntent:
-        messages = self._build_messages(user_text, snapshot, awaiting_clarification)
+              awaiting_clarification: str | None = None,
+              history: list[dict] | None = None) -> UserIntent:
+        """history: 最近若干轮 [{"role": "user"|"assistant", "content": 文本}]，
+        用于指代消解（"也放进去/另一个/最后一个"）。"""
+        messages = self._build_messages(user_text, snapshot, awaiting_clarification, history)
         raw = self.llm.chat_json(messages)
         try:
             return UserIntent.model_validate_json(raw)
@@ -71,7 +81,7 @@ class IntentParser:
                              "content": "上面的 JSON 不符合 Schema，请严格按 Schema 重新输出。"})
             return UserIntent.model_validate_json(self.llm.chat_json(messages))
 
-    def _build_messages(self, user_text, snapshot, awaiting_clarification):
+    def _build_messages(self, user_text, snapshot, awaiting_clarification, history=None):
         from lingxi.agent.schemas import intent_json_schema
 
         scene_brief = [
@@ -85,6 +95,11 @@ class IntentParser:
             messages.append({"role": "user", "content": q})
             messages.append({"role": "assistant", "content": a})
         context = f"当前场景对象:\n{json.dumps(scene_brief, ensure_ascii=False)}\n"
+        if history:
+            recent = "\n".join(
+                f"{'用户' if m['role'] == 'user' else '机器人'}：{m['content']}"
+                for m in history)
+            context += f"\n[最近对话]\n{recent}\n"
         if awaiting_clarification:
             context += f"\n[状态] 机器人刚问了澄清问题：「{awaiting_clarification}」，用户的话可能是在回答它。\n"
         messages.append({"role": "user", "content": context + f"\n用户说：{user_text}"})

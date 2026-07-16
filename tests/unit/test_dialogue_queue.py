@@ -30,7 +30,7 @@ class FakeParser:
         self._intents = list(intents)
         self.calls: list[tuple[str, str | None]] = []
 
-    def parse(self, user_text, snapshot, awaiting_clarification=None):
+    def parse(self, user_text, snapshot, awaiting_clarification=None, history=None):
         self.calls.append((user_text, awaiting_clarification))
         if not self._intents:
             raise AssertionError(f"FakeParser 耗尽，仍收到: {user_text!r}")
