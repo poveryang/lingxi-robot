@@ -30,10 +30,12 @@ BIN_TOP_Z = 2 * BIN_FLOOR_HALF_H + 2 * BIN_WALL_HALF_H  # 壁沿高度
 def is_point_in_bin(point: np.ndarray, bin_pos: np.ndarray,
                     inner_half: float = BIN_INNER_HALF,
                     top_z: float = BIN_TOP_Z) -> bool:
-    """纯几何判定：点是否在容器内腔中（xy 在内腔、z 低于壁沿上方一点）。"""
+    """纯几何判定：点是否在容器内腔中（xy 在内腔、z 不高于叠放允许高度）。
+
+    z 上界 top_z+0.08：容纳"物体落在盒内另一物体上"的情形（如圆柱立在方块顶，
+    中心 ≈0.08）——语义上它仍在盒子里；携带高度（≥0.2）不会误判。"""
     dx, dy = abs(point[0] - bin_pos[0]), abs(point[1] - bin_pos[1])
-    # z 上界放宽半个物体高度：物体落底后中心略高于底板
-    return bool(dx <= inner_half and dy <= inner_half and point[2] <= top_z + 0.03)
+    return bool(dx <= inner_half and dy <= inner_half and point[2] <= top_z + 0.08)
 
 
 def containment_of(obj_pos: np.ndarray, bin_positions: dict[str, np.ndarray]) -> Optional[str]:

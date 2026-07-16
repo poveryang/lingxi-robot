@@ -215,3 +215,39 @@ class TestPlaceOnNextToExecution:
             "圆柱应在蓝方块旁边"
         assert not session.world.grasped_id()
         assert any(e.kind == "plan_done" for e in events)
+
+
+class TestSameBinTwice:
+    """用户实测：两个物体先后放进同一个盒子（曾因中心占用导致验证误判 + 丢队列）。"""
+
+    def test_two_objects_same_bin(self, rig):
+        env, session, orch, events = rig
+        snap = orch.snapshot()
+        p1 = make_plan(TaskGoal(ActionType.PLACE_IN, "red_cube_01", "left_bin_01"), snap)
+        p2 = make_plan(TaskGoal(ActionType.PLACE_IN, "red_cylinder_01", "left_bin_01"), snap)
+        orch.submit(p1)
+        orch.submit(p2)
+        orch.wait(300)
+        assert session.world.containment("red_cube_01") == "left_bin_01"
+        assert session.world.containment("red_cylinder_01") == "left_bin_01", \
+            "第二个物体也应判定为在盒内"
+        assert [e.kind for e in events].count("plan_done") == 2
+
+
+class TestQueueSurvivesFailure:
+    def test_failed_task_does_not_drop_queue(self, rig):
+        env, session, orch, events = rig
+        # 注入两次抓取失败：重试预算耗尽 → 任务1失败；任务2必须照常执行
+        session.inject_fault("grasp_miss")
+        session.inject_fault("grasp_miss")
+        snap = orch.snapshot()
+        p1 = make_plan(TaskGoal(ActionType.PLACE_IN, "red_cube_01", "left_bin_01"), snap)
+        p2 = make_plan(TaskGoal(ActionType.PLACE_IN, "blue_cube_01", "right_bin_01"), snap)
+        orch.submit(p1)
+        orch.submit(p2)
+        orch.wait(300)
+        kinds = [e.kind for e in events]
+        assert "plan_failed" in kinds, "任务1应失败"
+        assert session.world.containment("blue_cube_01") == "right_bin_01", \
+            "任务1失败不应丢弃任务2"
+        assert any("继续执行后面的任务" in e.message for e in events if e.kind == "say")

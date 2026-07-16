@@ -124,6 +124,25 @@ def _pick_once(session, object_id: str, attempt: int) -> SkillResult:
                        message=f"已抓取 {object_id}")
 
 
+# 盒内候选释放点（相对盒中心）：中心优先，其后四个象限偏移（内腔半宽 0.065）
+_BIN_SPOTS = ((0.0, 0.0), (0.035, 0.035), (-0.035, -0.035), (0.035, -0.035), (-0.035, 0.035))
+
+
+def _free_spot_in_bin(session, object_id: str, target_id: str, bin_pos) -> tuple:
+    """在容器内腔找一个未被占用的释放点；全占则退回中心。"""
+    occupied = []
+    for oid, p in session.world.positions().items():
+        if oid == object_id or oid == target_id:
+            continue
+        if abs(p[0] - bin_pos[0]) < 0.09 and abs(p[1] - bin_pos[1]) < 0.09 and p[2] < 0.12:
+            occupied.append(p)
+    for dx, dy in _BIN_SPOTS:
+        x, y = bin_pos[0] + dx, bin_pos[1] + dy
+        if all(np.hypot(x - p[0], y - p[1]) > 0.045 for p in occupied):
+            return x, y
+    return bin_pos[0], bin_pos[1]
+
+
 @_guard
 def place_in(session, object_id: str, target_id: str) -> SkillResult:
     # ---- PRE_CHECK ----
@@ -137,8 +156,12 @@ def place_in(session, object_id: str, target_id: str) -> SkillResult:
     bin_pos = session.base_env.objects[target_id].pose.sp.p
     tcp_q = session.base_env.agent.tcp.pose.sp.q
 
+    # 盒内选空位：避开已在盒中的物体（否则释放在中心会砸在它们上面，
+    # 掉落姿态不可控且验证易误判——用户实测踩过）
+    rx, ry = _free_spot_in_bin(session, object_id, target_id, bin_pos)
+
     # ---- MOVE_OVER：容器上方（安全停止点）----
-    over_pose = sapien.Pose([bin_pos[0], bin_pos[1], CARRY_Z], tcp_q)
+    over_pose = sapien.Pose([rx, ry, CARRY_Z], tcp_q)
     if not session.move_to_pose(over_pose):
         return _fail("place_in", "move_over", SkillErrorCode.PLAN_FAILED,
                      f"无法规划到 {target_id} 上方")
@@ -147,7 +170,7 @@ def place_in(session, object_id: str, target_id: str) -> SkillResult:
                      f"{object_id} 在移动过程中掉落")
 
     # ---- DESCEND + RELEASE ----
-    release_pose = sapien.Pose([bin_pos[0], bin_pos[1], RELEASE_Z], tcp_q)
+    release_pose = sapien.Pose([rx, ry, RELEASE_Z], tcp_q)
     if not session.move_to_pose(release_pose):
         return _fail("place_in", "descend", SkillErrorCode.PLAN_FAILED, "下降段规划失败")
     session.open_gripper()

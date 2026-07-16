@@ -32,6 +32,10 @@ class PlanError(Exception):
     """计划不合法（含原因说明，可直接播报给用户）。"""
 
 
+class PlanAlreadySatisfied(PlanError):
+    """目标已经达成，无需执行（重规划路径应视为成功而非失败）。"""
+
+
 def _find(snapshot: list[dict], oid: str) -> Optional[dict]:
     return next((e for e in snapshot if e["id"] == oid), None)
 
@@ -73,7 +77,8 @@ def make_plan(goal: TaskGoal, snapshot: list[dict]) -> Plan:
         if tgt is None or "container" not in tgt["affordances"]:
             raise PlanError("目标容器不存在")
         if obj["state"].get("inside") == goal.target_id:
-            raise PlanError(f"{describe(goal.object_id)} 已经在{describe(goal.target_id)}里了")
+            raise PlanAlreadySatisfied(
+                f"{describe(goal.object_id)} 已经在{describe(goal.target_id)}里了")
         steps.append(PlanStep("pick", {"object_id": goal.object_id}))
         steps.append(PlanStep("place_in", {"object_id": goal.object_id,
                                            "target_id": goal.target_id}))

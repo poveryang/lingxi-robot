@@ -25,7 +25,13 @@ from typing import Callable, Optional
 
 import sapien
 
-from lingxi.agent.planner import Plan, PlanStep, make_plan, patch_plan_target
+from lingxi.agent.planner import (
+    Plan,
+    PlanAlreadySatisfied,
+    PlanStep,
+    make_plan,
+    patch_plan_target,
+)
 from lingxi.dialogue.resolver import describe
 from lingxi.skills.base import SkillErrorCode
 from lingxi.skills.core import CARRY_Z, LIFT_Z, SKILL_REGISTRY
@@ -171,12 +177,17 @@ class Orchestrator:
             while plan is not None:
                 outcome = self._execute_plan(plan)
                 with self._lock:
-                    if outcome == "plan_done" and self._queue:
+                    has_more = bool(self._queue)
+                    if outcome == "plan_cancelled":
+                        self._queue.clear()  # 取消 = 用户叫停一切
+                        plan = None
+                    elif has_more:
                         plan = self._queue.popleft()
                     else:
-                        if outcome != "plan_done":
-                            self._queue.clear()  # 失败/取消后不再继续后续任务
                         plan = None
+                # 单个任务失败不吞掉后续任务（曾发生验证误判连带丢弃排队任务）
+                if outcome == "plan_failed" and plan is not None:
+                    self._emit("say", "这个任务先放一放，我继续执行后面的任务。")
         except Exception as e:  # noqa: BLE001
             import traceback
 
@@ -239,6 +250,10 @@ class Orchestrator:
                 try:
                     new_plan = make_plan(plan.goal, self.session.world.snapshot())
                     steps = deque(new_plan.steps)
+                    continue
+                except PlanAlreadySatisfied:
+                    # 重规划发现目标其实已达成（如验证曾误判）→ 按成功收尾
+                    steps.clear()
                     continue
                 except Exception as e:  # noqa: BLE001
                     outcome_msg = f"重新规划失败：{e}"
