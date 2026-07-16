@@ -159,19 +159,33 @@ class Orchestrator:
 
     # ---------------- 机器人线程 ----------------
     def _run_plan(self, first_plan: Plan):
-        """队列 worker：顺序执行当前计划与后续排队计划。"""
+        """队列 worker：顺序执行当前计划与后续排队计划。
+
+        兜底 try/except：机器人线程内任何未捕获异常都不允许让状态卡死在
+        EXECUTING（否则 UI 永久冻结）——记日志、播报失败、回到 IDLE。
+        """
         plan: Optional[Plan] = first_plan
-        while plan is not None:
-            outcome = self._execute_plan(plan)
+        try:
+            while plan is not None:
+                outcome = self._execute_plan(plan)
+                with self._lock:
+                    if outcome == "plan_done" and self._queue:
+                        plan = self._queue.popleft()
+                    else:
+                        if outcome != "plan_done":
+                            self._queue.clear()  # 失败/取消后不再继续后续任务
+                        plan = None
+        except Exception as e:  # noqa: BLE001
+            import traceback
+
+            self._log({"type": "robot_thread_crash", "error": repr(e),
+                       "traceback": traceback.format_exc()})
             with self._lock:
-                if outcome == "plan_done" and self._queue:
-                    plan = self._queue.popleft()
-                else:
-                    if outcome != "plan_done":
-                        self._queue.clear()  # 失败/取消后不再继续后续任务
-                    plan = None
-        with self._lock:
-            self.state = RobotState.IDLE
+                self._queue.clear()
+            self._emit("plan_failed", f"执行线程出现内部错误（{e}），已停止。请重置场景后重试。")
+        finally:
+            with self._lock:
+                self.state = RobotState.IDLE
 
     def _execute_plan(self, plan: Plan) -> str:
         self._task_count += 1
@@ -295,7 +309,8 @@ class Orchestrator:
 
     def _log(self, record: dict):
         if self.logger:
-            kind = record.pop("type", "event")
+            rtype = record.pop("type", "event")
+            kind = record.pop("kind", rtype)  # 事件用事件名，其余用记录类型
             self.logger.log("exec", kind, state=self.state.value, **record)
 
     def close(self):

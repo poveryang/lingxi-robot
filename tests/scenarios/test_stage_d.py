@@ -31,13 +31,17 @@ def wait_until(pred, timeout=60.0, interval=0.05):
 
 
 @pytest.fixture()
-def rig():
+def rig(tmp_path):
+    from lingxi.obs import JsonlLogger
+
     env = gym.make("DeskCollaboration-v1", obs_mode="none", control_mode="pd_joint_pos",
                    render_mode="rgb_array", reward_mode="none", sim_backend="physx_cpu")
     env.reset(seed=42)
     session = RobotSession(env, capture_every=10**9)  # 测试不录像
     events = []
-    orch = Orchestrator(session, on_event=events.append)
+    # 挂真实日志器：日志路径的崩溃（曾发生 kind 撞名 TypeError）必须被测试穿透
+    orch = Orchestrator(session, on_event=events.append,
+                        logger=JsonlLogger(tmp_path / "exec.jsonl"))
     yield env, session, orch, events
     orch.cancel()
     orch.wait(60)
