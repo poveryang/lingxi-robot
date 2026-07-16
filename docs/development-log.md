@@ -180,3 +180,13 @@ OpenAI 兼容接口；未来可能换 qwen3.7-plus/qwen3.6-flash + fun-asr-realt
   失败/取消清空队列
 - 验收：单元 34 + LLM 10（含用户原话三用例）+ 仿真 12（队列顺序执行、取消清队列），
   56/56 全绿；E2E 实跑用户原对话，三任务连续执行三段视频落盘
+
+## 2026-07-15（续）— 阶段 E1：Gradio 演示界面
+
+- `src/lingxi/ui/app.py` + `scripts/run_ui.py`：左侧机器人视角实时画面 + 状态/队列/
+  场景对象面板，右侧对话 + 暂停/继续/取消/注入失败/重置按钮
+- 线程安全：env.render 只在机器人线程（执行中经 capture_frame → last_frame）或
+  确认空闲时调用；执行事件经线程安全队列由 gr.Timer(0.5s) 刷入对话流
+- 踩坑：gradio 6.x Chatbot 移除了 type/height 参数（messages 格式已默认）
+- 验证：headless 启动 HTTP 200，gradio_client 冒烟对话正常（DeepSeek 实时应答）
+- 用法：uv run python scripts/run_ui.py，浏览器开 http://<服务器IP>:7860

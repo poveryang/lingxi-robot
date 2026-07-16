@@ -70,7 +70,9 @@ class RobotSession:
         frame = self.env.render()
         if hasattr(frame, "cpu"):
             frame = frame.cpu().numpy()
-        self.frames.append(frame[0] if frame.ndim == 4 else frame)
+        frame = frame[0] if frame.ndim == 4 else frame
+        self.frames.append(frame)
+        self.last_frame = frame  # UI 实时画面用（避免跨线程调用 render）
 
     def _arm_qpos(self) -> np.ndarray:
         n_arm = len(self.planner.planner.joint_vel_limits)
