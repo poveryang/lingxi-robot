@@ -52,7 +52,16 @@ docs/               # 规划书、架构、交互设计、开发日志
 ## 开发阶段
 
 - [x] 阶段 A：环境和动作基线（headless 运行 + PickCube + 视频保存）
-- [ ] 阶段 B：确定性技能闭环（pick / place_in / verify，不接 LLM）
-- [ ] 阶段 C：自然语言与主动询问（歧义检测、澄清）
-- [ ] 阶段 D：规划、反馈和失败恢复
-- [ ] 阶段 E：Gradio 界面和演示增强
+- [x] 阶段 B：确定性技能闭环（pick / place_in / verify，不接 LLM）
+- [x] 阶段 C：自然语言与主动询问（DeepSeek，歧义检测、澄清）
+- [x] 阶段 D：规划、反馈、失败恢复、中断处理、复合任务队列
+- [x] 阶段 E：Gradio 界面 + 技能五件套收 P0（**P0 十六项全部完成**）
+- [ ] 阶段 F：多场景框架 + 工业流水线（常驻指令模式）
+- [ ] 阶段 G：RGBD 感知（颜色分割 + 深度反投影，真值兜底）
+- [ ] 阶段 H：语音交互（fun-asr-realtime + cosyvoice-v3-flash）
+
+后续计划详见 [docs/roadmap-v2.md](docs/roadmap-v2.md)。
+
+主要入口：`scripts/run_ui.py`（Web 演示）｜ `scripts/run_demo.py`（终端全链路）｜
+`scripts/run_dialogue_demo.py`（纯语言层）｜ 测试：`uv run pytest`（单元）、
+`-m llm`（语言场景）、`-m slow`（仿真执行）
