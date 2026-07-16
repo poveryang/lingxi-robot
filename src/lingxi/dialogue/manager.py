@@ -62,6 +62,7 @@ class DialogueTurn:
     goals: list[TaskGoal] = field(default_factory=list)
     control: Optional[str] = None
     patch_target_id: Optional[str] = None
+    standing_rule: Optional[object] = None  # StandingRule：常驻指令（流水线持续分拣）
 
     @property
     def goal(self) -> Optional[TaskGoal]:
@@ -84,12 +85,13 @@ class _PendingTask:
 class DialogueManager:
     HISTORY_TURNS = 10  # 滚动对话窗口（指代消解用），user+assistant 共 10 条
 
-    def __init__(self, parser: IntentParser | None = None, logger=None):
+    def __init__(self, parser: IntentParser | None = None, logger=None, scene=None):
         self.parser = parser or IntentParser()
         self.state = DialogueState.IDLE
         self._queue: list[_PendingTask] = []
         self._last_question: str = ""
         self.logger = logger  # JsonlLogger | None
+        self.scene = scene    # SceneSpec | None：场景说明注入 prompt、常驻指令门限
         from collections import deque
         self.history = deque(maxlen=self.HISTORY_TURNS)
 
@@ -122,7 +124,8 @@ class DialogueManager:
                     if self.state == DialogueState.WAITING_CLARIFICATION else None)
         try:
             intent = self.parser.parse(user_text, snapshot, awaiting_clarification=awaiting,
-                                       history=list(self.history))
+                                       history=list(self.history),
+                                       scene_desc=self.scene.description if self.scene else None)
         except ParseError as e:
             if self.logger:
                 self.logger.log("dialogue", "parse_error", user_text=user_text, error=str(e))
@@ -143,6 +146,9 @@ class DialogueManager:
         if intent.intent == IntentType.TASK:
             if not intent.tasks:
                 return DialogueTurn(reply="你想让我抓取哪个物体？", state=self.state)
+            standing = next((t for t in intent.tasks if t.standing), None)
+            if standing is not None:
+                return self._start_standing(standing, snapshot)
             tasks = self._merge_pick_place(intent.tasks)
             self._queue = [
                 _PendingTask(action=t.action, object_query=t.object_query,
@@ -194,6 +200,32 @@ class DialogueManager:
                 tasks=intent.tasks[1:],  # 澄清之外追加的新任务保留
             )
         return intent
+
+    _COLOR_CN = {"red": "红色", "blue": "蓝色", "gray": "灰色", "yellow": "黄色"}
+
+    def _start_standing(self, task, snapshot: list[dict]) -> DialogueTurn:
+        """常驻指令：解析目标容器后产出 StandingRule（匹配触发由编排器确定性执行）。"""
+        from lingxi.agent.schemas import StandingRule
+
+        if task.action != ActionType.PLACE_IN or task.target_query is None:
+            return DialogueTurn(reply="持续任务目前支持'把某类物体放进某个容器'，"
+                                      "请告诉我放进哪个容器。", state=self.state)
+        res = resolve_target(task.target_query, snapshot)
+        if res.status != ResolutionStatus.RESOLVED:
+            return DialogueTurn(reply="你希望持续放进哪个容器？", state=self.state)
+        q = task.object_query
+        what = ((self._COLOR_CN.get(q.color, "") if q.color else "")
+                + ("零件" if self.scene and self.scene.key == "conveyor" else "物体"))
+        rule = StandingRule(
+            action=task.action, object_query=q, target_id=res.matched_id,
+            description=f"{what} → {describe(res.matched_id)}",
+            # 拾取区覆盖停止线(0.06)与前两个排队位(0.115/0.17)——
+            # 不匹配的零件停在线首时，后面的目标零件仍可达
+            x_max=0.19 if self.scene and self.scene.continuous else None,
+        )
+        reply = (f"收到。我会持续把{what}放进{describe(res.matched_id)}，"
+                 f"新来的也会自动处理。你可以随时说'停止'。")
+        return DialogueTurn(reply=reply, state=self.state, standing_rule=rule)
 
     def _duplicates_pending(self, task) -> bool:
         """追加任务是否只是当前待澄清任务的复述（避免展开后重复执行）。"""

@@ -12,12 +12,12 @@ from typing import Optional
 
 import numpy as np
 
+from lingxi.scene.catalog import OBJECT_META
 from lingxi.simulation.desk_scene import (
     BIN_FLOOR_HALF_H,
     BIN_INNER_HALF,
     BIN_LAYOUT,
     BIN_WALL_HALF_H,
-    OBJECT_META,
 )
 
 PICKABLE_IDS = [oid for oid, m in OBJECT_META.items() if "pickable" in m["affordances"]]
@@ -111,6 +111,8 @@ class WorldModel:
 
     def grasped_id(self) -> Optional[str]:
         for oid in PICKABLE_IDS:
+            if oid not in self.env.objects:  # 目录是全场景合并的，按当前环境过滤
+                continue
             if bool(self.env.agent.is_grasping(self.env.objects[oid]).item()):
                 return oid
         return None
@@ -120,7 +122,7 @@ class WorldModel:
 
     def containment(self, obj_id: str) -> Optional[str]:
         pos = self.positions()
-        bins = {bid: pos[bid] for bid in CONTAINER_IDS}
+        bins = {bid: pos[bid] for bid in CONTAINER_IDS if bid in pos}
         return containment_of(pos[obj_id], bins)
 
     def is_grasped(self, obj_id: str) -> bool:

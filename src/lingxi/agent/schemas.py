@@ -58,6 +58,8 @@ class TaskSpec(BaseModel):
     reference_query: Optional[ObjectQuery] = None       # place_on/place_next_to 的参照物体
     # 用户明确说"所有/全部/每个"时置 true：匹配到的所有物体都执行
     all_matching: bool = False
+    # 常驻任务：持续监控场景，之后新出现的匹配物体也执行（流水线"来一个处理一个"）
+    standing: bool = False
 
 
 class UserIntent(BaseModel):
@@ -72,6 +74,15 @@ class UserIntent(BaseModel):
     select_all: bool = False
     control: Optional[ControlType] = None
     reply_text: str = Field(default="", description="给用户的自然语言答复（chitchat/unsupported 时必填）")
+
+
+class StandingRule(BaseModel):
+    """常驻指令：程序侧持久化的分拣规则（LLM 只负责翻译出它，匹配与触发全部确定性）。"""
+    action: ActionType
+    object_query: ObjectQuery
+    target_id: str
+    description: str = ""            # 播报用（"红色零件 → 废料盒"）
+    x_max: Optional[float] = None    # 拾取区门限（零件停稳才处理）
 
 
 def intent_json_schema() -> dict:

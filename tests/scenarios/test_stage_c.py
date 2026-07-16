@@ -180,3 +180,34 @@ class TestClarifyWithFollowupTask:
         assert ("red_cylinder_01", "left_bin_01") in ids
         assert ("blue_cube_01", "right_bin_01") in ids
         assert len(ids) == 3
+
+
+class TestStandingLanguage:
+    """流水线场景：持续分拣话术 → StandingRule（llm 标记）。"""
+
+    def _conveyor_snapshot(self):
+        from lingxi.scene.catalog import CONVEYOR_OBJECTS
+        from lingxi.simulation.conveyor_scene import BIN_LAYOUT as CB
+        pos = {"part_red_01": np.array([0.06, 0.0, 0.03]),
+               "part_blue_01": np.array([0.115, 0.0, 0.03])}
+        pos.update({bid: np.array([x, y, 0.0]) for bid, (x, y) in CB.items()})
+        return build_snapshot(pos)
+
+    def test_standing_rule_from_utterance(self):
+        from lingxi.dialogue.manager import DialogueManager
+        from lingxi.scene.registry import SCENES
+        dm = DialogueManager(scene=SCENES["conveyor"])
+        turn = dm.handle("把流水线上的红色零件都挑到废料盒里", self._conveyor_snapshot())
+        assert turn.standing_rule is not None
+        assert turn.standing_rule.target_id == "defect_bin_01"
+        assert turn.standing_rule.object_query.color == "red"
+        assert turn.standing_rule.x_max == 0.19
+        assert "停止" in turn.reply  # 告知用户可随时叫停
+
+    def test_stop_ends_standing(self):
+        from lingxi.dialogue.manager import DialogueManager
+        from lingxi.scene.registry import SCENES
+        dm = DialogueManager(scene=SCENES["conveyor"])
+        dm.handle("把流水线上的红色零件都挑到废料盒里", self._conveyor_snapshot())
+        turn = dm.handle("停止分拣", self._conveyor_snapshot())
+        assert turn.control == "cancel", "监控中'停止'应终止常驻任务而非暂停"

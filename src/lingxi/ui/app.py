@@ -17,32 +17,28 @@ from collections import deque
 from pathlib import Path
 
 import gradio as gr
-import gymnasium as gym
-
-import lingxi.simulation.desk_scene  # noqa: F401 - 注册环境
 from lingxi.agent.llm_client import LLMClient
 from lingxi.agent.parser import IntentParser
 from lingxi.agent.planner import PlanError, make_plan
 from lingxi.dialogue.manager import DialogueManager
 from lingxi.execution.orchestrator import Orchestrator, RobotState
-from lingxi.execution.session import RobotSession
+from lingxi.scene.registry import SCENES, build_scene
 from lingxi.obs import new_session_logger
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
-STATE_CN = {"idle": "空闲", "executing": "执行中", "paused": "已暂停", "cancelling": "取消中"}
+STATE_CN = {"idle": "空闲", "executing": "执行中", "monitoring": "监控中",
+            "paused": "已暂停", "cancelling": "取消中"}
 
 
 class LingxiApp:
-    def __init__(self, seed: int = 42):
+    def __init__(self, seed: int = 42, scene_key: str = "desk"):
         self.seed = seed
         self.logger = new_session_logger("ui")
-        self.env = gym.make(
-            "DeskCollaboration-v1", obs_mode="none", control_mode="pd_joint_pos",
-            render_mode="rgb_array", reward_mode="none", sim_backend="physx_cpu",
-        )
-        self.env.reset(seed=seed)
-        self.session = RobotSession(self.env)
+        self._build(scene_key)
+
+    def _build(self, scene_key: str):
+        self.spec, self.env, self.session = build_scene(scene_key, seed=self.seed)
         self.session.last_frame = None
         self._events: deque = deque()
         self.orch = Orchestrator(
@@ -52,13 +48,29 @@ class LingxiApp:
             logger=self.logger,
         )
         self.dm = DialogueManager(
-            parser=IntentParser(LLMClient(logger=self.logger)), logger=self.logger)
+            parser=IntentParser(LLMClient(logger=self.logger)), logger=self.logger,
+            scene=self.spec)
         # 服务端权威对话记录
         self._chat_lock = threading.Lock()
         self.chat_log: list[dict] = []
         # 对话状态锁（dm/orch 提交互斥；不覆盖 LLM 调用以外的刷新路径）
         self._dm_lock = threading.Lock()
         self._refresh_idle_frame()
+
+    def switch_scene(self, scene_cn: str):
+        key = next((k for k, sp in SCENES.items() if sp.cn_name == scene_cn), "desk")
+        self.logger.log("ui", "switch_scene", scene=key)
+        self.orch.cancel()
+        self.orch.wait(90)
+        self.orch.close()
+        self.env.close()
+        with self._chat_lock:
+            self.chat_log = []
+            self._events.clear()
+        self._build(scene_key=key)
+        self._refresh_idle_frame()
+        self._append("assistant", f"已切换到{self.spec.cn_name}场景。{self.spec.ui_hint}")
+        return self.history(), self.camera_frame(), self.status_text()
 
     # ---------------- 对话记录（唯一权威） ----------------
     def _append(self, role: str, content: str):
@@ -87,6 +99,8 @@ class LingxiApp:
         state = STATE_CN.get(self.orch.state.value, self.orch.state.value)
         queued = len(self.orch._queue)
         lines = [f"**机器人状态**：{state}" + (f"（队列 {queued} 个任务）" if queued else "")]
+        if self.orch._standing is not None:
+            lines.append(f"**持续任务**：{self.orch._standing.description}")
         lines.append("**场景对象**：")
         for e in self.orch.snapshot():
             mark = ""
@@ -127,6 +141,9 @@ class LingxiApp:
                 }[turn.control]()
                 if not ok and turn.control in ("pause", "resume", "cancel"):
                     replies.append("（当前没有正在执行的任务）")
+            if turn.standing_rule is not None:
+                if not self.orch.start_standing(turn.standing_rule):
+                    replies.append("我正在忙，请先说'取消'再下达持续任务。")
             if turn.goals:
                 for goal in turn.goals:
                     try:
@@ -190,8 +207,11 @@ class LingxiApp:
 def build_app(seed: int = 42) -> gr.Blocks:
     app = LingxiApp(seed=seed)
     with gr.Blocks(title="灵犀桌面机器人") as demo:
-        gr.Markdown("# 灵犀桌面机器人\n听得懂、问得清、做得到。试试：**把红色的东西放进左边盒子**；"
-                    "被追问时可以选一个，也可以说\"都移\"；执行中可随时说：停一下 / 继续 / 取消 / 改放到右边。")
+        gr.Markdown("# 灵犀桌面机器人\n听得懂、问得清、做得到。")
+        with gr.Row():
+            scene_dd = gr.Dropdown(choices=[sp.cn_name for sp in SCENES.values()],
+                                   value=app.spec.cn_name, label="场景", scale=2)
+            hint_md = gr.Markdown(app.spec.ui_hint)
         with gr.Row():
             with gr.Column(scale=5):
                 camera = gr.Image(value=app.camera_frame(), label="机器人视角", interactive=False)
@@ -212,6 +232,9 @@ def build_app(seed: int = 42) -> gr.Blocks:
         b_cancel.click(app.btn_cancel, None, chat)
         b_fault.click(app.btn_fault, None, chat)
         b_reset.click(app.btn_reset, None, chat)
+        scene_dd.change(app.switch_scene, scene_dd, [chat, camera, status])
+        scene_dd.change(lambda cn: next(sp.ui_hint for sp in SCENES.values()
+                                        if sp.cn_name == cn), scene_dd, hint_md)
         timer = gr.Timer(0.15)  # ~6-7fps；只做只读搬运，负载可忽略
         timer.tick(app.tick, None, [chat, camera, status])
     return demo

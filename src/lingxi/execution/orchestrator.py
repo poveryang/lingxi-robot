@@ -32,6 +32,7 @@ from lingxi.agent.planner import (
     make_plan,
     patch_plan_target,
 )
+from lingxi.dialogue.manager import TaskGoal
 from lingxi.dialogue.resolver import describe
 from lingxi.skills.base import SkillErrorCode
 from lingxi.skills.core import CARRY_Z, LIFT_Z, SKILL_REGISTRY
@@ -40,8 +41,12 @@ from lingxi.skills.core import CARRY_Z, LIFT_Z, SKILL_REGISTRY
 class RobotState(str, Enum):
     IDLE = "idle"
     EXECUTING = "executing"
+    MONITORING = "monitoring"   # 常驻指令：空闲步进推动世界 + 规则匹配
     PAUSED = "paused"
     CANCELLING = "cancelling"
+
+
+from lingxi.agent.schemas import StandingRule  # noqa: E402 - 纯数据类，无循环依赖
 
 
 @dataclass
@@ -77,6 +82,9 @@ class Orchestrator:
         self._thread: Optional[threading.Thread] = None
         self._queue: deque[Plan] = deque()
         self._patch_target: Optional[str] = None
+        self._standing: Optional[StandingRule] = None
+        self._standing_done: set = set()
+        self._in_plan = False
         self._task_count = 0
         self._snapshot: list[dict] = session.world.snapshot()
         self._snap_counter = 0
@@ -122,7 +130,7 @@ class Orchestrator:
         return True
 
     def pause(self) -> bool:
-        if self.state != RobotState.EXECUTING:
+        if self.state not in (RobotState.EXECUTING, RobotState.MONITORING):
             return False
         self.control.request_pause()
         self.state = RobotState.PAUSED
@@ -132,15 +140,21 @@ class Orchestrator:
     def resume(self) -> bool:
         if self.state != RobotState.PAUSED:
             return False
-        self.state = RobotState.EXECUTING
+        self.state = (RobotState.EXECUTING if self._in_plan
+                      else RobotState.MONITORING if self._standing
+                      else RobotState.EXECUTING)
         self.control.resume()
         self._emit("resumed", "继续执行。")
         return True
 
     def cancel(self) -> bool:
-        """取消当前任务并清空排队任务。"""
-        if self.state not in (RobotState.EXECUTING, RobotState.PAUSED):
+        """取消当前任务、清空队列；监控模式下同时停止监控。"""
+        if self.state not in (RobotState.EXECUTING, RobotState.PAUSED,
+                              RobotState.MONITORING):
             return False
+        if self._standing:
+            self._standing = None
+            self._emit("standing_stopped", "已停止持续分拣。")
         with self._lock:
             dropped = len(self._queue)
             self._queue.clear()
@@ -149,6 +163,102 @@ class Orchestrator:
         self.state = RobotState.CANCELLING
         self.control.request_cancel()
         return True
+
+    # ---------------- 常驻指令（监控模式） ----------------
+    def start_standing(self, rule: StandingRule) -> bool:
+        with self._lock:
+            if self.state != RobotState.IDLE:
+                return False
+            self.state = RobotState.MONITORING
+        self.control.reset()
+        self._standing = rule
+        self._standing_done = set()
+        self._last_positions = {}
+        self._patch_target = None
+        self._log({"type": "standing_started", "rule": rule.description,
+                   "target": rule.target_id})
+        self._thread = threading.Thread(target=self._standing_loop, daemon=True)
+        self._thread.start()
+        return True
+
+    def _standing_loop(self):
+        from lingxi.skills.base import SkillCancelled
+
+        try:
+            while self._standing is not None:
+                plan = None
+                with self._lock:
+                    if self._queue:
+                        plan = self._queue.popleft()
+                if plan is None:
+                    plan = self._match_standing_rule()
+                if plan is not None:
+                    with self._lock:
+                        self.state = RobotState.EXECUTING
+                        self._in_plan = True
+                    outcome = self._execute_plan(plan)
+                    self._in_plan = False
+                    if outcome == "plan_cancelled" or self._standing is None:
+                        break
+                    with self._lock:
+                        self.state = RobotState.MONITORING
+                else:
+                    try:
+                        self.session.settle(8)  # 空闲步进：皮带前进、画面更新
+                    except SkillCancelled:
+                        break
+        except Exception as e:  # noqa: BLE001 - 与 _run_plan 同款兜底
+            import traceback
+
+            self._log({"type": "robot_thread_crash", "error": repr(e),
+                       "traceback": traceback.format_exc()})
+            self._emit("plan_failed", f"监控线程出现内部错误（{e}），已停止。")
+        finally:
+            self._standing = None
+            self._in_plan = False
+            with self._lock:
+                self._queue.clear()
+                self.state = RobotState.IDLE
+
+    def _match_standing_rule(self) -> Optional[Plan]:
+        """规则匹配（确定性）：拾取区内、已停稳、未处理过、符合查询条件的第一个对象。
+
+        静止判定：与上一监控周期位置比较，仍在皮带上移动的零件不匹配
+        （对移动零件计算的抓取位姿会扑空——诊断实测过）。"""
+        rule = self._standing
+        if rule is None:
+            return None
+        snap = self.session.world.snapshot()
+        prev = getattr(self, "_last_positions", {})
+        self._last_positions = {e["id"]: e["state"]["position"] for e in snap
+                                if "pickable" in e["affordances"]}
+        for e in snap:
+            if "pickable" not in e["affordances"] or e["state"].get("grasped"):
+                continue
+            if e["id"] in self._standing_done or e["state"].get("inside"):
+                continue
+            q = rule.object_query
+            if q.color and e["attributes"].get("color") != q.color:
+                continue
+            if q.shape and e["attributes"].get("shape") != q.shape:
+                continue
+            pos = e["state"]["position"]
+            if rule.x_max is not None:
+                if pos[0] > rule.x_max:
+                    continue
+                last = prev.get(e["id"])
+                if last is None or abs(pos[0] - last[0]) > 1e-4:
+                    continue  # 还在移动，等停稳
+            try:
+                goal = TaskGoal(rule.action, e["id"], rule.target_id)
+                plan = make_plan(goal, snap)
+            except Exception:  # noqa: BLE001 - 无法规划的对象跳过，不阻塞监控
+                self._standing_done.add(e["id"])
+                continue
+            self._standing_done.add(e["id"])
+            self._emit("say", f"发现{describe(e['id'])}，开始处理。")
+            return plan
+        return None
 
     def patch_target(self, new_target_id: str) -> bool:
         """执行中改目标容器（局部修改，不整体重来）。"""

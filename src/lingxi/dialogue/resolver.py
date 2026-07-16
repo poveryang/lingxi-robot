@@ -91,11 +91,7 @@ def _to_resolution(hits: list[dict]) -> Resolution:
     return Resolution(ResolutionStatus.AMBIGUOUS, candidates=hits)
 
 
-# 中文名称表：澄清问题的模板措辞用
-CN_NAME = {
-    "red_cube_01": "红色方块", "red_cylinder_01": "红色圆柱体", "blue_cube_01": "蓝色方块",
-    "left_bin_01": "左边的灰色盒子", "right_bin_01": "右边的黄色盒子",
-}
+from lingxi.scene.catalog import CN_NAMES as CN_NAME  # noqa: E402
 
 
 def describe(entry_or_id) -> str:

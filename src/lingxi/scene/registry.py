@@ -1,0 +1,64 @@
+"""场景注册表：预置场景的元数据与统一构建入口。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class SceneSpec:
+    key: str
+    env_id: str
+    cn_name: str
+    description: str          # 注入 LLM 上下文的场景说明
+    ui_hint: str              # UI 页头提示
+    continuous: bool = False  # 动态场景（需要空闲步进推动世界）
+    env_kwargs: dict = field(default_factory=dict)
+
+
+SCENES: dict[str, SceneSpec] = {
+    "desk": SceneSpec(
+        key="desk",
+        env_id="DeskCollaboration-v1",
+        cn_name="桌面协作",
+        description="桌面场景：红色方块、红色圆柱体、蓝色方块，左边灰色盒子和右边黄色盒子。",
+        ui_hint="试试：把红色的东西放进左边盒子；被追问时可以选一个，也可以说\"都移\"。",
+    ),
+    "conveyor": SceneSpec(
+        key="conveyor",
+        env_id="ConveyorLine-v1",
+        cn_name="工业流水线",
+        description=(
+            "工业流水线场景：传送带持续送来红色零件（缺陷件）和蓝色零件（合格件），"
+            "左边是灰色废料盒，右边是黄色成品盒。用户下达持续分拣规则"
+            "（如'把红色零件都放进废料盒'）时应视为常驻任务（standing=true）。"),
+        ui_hint="试试：把流水线上的红色零件都挑到废料盒里（下达后自动持续分拣，可随时说停止）。",
+        continuous=True,
+    ),
+}
+
+
+def build_scene(key: str, seed: int = 42, **extra_env_kwargs):
+    """构建场景：env + RobotSession（含世界推进回调挂接）。"""
+    import gymnasium as gym
+
+    import lingxi.simulation.conveyor_scene  # noqa: F401 - 注册环境
+    import lingxi.simulation.desk_scene  # noqa: F401
+    from lingxi.execution.session import RobotSession
+
+    spec = SCENES[key]
+    env = gym.make(
+        spec.env_id,
+        obs_mode="none",
+        control_mode="pd_joint_pos",
+        render_mode="rgb_array",
+        reward_mode="none",
+        sim_backend="physx_cpu",
+        **{**spec.env_kwargs, **extra_env_kwargs},
+    )
+    env.reset(seed=seed)
+    session = RobotSession(env)
+    base = env.unwrapped
+    if hasattr(base, "on_sim_step"):
+        session.step_listeners.append(base.on_sim_step)
+    return spec, env, session

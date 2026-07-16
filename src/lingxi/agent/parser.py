@@ -26,12 +26,15 @@ place_next_to（放到某物体旁边，参照物填 reference_query）。
 - 一句话包含多个任务（如"把A放X，把B放Y"）→ intent=task，tasks 数组按顺序列出每个子任务；
 - place_in/place_on/place_next_to 已包含抓取过程，不要拆成 pick+place 两个任务；\
 pick 只用于"拿起来/举着"这类只抓不放的指令；
+- 持续性任务（流水线场景说"把…都放进…"，或用户说"一直/持续/每当来一个就…"）\
+→ standing=true（常驻规则，之后新出现的匹配物体也自动处理）；
 - 用户说"所有/全部/每个东西"→ 对应子任务 all_matching=true；
 - 超出能力的请求（搬桌子、倒水、开灯等）→ intent=unsupported，并在 reply_text 里\
 说明能力边界、给出可行的替代建议；
 - 问候/闲聊/询问能力 → intent=chitchat，reply_text 里友好回应；
-- "停/暂停/等一下"→ control=pause；"继续"→ control=resume；"取消/算了"→ control=cancel；\
-"改成…/换成…"→ control=modify 且同时给出新的 object_query/target_query；
+- "暂停/等一下/先停一下"→ control=pause（可继续）；"继续"→ control=resume；\
+"取消/算了/停止/不用做了/结束"→ control=cancel（终止任务；持续分拣进行中说"停止/停止分拣"\
+即结束整个常驻任务）；"改成…/换成…"→ control=modify 且同时给出新的 object_query/target_query；
 - 若当前处于"等待用户澄清"状态且用户的话是在回答澄清问题 → intent=clarify_answer：\
 选某一个 → object_query 给出选择条件；说"都要/都移/两个都"→ select_all=true；\
 澄清回答后面还带了新任务（如"都移进去，然后剩下的放右边"）→ 新任务放进 tasks 数组。
@@ -72,6 +75,10 @@ FEWSHOT = [
      '"reply_text":""}'),
     ("都移过去",
      '{"intent":"clarify_answer","select_all":true,"reply_text":""}'),
+    ("把流水线上的红色零件都放进废料盒",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"red"},'
+     '"target_query":{"position_hint":"left"},"all_matching":true,"standing":true}],'
+     '"reply_text":""}'),
     ("把桌子搬走",
      '{"intent":"unsupported","reply_text":"我的机械臂只能操作桌面上的小型物体，'
      '没办法搬动桌子。可以让我帮你把方块或圆柱放进盒子里。"}'),
@@ -88,14 +95,16 @@ class IntentParser:
 
     def parse(self, user_text: str, snapshot: list[dict],
               awaiting_clarification: str | None = None,
-              history: list[dict] | None = None) -> UserIntent:
+              history: list[dict] | None = None,
+              scene_desc: str | None = None) -> UserIntent:
         """history: 最近若干轮 [{"role": "user"|"assistant", "content": 文本}]，
         用于指代消解（"也放进去/另一个/最后一个"）。
 
         失败语义：抛 ParseError（含原因），不会抛底层异常。"""
         from lingxi.agent.llm_client import LLMInvalidResponse
 
-        messages = self._build_messages(user_text, snapshot, awaiting_clarification, history)
+        messages = self._build_messages(user_text, snapshot, awaiting_clarification,
+                                        history, scene_desc)
         try:
             raw = self.llm.chat_json(messages)
         except LLMInvalidResponse as e:
@@ -112,7 +121,8 @@ class IntentParser:
             except (ValidationError, LLMInvalidResponse) as e:
                 raise ParseError(f"意图解析两次失败: {e}") from first_err
 
-    def _build_messages(self, user_text, snapshot, awaiting_clarification, history=None):
+    def _build_messages(self, user_text, snapshot, awaiting_clarification,
+                        history=None, scene_desc=None):
         from lingxi.agent.schemas import intent_json_schema
 
         scene_brief = [
@@ -125,7 +135,10 @@ class IntentParser:
         for q, a in FEWSHOT:
             messages.append({"role": "user", "content": q})
             messages.append({"role": "assistant", "content": a})
-        context = f"当前场景对象:\n{json.dumps(scene_brief, ensure_ascii=False)}\n"
+        context = ""
+        if scene_desc:
+            context += f"[场景说明] {scene_desc}\n\n"
+        context += f"当前场景对象:\n{json.dumps(scene_brief, ensure_ascii=False)}\n"
         if history:
             recent = "\n".join(
                 f"{'用户' if m['role'] == 'user' else '机器人'}：{m['content']}"

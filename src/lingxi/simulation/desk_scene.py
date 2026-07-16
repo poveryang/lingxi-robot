@@ -42,19 +42,8 @@ BIN_LAYOUT = {
     "right_bin_01": (-0.02, 0.28),
 }
 
-# 语义属性：真值场景图的数据源
-OBJECT_META = {
-    "red_cube_01": dict(category="cube", color="red", shape="cube",
-                        affordances=["pickable", "stackable"]),
-    "red_cylinder_01": dict(category="cylinder", color="red", shape="cylinder",
-                            affordances=["pickable"]),
-    "blue_cube_01": dict(category="cube", color="blue", shape="cube",
-                         affordances=["pickable", "stackable"]),
-    "left_bin_01": dict(category="bin", color="gray", shape="box",
-                        affordances=["container"], position_hint="left"),
-    "right_bin_01": dict(category="bin", color="yellow", shape="box",
-                         affordances=["container"], position_hint="right"),
-}
+# 语义属性统一放 lingxi/scene/catalog.py（全场景对象目录）
+from lingxi.scene.catalog import DESK_OBJECTS as OBJECT_META  # noqa: E402
 
 COLOR_RGBA = {
     "red": [1.0, 0.1, 0.1, 1.0],
