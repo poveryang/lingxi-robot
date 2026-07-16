@@ -115,10 +115,22 @@ class DialogueManager:
         return turn
 
     def _handle(self, user_text: str, snapshot: list[dict]) -> DialogueTurn:
+        from lingxi.agent.llm_client import LLMCacheMiss
+        from lingxi.agent.parser import ParseError
+
         awaiting = (self._last_question
                     if self.state == DialogueState.WAITING_CLARIFICATION else None)
-        intent = self.parser.parse(user_text, snapshot, awaiting_clarification=awaiting,
-                                   history=list(self.history))
+        try:
+            intent = self.parser.parse(user_text, snapshot, awaiting_clarification=awaiting,
+                                       history=list(self.history))
+        except ParseError as e:
+            if self.logger:
+                self.logger.log("dialogue", "parse_error", user_text=user_text, error=str(e))
+            return DialogueTurn(reply="抱歉，这句话我没有理解，能换一种说法吗？",
+                                state=self.state)
+        except LLMCacheMiss:
+            return DialogueTurn(reply="（离线模式下没有这句话的缓存，请换用已彩排的话术）",
+                                state=self.state)
         intent = self._coerce_clarification(user_text, intent)
 
         if intent.intent == IntentType.CONTROL and intent.control:
@@ -164,8 +176,12 @@ class DialogueManager:
         """等待澄清时：纠正 LLM 常见误判，避免覆盖队列或漏掉 select_all。"""
         if self.state != DialogueState.WAITING_CLARIFICATION or not self._queue:
             return intent
-        if _looks_like_select_all(user_text):
-            return UserIntent(intent=IntentType.CLARIFY_ANSWER, select_all=True)
+        if _looks_like_select_all(user_text) and not intent.select_all:
+            # 关键词兜底：置 select_all，但保留 LLM 解析出的追加任务
+            extra = [t for t in intent.tasks
+                     if not self._duplicates_pending(t)] if intent.tasks else []
+            return UserIntent(intent=IntentType.CLARIFY_ANSWER, select_all=True,
+                              tasks=extra)
         # 把"红色方块"这类回答误标成 task 时，当作澄清，保留后续排队任务
         if intent.intent == IntentType.TASK and intent.tasks:
             t0 = intent.tasks[0]
@@ -173,8 +189,17 @@ class DialogueManager:
                 intent=IntentType.CLARIFY_ANSWER,
                 object_query=t0.object_query,
                 target_query=t0.target_query,
+                reference_query=t0.reference_query,
+                select_all=intent.select_all,
+                tasks=intent.tasks[1:],  # 澄清之外追加的新任务保留
             )
         return intent
+
+    def _duplicates_pending(self, task) -> bool:
+        """追加任务是否只是当前待澄清任务的复述（避免展开后重复执行）。"""
+        p = self._queue[0] if self._queue else None
+        return bool(p and task.object_query == p.object_query
+                    and task.target_query == p.target_query)
 
     # ---------------- 澄清回答 ----------------
     def _apply_clarification(self, intent: UserIntent):
@@ -204,18 +229,27 @@ class DialogueManager:
                 p.candidates = []
         p_first = self._queue[0]
         p_first.clarify_kind = ""
+        # 澄清回答里追加的新任务（"都移进去，然后剩下的放右边"）排到队尾
+        if intent.tasks:
+            for t in self._merge_pick_place(intent.tasks):
+                self._queue.append(_PendingTask(
+                    action=t.action, object_query=t.object_query,
+                    target_query=t.target_query, reference_query=t.reference_query,
+                    all_matching=t.all_matching))
 
     # ---------------- 队列解析 ----------------
     def _resolve_queue(self, snapshot: list[dict]) -> DialogueTurn:
         goals: list[TaskGoal] = []
         notes: list[str] = []
         question = ""
+        # 本轮已认领对象：后续任务的"剩下的/所有"不再匹配它们
+        claimed = {p.object_id for p in self._queue if p.object_id}
 
         while self._queue:
             p = self._queue[0]
             # -- 物体 --
             if p.object_id is None:
-                res = resolve_object(p.object_query, snapshot)
+                res = resolve_object(p.object_query, snapshot, exclude_ids=claimed)
                 if p.all_matching and res.status != ResolutionStatus.NOT_FOUND:
                     hits = res.candidates or []
                     if res.matched_id:
@@ -236,9 +270,10 @@ class DialogueManager:
                     p.candidates = res.candidates
                     p.clarify_kind = "object"
                     names = "和".join(describe(c) for c in res.candidates)
-                    question = f"我看到了{names}。你希望我移动哪一个？（也可以说'都移'）"
+                    question = f"我看到了{names}。你希望我移动哪一个，还是都要？"
                     break
                 p.object_id = res.matched_id
+                claimed.add(p.object_id)
 
             # -- 参照物（place_on / place_next_to）--
             if p.action in (ActionType.PLACE_ON, ActionType.PLACE_NEXT_TO) \

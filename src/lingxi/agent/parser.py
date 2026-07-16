@@ -33,7 +33,8 @@ pick 只用于"拿起来/举着"这类只抓不放的指令；
 - "停/暂停/等一下"→ control=pause；"继续"→ control=resume；"取消/算了"→ control=cancel；\
 "改成…/换成…"→ control=modify 且同时给出新的 object_query/target_query；
 - 若当前处于"等待用户澄清"状态且用户的话是在回答澄清问题 → intent=clarify_answer：\
-选某一个 → object_query 给出选择条件；说"都要/都移/两个都"→ select_all=true。
+选某一个 → object_query 给出选择条件；说"都要/都移/两个都"→ select_all=true；\
+澄清回答后面还带了新任务（如"都移进去，然后剩下的放右边"）→ 新任务放进 tasks 数组。
 
 颜色枚举: red/blue/gray/yellow；形状枚举: cube/cylinder；位置枚举: left/right。
 中文颜色/位置必须翻译成上述英文枚举值。只输出 JSON，不要输出其他内容。
@@ -77,6 +78,10 @@ FEWSHOT = [
 ]
 
 
+class ParseError(Exception):
+    """两次尝试后仍无法得到合法意图。对话层应降级为友好答复，绝不向上抛。"""
+
+
 class IntentParser:
     def __init__(self, llm: LLMClient | None = None):
         self.llm = llm or LLMClient()
@@ -85,17 +90,27 @@ class IntentParser:
               awaiting_clarification: str | None = None,
               history: list[dict] | None = None) -> UserIntent:
         """history: 最近若干轮 [{"role": "user"|"assistant", "content": 文本}]，
-        用于指代消解（"也放进去/另一个/最后一个"）。"""
+        用于指代消解（"也放进去/另一个/最后一个"）。
+
+        失败语义：抛 ParseError（含原因），不会抛底层异常。"""
+        from lingxi.agent.llm_client import LLMInvalidResponse
+
         messages = self._build_messages(user_text, snapshot, awaiting_clarification, history)
-        raw = self.llm.chat_json(messages)
+        try:
+            raw = self.llm.chat_json(messages)
+        except LLMInvalidResponse as e:
+            raise ParseError(str(e)) from e
         try:
             return UserIntent.model_validate_json(raw)
-        except ValidationError:
+        except ValidationError as first_err:
             # 一次修复重试：把校验错误回喂给模型
             messages.append({"role": "assistant", "content": raw})
             messages.append({"role": "user",
                              "content": "上面的 JSON 不符合 Schema，请严格按 Schema 重新输出。"})
-            return UserIntent.model_validate_json(self.llm.chat_json(messages))
+            try:
+                return UserIntent.model_validate_json(self.llm.chat_json(messages))
+            except (ValidationError, LLMInvalidResponse) as e:
+                raise ParseError(f"意图解析两次失败: {e}") from first_err
 
     def _build_messages(self, user_text, snapshot, awaiting_clarification, history=None):
         from lingxi.agent.schemas import intent_json_schema

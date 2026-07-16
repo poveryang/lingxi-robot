@@ -130,3 +130,53 @@ def test_merge_keeps_pure_pick():
     from lingxi.dialogue.manager import DialogueManager
     tasks = [TaskSpec(action=ActionType.PICK, object_query=ObjectQuery(color="blue"))]
     assert len(DialogueManager._merge_pick_place(tasks)) == 1
+
+
+def test_parse_error_degrades_gracefully():
+    """解析两次失败 → 友好答复，绝不向 UI 抛异常。"""
+    from lingxi.agent.parser import ParseError
+
+    class BoomParser:
+        def parse(self, *a, **k):
+            raise ParseError("boom")
+
+    dm = DialogueManager(parser=BoomParser())
+    turn = dm.handle("随便说点什么", _snapshot())
+    assert "换一种说法" in turn.reply
+    assert dm.state == DialogueState.IDLE
+
+
+def test_clarify_select_all_with_extra_task():
+    """用户实测："都移进去，然后把剩下的放到右边去"——全选 + 追加任务 + 已认领排除。"""
+    snap = _snapshot()
+    compound = UserIntent(
+        intent=IntentType.TASK,
+        tasks=[TaskSpec(action=ActionType.PLACE_IN,
+                        object_query=ObjectQuery(color="red"),
+                        target_query=TargetQuery(position_hint="left"))],
+    )
+    answer = UserIntent(
+        intent=IntentType.CLARIFY_ANSWER, select_all=True,
+        tasks=[TaskSpec(action=ActionType.PLACE_IN,
+                        object_query=ObjectQuery(on_table=True),
+                        target_query=TargetQuery(position_hint="right"))],
+    )
+    dm = DialogueManager(parser=FakeParser([compound, answer]))
+    turn1 = dm.handle("把红色的东西放进左边盒子", snap)
+    assert dm.state == DialogueState.WAITING_CLARIFICATION and not turn1.goals
+
+    turn2 = dm.handle("都移进去，然后把剩下的放到右边去", snap)
+    ids = [(g.object_id, g.target_id) for g in turn2.goals]
+    assert ("red_cube_01", "left_bin_01") in ids
+    assert ("red_cylinder_01", "left_bin_01") in ids
+    # "剩下的"排除已认领的两个红色 → 唯一命中蓝方块
+    assert ("blue_cube_01", "right_bin_01") in ids
+    assert len(ids) == 3
+
+
+def test_invalid_json_never_cached(tmp_path):
+    from lingxi.agent.llm_client import _is_valid_json
+    assert not _is_valid_json("")
+    assert not _is_valid_json(None)
+    assert not _is_valid_json("not json {")
+    assert _is_valid_json('{"a": 1}')

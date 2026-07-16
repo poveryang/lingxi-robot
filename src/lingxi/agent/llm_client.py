@@ -26,6 +26,20 @@ class LLMCacheMiss(Exception):
     """cached 模式下未命中缓存。"""
 
 
+class LLMInvalidResponse(Exception):
+    """模型连续返回空/非 JSON 内容。"""
+
+
+def _is_valid_json(content) -> bool:
+    if not content or not str(content).strip():
+        return False
+    try:
+        json.loads(content)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
 class LLMClient:
     def __init__(
         self,
@@ -73,14 +87,24 @@ class LLMClient:
         if self.mode == "cached":
             raise LLMCacheMiss(f"缓存未命中（cached 模式）: {cache_path.name}")
 
-        resp = self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            response_format={"type": "json_object"},
-            temperature=self.temperature,
-            max_tokens=max_tokens,
-        )
-        content = resp.choices[0].message.content
+        content = None
+        for attempt in range(2):  # 空/非 JSON 响应内部重试一次
+            resp = self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                response_format={"type": "json_object"},
+                temperature=self.temperature,
+                max_tokens=max_tokens,
+            )
+            content = resp.choices[0].message.content
+            if _is_valid_json(content):
+                break
+            self._log(cache_hit=False, invalid_response=True, attempt=attempt,
+                      content=repr(content))
+        else:
+            raise LLMInvalidResponse(f"模型连续返回空/非 JSON 内容: {repr(content)[:80]}")
+
+        # 只缓存合法 JSON——坏响应一旦入缓存会永久复放
         cache_path.write_text(json.dumps(
             {"content": content, "model": resp.model,
              "usage": resp.usage.total_tokens if resp.usage else None},

@@ -99,6 +99,17 @@ class LingxiApp:
 
     # ---------------- 对话 ----------------
     def user_message(self, text: str):
+        try:
+            return self._user_message(text)
+        except Exception as e:  # noqa: BLE001 - UI 事件绝不允许裸抛（否则前端静默失败）
+            import traceback
+
+            self.logger.log("ui", "handler_crash", error=repr(e),
+                            traceback=traceback.format_exc())
+            self._append("assistant", "（系统内部出错，已记录日志，请重试或重置场景）")
+            return "", self.history()
+
+    def _user_message(self, text: str):
         text = (text or "").strip()
         if not text:
             return "", self.history()
@@ -180,7 +191,7 @@ def build_app(seed: int = 42) -> gr.Blocks:
     app = LingxiApp(seed=seed)
     with gr.Blocks(title="灵犀桌面机器人") as demo:
         gr.Markdown("# 灵犀桌面机器人\n听得懂、问得清、做得到。试试：**把红色的东西放进左边盒子**；"
-                    "执行中可随时说：停一下 / 继续 / 取消 / 改放到右边。")
+                    "被追问时可以选一个，也可以说\"都移\"；执行中可随时说：停一下 / 继续 / 取消 / 改放到右边。")
         with gr.Row():
             with gr.Column(scale=5):
                 camera = gr.Image(value=app.camera_frame(), label="机器人视角", interactive=False)

@@ -164,3 +164,19 @@ class TestPlaceOnNextToLanguage:
         assert turn.goals == []
         assert dm.state == DialogueState.WAITING_CLARIFICATION
         assert "哪一个" in turn.reply
+
+
+class TestClarifyWithFollowupTask:
+    """用户实测原话：澄清回答携带追加任务（曾触发解析崩溃）。"""
+
+    def test_select_all_then_rest_to_right(self, dm):
+        snap = _snapshot()
+        turn1 = dm.handle("把红色的东西放进左边盒子", snap)
+        assert dm.state == DialogueState.WAITING_CLARIFICATION and not turn1.goals
+
+        turn2 = dm.handle("都移进去，然后把剩下的放到右边去", snap)
+        ids = [(g.object_id, g.target_id) for g in turn2.goals]
+        assert ("red_cube_01", "left_bin_01") in ids
+        assert ("red_cylinder_01", "left_bin_01") in ids
+        assert ("blue_cube_01", "right_bin_01") in ids
+        assert len(ids) == 3

@@ -37,8 +37,9 @@ def _match_entry(entry: dict, **conditions) -> bool:
     return True
 
 
-def resolve_object(query: ObjectQuery, snapshot: list[dict]) -> Resolution:
-    """在场景图中匹配可抓取物体。"""
+def resolve_object(query: ObjectQuery, snapshot: list[dict],
+                   exclude_ids: Optional[set] = None) -> Resolution:
+    """在场景图中匹配可抓取物体。exclude_ids：本轮已被前序任务认领的对象。"""
     if query.object_id:
         hits = [e for e in snapshot if e["id"] == query.object_id
                 and "pickable" in e["affordances"]]
@@ -51,6 +52,8 @@ def resolve_object(query: ObjectQuery, snapshot: list[dict]) -> Resolution:
             hits = [e for e in hits if e["state"].get("inside") is None]
         elif query.on_table is False:   # 在某个容器内
             hits = [e for e in hits if e["state"].get("inside") is not None]
+        if exclude_ids:
+            hits = [e for e in hits if e["id"] not in exclude_ids]
     return _to_resolution(hits)
 
 
