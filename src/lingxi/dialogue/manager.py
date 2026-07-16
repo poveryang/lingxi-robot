@@ -1,9 +1,12 @@
-"""对话管理器：阶段 C 的交互状态机（不含执行；阶段 D 接入执行器）。
+"""对话管理器：任务队列版交互状态机。
+
+支持：
+- 复合指令（一句话多个子任务，按顺序解析成 TaskGoal 列表）；
+- "所有/全部"展开（all_matching）与澄清时"都要"（select_all）；
+- 歧义逐个澄清：队列中前面的任务先问，已解析的任务先交付执行。
 
 状态：
-  IDLE                  等待新任务
-  WAITING_CLARIFICATION 已发出澄清问题，等用户回答
-  READY_TO_EXECUTE      意图完全解析，产出结构化任务目标（阶段 D 消费）
+  IDLE / WAITING_CLARIFICATION / READY_TO_EXECUTE
 """
 
 from __future__ import annotations
@@ -13,14 +16,27 @@ from enum import Enum
 from typing import Optional
 
 from lingxi.agent.parser import IntentParser
-from lingxi.agent.schemas import ActionType, IntentType, ObjectQuery, TargetQuery, UserIntent
+from lingxi.agent.schemas import (
+    ActionType,
+    IntentType,
+    ObjectQuery,
+    TargetQuery,
+    UserIntent,
+)
 from lingxi.dialogue.resolver import (
-    Resolution,
     ResolutionStatus,
     describe,
     resolve_object,
     resolve_target,
 )
+
+# 澄清时用户说"都要/都移…"的关键词（不依赖 LLM 是否正确置 select_all）
+_SELECT_ALL_MARKERS = ("都移", "都要", "两个都", "全都", "全部都", "所有都", "都放过去", "都过去")
+
+
+def _looks_like_select_all(text: str) -> bool:
+    t = text.strip().replace(" ", "").replace("　", "")
+    return any(m in t for m in _SELECT_ALL_MARKERS)
 
 
 class DialogueState(str, Enum):
@@ -31,7 +47,7 @@ class DialogueState(str, Enum):
 
 @dataclass
 class TaskGoal:
-    """完全解析后的结构化任务目标（阶段 D 的规划输入）。"""
+    """完全解析后的结构化任务目标（计划器输入）。"""
     action: ActionType
     object_id: str
     target_id: Optional[str] = None
@@ -39,12 +55,16 @@ class TaskGoal:
 
 @dataclass
 class DialogueTurn:
-    """一轮交互的输出。"""
+    """一轮交互的输出。goals 可能包含多个已解析任务（按执行顺序）。"""
     reply: str
     state: DialogueState
-    goal: Optional[TaskGoal] = None
+    goals: list[TaskGoal] = field(default_factory=list)
     control: Optional[str] = None
-    patch_target_id: Optional[str] = None  # control=modify 时解析出的新目标容器
+    patch_target_id: Optional[str] = None
+
+    @property
+    def goal(self) -> Optional[TaskGoal]:
+        return self.goals[0] if self.goals else None
 
 
 @dataclass
@@ -52,114 +72,176 @@ class _PendingTask:
     action: ActionType
     object_query: ObjectQuery
     target_query: Optional[TargetQuery]
+    all_matching: bool = False
     object_id: Optional[str] = None
     target_id: Optional[str] = None
-    clarify_question: str = ""
     candidates: list = field(default_factory=list)
+    clarify_kind: str = ""       # "object" | "target"
 
 
 class DialogueManager:
     def __init__(self, parser: IntentParser | None = None):
         self.parser = parser or IntentParser()
         self.state = DialogueState.IDLE
-        self._pending: Optional[_PendingTask] = None
+        self._queue: list[_PendingTask] = []
+        self._last_question: str = ""
 
     def handle(self, user_text: str, snapshot: list[dict]) -> DialogueTurn:
-        awaiting = (self._pending.clarify_question
-                    if self.state == DialogueState.WAITING_CLARIFICATION and self._pending
-                    else None)
+        awaiting = (self._last_question
+                    if self.state == DialogueState.WAITING_CLARIFICATION else None)
         intent = self.parser.parse(user_text, snapshot, awaiting_clarification=awaiting)
+        intent = self._coerce_clarification(user_text, intent)
 
         if intent.intent == IntentType.CONTROL and intent.control:
-            patch_id = None
-            if intent.control.value == "modify" and intent.target_query:
-                res = resolve_target(intent.target_query, snapshot)
-                if res.status != ResolutionStatus.RESOLVED:
-                    return DialogueTurn(
-                        reply="你想改放到哪个盒子？左边的灰色盒子还是右边的黄色盒子？",
-                        state=self.state)
-                patch_id = res.matched_id
-            return DialogueTurn(reply=f"收到，{self._control_ack(intent)}",
-                                state=self.state, control=intent.control.value,
-                                patch_target_id=patch_id)
+            return self._handle_control(intent, snapshot)
         if intent.intent in (IntentType.CHITCHAT, IntentType.UNSUPPORTED):
             return DialogueTurn(reply=intent.reply_text or "好的。", state=self.state)
-        if intent.intent == IntentType.CLARIFY_ANSWER and self._pending:
-            return self._continue_pending(intent, snapshot)
+        if intent.intent == IntentType.CLARIFY_ANSWER and self._queue:
+            self._apply_clarification(intent)
+            return self._resolve_queue(snapshot)
         if intent.intent == IntentType.TASK:
-            return self._start_task(intent, snapshot)
-        return DialogueTurn(reply="我没太理解，你可以说：把红色方块放进左边盒子。", state=self.state)
+            if not intent.tasks:
+                return DialogueTurn(reply="你想让我抓取哪个物体？", state=self.state)
+            self._queue = [
+                _PendingTask(action=t.action, object_query=t.object_query,
+                             target_query=t.target_query, all_matching=t.all_matching)
+                for t in intent.tasks
+            ]
+            return self._resolve_queue(snapshot)
+        return DialogueTurn(reply="我没太理解，你可以说：把红色方块放进左边盒子。",
+                            state=self.state)
 
-    # ---------------- 任务解析流程 ----------------
-    def _start_task(self, intent: UserIntent, snapshot: list[dict]) -> DialogueTurn:
-        if not intent.action or not intent.object_query:
-            return DialogueTurn(reply="你想让我抓取哪个物体？", state=self.state)
-        self._pending = _PendingTask(
-            action=intent.action,
-            object_query=intent.object_query,
-            target_query=intent.target_query,
-        )
-        return self._resolve_pending(snapshot)
+    def _coerce_clarification(self, user_text: str, intent: UserIntent) -> UserIntent:
+        """等待澄清时：纠正 LLM 常见误判，避免覆盖队列或漏掉 select_all。"""
+        if self.state != DialogueState.WAITING_CLARIFICATION or not self._queue:
+            return intent
+        if _looks_like_select_all(user_text):
+            return UserIntent(intent=IntentType.CLARIFY_ANSWER, select_all=True)
+        # 把"红色方块"这类回答误标成 task 时，当作澄清，保留后续排队任务
+        if intent.intent == IntentType.TASK and intent.tasks:
+            t0 = intent.tasks[0]
+            return UserIntent(
+                intent=IntentType.CLARIFY_ANSWER,
+                object_query=t0.object_query,
+                target_query=t0.target_query,
+            )
+        return intent
 
-    def _continue_pending(self, intent: UserIntent, snapshot: list[dict]) -> DialogueTurn:
-        assert self._pending is not None
-        if intent.object_query and self._pending.object_id is None:
-            merged = self._pending.object_query.model_copy(
-                update={k: v for k, v in intent.object_query.model_dump().items() if v})
-            self._pending.object_query = merged
-        elif intent.target_query and self._pending.target_id is None:
-            self._pending.target_query = intent.target_query
-        return self._resolve_pending(snapshot)
+    # ---------------- 澄清回答 ----------------
+    def _apply_clarification(self, intent: UserIntent):
+        p = self._queue[0]
+        if p.clarify_kind == "object":
+            if intent.select_all and p.candidates:
+                # "都移过去"：把当前任务按候选展开为多个任务
+                expanded = [
+                    _PendingTask(action=p.action,
+                                 object_query=ObjectQuery(object_id=c["id"]),
+                                 target_query=p.target_query)
+                    for c in p.candidates
+                ]
+                self._queue = expanded + self._queue[1:]
+            elif intent.object_query:
+                merged = p.object_query.model_copy(
+                    update={k: v for k, v in intent.object_query.model_dump().items() if v})
+                p.object_query = merged
+                p.candidates = []
+        elif p.clarify_kind == "target" and intent.target_query:
+            p.target_query = intent.target_query
+        p_first = self._queue[0]
+        p_first.clarify_kind = ""
 
-    def _resolve_pending(self, snapshot: list[dict]) -> DialogueTurn:
-        p = self._pending
-        assert p is not None
+    # ---------------- 队列解析 ----------------
+    def _resolve_queue(self, snapshot: list[dict]) -> DialogueTurn:
+        goals: list[TaskGoal] = []
+        notes: list[str] = []
+        question = ""
 
-        if p.object_id is None:
-            res = resolve_object(p.object_query, snapshot)
-            turn = self._apply_resolution(res, kind="object")
-            if turn:
-                return turn
-            p.object_id = res.matched_id
+        while self._queue:
+            p = self._queue[0]
+            # -- 物体 --
+            if p.object_id is None:
+                res = resolve_object(p.object_query, snapshot)
+                if p.all_matching and res.status != ResolutionStatus.NOT_FOUND:
+                    hits = res.candidates or []
+                    if res.matched_id:
+                        hits = [{"id": res.matched_id}]
+                    expanded = [
+                        _PendingTask(action=p.action,
+                                     object_query=ObjectQuery(object_id=c["id"]),
+                                     target_query=p.target_query)
+                        for c in hits
+                    ]
+                    self._queue = expanded + self._queue[1:]
+                    continue
+                if res.status == ResolutionStatus.NOT_FOUND:
+                    notes.append("我没有找到符合描述的物体，先跳过这一项")
+                    self._queue.pop(0)
+                    continue
+                if res.status == ResolutionStatus.AMBIGUOUS:
+                    p.candidates = res.candidates
+                    p.clarify_kind = "object"
+                    names = "和".join(describe(c) for c in res.candidates)
+                    question = f"我看到了{names}。你希望我移动哪一个？（也可以说'都移'）"
+                    break
+                p.object_id = res.matched_id
 
-        if p.action == ActionType.PLACE_IN:
-            if p.target_query is None:
-                p.clarify_question = "你希望我放进哪个盒子？左边的灰色盒子还是右边的黄色盒子？"
-                self.state = DialogueState.WAITING_CLARIFICATION
-                return DialogueTurn(reply=p.clarify_question, state=self.state)
-            if p.target_id is None:
+            # -- 容器 --
+            if p.action == ActionType.PLACE_IN and p.target_id is None:
+                if p.target_query is None:
+                    p.clarify_kind = "target"
+                    question = "你希望我放进哪个盒子？左边的灰色盒子还是右边的黄色盒子？"
+                    break
                 res = resolve_target(p.target_query, snapshot)
-                turn = self._apply_resolution(res, kind="target")
-                if turn:
-                    return turn
+                if res.status == ResolutionStatus.NOT_FOUND:
+                    notes.append("我没有找到符合描述的容器，先跳过这一项")
+                    self._queue.pop(0)
+                    continue
+                if res.status == ResolutionStatus.AMBIGUOUS:
+                    p.clarify_kind = "target"
+                    question = "你希望我放进哪个盒子？左边的灰色盒子还是右边的黄色盒子？"
+                    break
                 p.target_id = res.matched_id
 
-        goal = TaskGoal(action=p.action, object_id=p.object_id, target_id=p.target_id)
-        self.state = DialogueState.READY_TO_EXECUTE
-        self._pending = None
-        plan_desc = (f"我将抓取{describe(goal.object_id)}"
-                     + (f"，并把它放入{describe(goal.target_id)}" if goal.target_id else ""))
-        return DialogueTurn(reply=f"好的。{plan_desc}。", state=self.state, goal=goal)
+            goals.append(TaskGoal(p.action, p.object_id, p.target_id))
+            self._queue.pop(0)
 
-    def _apply_resolution(self, res: Resolution, kind: str) -> Optional[DialogueTurn]:
-        """NOT_FOUND / AMBIGUOUS 时生成回复并停在等待状态；RESOLVED 返回 None 继续。"""
-        p = self._pending
-        if res.status == ResolutionStatus.RESOLVED:
-            return None
-        if res.status == ResolutionStatus.NOT_FOUND:
-            self.state = DialogueState.IDLE
-            self._pending = None
-            what = "符合描述的物体" if kind == "object" else "符合描述的容器"
-            return DialogueTurn(reply=f"我在桌面上没有找到{what}。", state=self.state)
-        names = "和".join(describe(c) for c in res.candidates)
-        p.clarify_question = f"我看到了{names}。你希望我{'移动哪一个' if kind == 'object' else '放进哪一个'}？"
-        self.state = DialogueState.WAITING_CLARIFICATION
-        return DialogueTurn(reply=p.clarify_question, state=self.state)
+        # -- 组装回复与状态 --
+        parts = []
+        if goals:
+            descs = []
+            for g in goals:
+                d = f"把{describe(g.object_id)}放入{describe(g.target_id)}" if g.target_id \
+                    else f"抓取{describe(g.object_id)}"
+                descs.append(d)
+            parts.append("好的。我将依次" + "，然后".join(descs) if len(descs) > 1
+                         else f"好的。我将{descs[0]}")
+        parts.extend(notes)
+        if question:
+            parts.append(question)
+            self.state = DialogueState.WAITING_CLARIFICATION
+            self._last_question = question
+        else:
+            self.state = (DialogueState.READY_TO_EXECUTE if goals else DialogueState.IDLE)
+            self._last_question = ""
+        reply = "。".join(x.rstrip("。") for x in parts) + "。" if parts else "好的。"
+        return DialogueTurn(reply=reply, state=self.state, goals=goals)
 
-    def _control_ack(self, intent: UserIntent) -> str:
-        return {"pause": "先暂停当前动作。", "resume": "继续执行。",
-                "cancel": "取消当前任务。", "modify": "按新的要求调整。"}[intent.control.value]
+    # ---------------- 控制 ----------------
+    def _handle_control(self, intent: UserIntent, snapshot: list[dict]) -> DialogueTurn:
+        patch_id = None
+        if intent.control.value == "modify" and intent.target_query:
+            res = resolve_target(intent.target_query, snapshot)
+            if res.status != ResolutionStatus.RESOLVED:
+                return DialogueTurn(
+                    reply="你想改放到哪个盒子？左边的灰色盒子还是右边的黄色盒子？",
+                    state=self.state)
+            patch_id = res.matched_id
+        ack = {"pause": "先暂停当前动作。", "resume": "继续执行。",
+               "cancel": "取消当前任务。", "modify": "按新的要求调整。"}[intent.control.value]
+        return DialogueTurn(reply=f"收到，{ack}", state=self.state,
+                            control=intent.control.value, patch_target_id=patch_id)
 
     def reset(self):
         self.state = DialogueState.IDLE
-        self._pending = None
+        self._queue = []
+        self._last_question = ""

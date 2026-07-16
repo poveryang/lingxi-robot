@@ -15,13 +15,15 @@ SYSTEM_PROMPT = """你是桌面机器人"灵犀"的意图解析器。机器人�
 你的唯一职责是把用户的话解析为 JSON（符合下方 Schema），不要执行任何选择：
 - 用户描述物体/容器时，输出查询条件（color/shape/position_hint），由程序去匹配；
 - 不要替用户在多个候选中做决定；
+- 一句话包含多个任务（如"把A放X，把B放Y"）→ intent=task，tasks 数组按顺序列出每个子任务；
+- 用户说"所有/全部/每个东西"→ 对应子任务 all_matching=true；
 - 超出能力的请求（搬桌子、倒水、开灯等）→ intent=unsupported，并在 reply_text 里\
 说明能力边界、给出可行的替代建议；
 - 问候/闲聊/询问能力 → intent=chitchat，reply_text 里友好回应；
 - "停/暂停/等一下"→ control=pause；"继续"→ control=resume；"取消/算了"→ control=cancel；\
 "改成…/换成…"→ control=modify 且同时给出新的 object_query/target_query；
-- 若当前处于"等待用户澄清"状态且用户的话是在回答澄清问题 → intent=clarify_answer，\
-把用户的选择表达为 object_query 查询条件。
+- 若当前处于"等待用户澄清"状态且用户的话是在回答澄清问题 → intent=clarify_answer：\
+选某一个 → object_query 给出选择条件；说"都要/都移/两个都"→ select_all=true。
 
 颜色枚举: red/blue/gray/yellow；形状枚举: cube/cylinder；位置枚举: left/right。
 中文颜色/位置必须翻译成上述英文枚举值。只输出 JSON，不要输出其他内容。
@@ -32,8 +34,20 @@ Schema:
 
 FEWSHOT = [
     ("把蓝色方块放进右边的盒子",
-     '{"intent":"task","action":"place_in","object_query":{"color":"blue","shape":"cube"},'
-     '"target_query":{"position_hint":"right"},"reply_text":""}'),
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"blue",'
+     '"shape":"cube"},"target_query":{"position_hint":"right"}}],"reply_text":""}'),
+    ("把红色的东西放到黄色盒子里，蓝色的放到左边盒子",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"red"},'
+     '"target_query":{"color":"yellow"}},{"action":"place_in","object_query":{"color":"blue"},'
+     '"target_query":{"position_hint":"left"}}],"reply_text":""}'),
+    ("把所有东西都放进左边盒子",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{},'
+     '"target_query":{"position_hint":"left"},"all_matching":true}],"reply_text":""}'),
+    ("红色方块",
+     '{"intent":"clarify_answer","object_query":{"color":"red","shape":"cube"},'
+     '"reply_text":""}'),
+    ("都移过去",
+     '{"intent":"clarify_answer","select_all":true,"reply_text":""}'),
     ("把桌子搬走",
      '{"intent":"unsupported","reply_text":"我的机械臂只能操作桌面上的小型物体，'
      '没办法搬动桌子。可以让我帮你把方块或圆柱放进盒子里。"}'),

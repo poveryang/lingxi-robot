@@ -91,16 +91,16 @@ def main() -> int:
                 print("灵犀: （当前没有正在执行的任务）")
             continue
 
-        if turn.goal:
-            try:
-                plan = make_plan(turn.goal, orch.snapshot())
-            except PlanError as e:
-                print(f"灵犀: {e}")
-                dm.reset()
-                continue
-            if not orch.submit(plan):
-                print("灵犀: 我正在执行上一个任务，你可以说'取消'后再下新指令。")
-            dm.reset()
+        if turn.goals:
+            for goal in turn.goals:
+                try:
+                    plan = make_plan(goal, orch.snapshot())
+                except PlanError as e:
+                    print(f"灵犀: {e}")
+                    continue
+                orch.submit(plan)  # 忙碌时自动排队，顺序执行
+            if turn.state.value != "waiting_clarification":
+                dm.reset()  # 还有待澄清的子任务时保留对话状态
 
     orch.cancel()
     orch.wait(30)

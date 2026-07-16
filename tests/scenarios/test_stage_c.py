@@ -77,3 +77,38 @@ class TestUniqueDirect:
         assert turn.goal is not None
         assert turn.goal.object_id == "blue_cube_01"
         assert turn.goal.target_id == "right_bin_01"
+
+
+class TestCompoundTasks:
+    """复合任务：用户实测发现的场景（一句话多任务 + '都移'全选）。"""
+
+    def test_two_tasks_first_ambiguous(self, dm):
+        snap = _snapshot()
+        turn = dm.handle("把红色的东西放到黄色盒子里,蓝色的东西放到左边盒子里", snap)
+        # 红色歧义 → 询问；蓝色任务排在队列里等待
+        assert turn.goals == []
+        assert dm.state == DialogueState.WAITING_CLARIFICATION
+        assert "哪一个" in turn.reply
+
+        turn2 = dm.handle("都移过去", snap)
+        assert dm.state == DialogueState.READY_TO_EXECUTE
+        ids = [(g.object_id, g.target_id) for g in turn2.goals]
+        assert ("red_cube_01", "right_bin_01") in ids
+        assert ("red_cylinder_01", "right_bin_01") in ids
+        assert ("blue_cube_01", "left_bin_01") in ids
+        assert len(ids) == 3
+
+    def test_all_matching_direct(self, dm):
+        turn = dm.handle("把所有东西都放进左边盒子", _snapshot())
+        assert len(turn.goals) == 3
+        assert all(g.target_id == "left_bin_01" for g in turn.goals)
+
+    def test_pick_one_after_compound(self, dm):
+        snap = _snapshot()
+        dm.handle("把红色的东西放到黄色盒子里,蓝色的东西放到左边盒子里", snap)
+        turn = dm.handle("红色方块", snap)
+        # 选一个：红方块→黄盒 + 蓝方块→左盒（圆柱不动）
+        ids = [(g.object_id, g.target_id) for g in turn.goals]
+        assert ("red_cube_01", "right_bin_01") in ids
+        assert ("blue_cube_01", "left_bin_01") in ids
+        assert len(ids) == 2

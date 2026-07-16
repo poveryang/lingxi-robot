@@ -134,3 +134,33 @@ class TestPauseResume:
         assert orch.resume()
         orch.wait(180)
         assert session.world.containment("blue_cube_01") == "left_bin_01"
+
+
+class TestPlanQueue:
+    def test_two_plans_execute_sequentially(self, rig):
+        env, session, orch, events = rig
+        snap = orch.snapshot()
+        p1 = make_plan(TaskGoal(ActionType.PLACE_IN, "red_cube_01", "right_bin_01"), snap)
+        p2 = make_plan(TaskGoal(ActionType.PLACE_IN, "blue_cube_01", "left_bin_01"), snap)
+        assert orch.submit(p1)
+        assert orch.submit(p2)  # 忙碌 → 排队
+        orch.wait(300)
+        assert session.world.containment("red_cube_01") == "right_bin_01"
+        assert session.world.containment("blue_cube_01") == "left_bin_01"
+        kinds = [e.kind for e in events]
+        assert kinds.count("plan_done") == 2
+        assert "queued" in kinds
+
+    def test_cancel_clears_queue(self, rig):
+        env, session, orch, events = rig
+        snap = orch.snapshot()
+        p1 = make_plan(TaskGoal(ActionType.PLACE_IN, "red_cube_01", "right_bin_01"), snap)
+        p2 = make_plan(TaskGoal(ActionType.PLACE_IN, "blue_cube_01", "left_bin_01"), snap)
+        orch.submit(p1)
+        orch.submit(p2)
+        assert wait_until(lambda: _grasped(orch)), "等待抓起超时"
+        orch.cancel()
+        assert wait_until(lambda: orch.state == RobotState.IDLE, timeout=90)
+        # 第二个任务不应执行
+        assert session.world.containment("blue_cube_01") is None
+        assert not any(e.kind == "plan_done" for e in events)

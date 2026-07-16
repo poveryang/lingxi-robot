@@ -63,6 +63,7 @@ class Orchestrator:
         self._log_file = open(log_path, "a", encoding="utf-8") if log_path else None
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
+        self._queue: deque[Plan] = deque()
         self._patch_target: Optional[str] = None
         self._task_count = 0
         self._snapshot: list[dict] = session.world.snapshot()
@@ -89,9 +90,12 @@ class Orchestrator:
 
     # ---------------- 对外控制接口（主线程调用） ----------------
     def submit(self, plan: Plan) -> bool:
+        """空闲时立即执行；忙碌时加入队列（当前任务成功后顺序执行）。"""
         with self._lock:
             if self.state != RobotState.IDLE:
-                return False
+                self._queue.append(plan)
+                self._emit("queued", f"已排队：{plan.explanation}")
+                return True
             self.state = RobotState.EXECUTING
         self.control.reset()
         self._patch_target = None
@@ -116,8 +120,14 @@ class Orchestrator:
         return True
 
     def cancel(self) -> bool:
+        """取消当前任务并清空排队任务。"""
         if self.state not in (RobotState.EXECUTING, RobotState.PAUSED):
             return False
+        with self._lock:
+            dropped = len(self._queue)
+            self._queue.clear()
+        if dropped:
+            self._emit("queue_cleared", f"已清空 {dropped} 个排队任务。")
         self.state = RobotState.CANCELLING
         self.control.request_cancel()
         return True
@@ -138,7 +148,22 @@ class Orchestrator:
             self._thread.join(timeout)
 
     # ---------------- 机器人线程 ----------------
-    def _run_plan(self, plan: Plan):
+    def _run_plan(self, first_plan: Plan):
+        """队列 worker：顺序执行当前计划与后续排队计划。"""
+        plan: Optional[Plan] = first_plan
+        while plan is not None:
+            outcome = self._execute_plan(plan)
+            with self._lock:
+                if outcome == "plan_done" and self._queue:
+                    plan = self._queue.popleft()
+                else:
+                    if outcome != "plan_done":
+                        self._queue.clear()  # 失败/取消后不再继续后续任务
+                    plan = None
+        with self._lock:
+            self.state = RobotState.IDLE
+
+    def _execute_plan(self, plan: Plan) -> str:
         self._task_count += 1
         self._emit("plan_started", plan.explanation,
                    {"steps": [s.skill for s in plan.steps]})
@@ -198,9 +223,8 @@ class Orchestrator:
             outcome, outcome_msg = "plan_done", self._done_message(plan)
 
         self._flush_video()
-        with self._lock:
-            self.state = RobotState.IDLE
         self._emit(outcome, outcome_msg)
+        return outcome
 
     def _apply_patch_if_any(self, plan: Plan, steps: deque):
         if not self._patch_target:

@@ -37,10 +37,10 @@ def main():
         print(f"灵犀: {turn.reply}")
         if turn.control:
             print(f"  [控制指令] {turn.control}")
-        if turn.goal:
-            print(f"  [任务目标] action={turn.goal.action.value} object={turn.goal.object_id}"
-                  f" target={turn.goal.target_id}")
-            print("  （阶段 D 将在此处接入技能执行器）")
+        for goal in turn.goals:
+            print(f"  [任务目标] action={goal.action.value} object={goal.object_id}"
+                  f" target={goal.target_id}")
+        if turn.goals and turn.state.value != "waiting_clarification":
             dm.reset()
 
 

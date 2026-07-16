@@ -46,14 +46,25 @@ class ControlType(str, Enum):
     MODIFY = "modify"
 
 
+class TaskSpec(BaseModel):
+    """单个子任务：一句话可以包含多个（按执行顺序排列）。"""
+    action: ActionType
+    object_query: ObjectQuery
+    target_query: Optional[TargetQuery] = None
+    # 用户明确说"所有/全部/每个"时置 true：匹配到的所有物体都执行
+    all_matching: bool = False
+
+
 class UserIntent(BaseModel):
     """LLM 意图解析的输出 Schema。"""
     intent: IntentType
-    action: Optional[ActionType] = None
+    # intent=task 时：任务列表（复合指令按顺序全部列出）
+    tasks: list[TaskSpec] = Field(default_factory=list)
+    # intent=clarify_answer 时：用户的选择（查询条件），或 select_all=true 表示"都要"
     object_query: Optional[ObjectQuery] = None
     target_query: Optional[TargetQuery] = None
+    select_all: bool = False
     control: Optional[ControlType] = None
-    # clarify_answer 时：用户在候选中的选择描述（仍是查询条件，交由程序匹配）
     reply_text: str = Field(default="", description="给用户的自然语言答复（chitchat/unsupported 时必填）")
 
 
