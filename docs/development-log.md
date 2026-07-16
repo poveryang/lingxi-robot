@@ -241,3 +241,22 @@ exec（事件+技能结果）、ui（按钮/重置）。UI 会话一个文件，
 
 验收 61/61：新增 resolver 状态过滤单测 2、用户原话 LLM 用例 2
 （状态指代 + 历史指代，DeepSeek 实测通过）。
+
+## 2026-07-15（续）— E4：place_on / place_next_to 全链路，P0 收官
+
+- 世界模型：half_height / is_on_top / is_next_to 纯几何判定 + WorldModel 方法
+- 技能：place_on（叠放高度按双方半高计算，post_check 真值判定）、
+  place_next_to（参照物四方向找空位：避开其他物体 5cm、工作区边界、容器区）
+- 语言层：ActionType += place_on/place_next_to；TaskSpec.reference_query 参照物查询；
+  resolve_reference（可抓物+容器，排除被移动对象）；参照物歧义走同一澄清流程
+- planner 模板 + verify 新条件（object_on_target / object_next_to_target）+ 编排器叙事
+
+**Prompt 回归攻防（验收体系的价值时刻）**：本轮 prompt 两次变更引发两个回归，
+均被 LLM 验收集当场抓住——① 模型把"放"拆成 pick+place 两任务 → 提示词规则 +
+管理器确定性归并（_merge_pick_place）双重防御；② 模型把"红色的东西"自行枚举成
+两个具体任务（替用户做选择，破坏主演示歧义询问）→ 规则明示 + 主演示话术钉进 few-shot。
+
+**验收 74/74**：单元 44 + LLM 15（新增叠放/旁放/参照物歧义 3 用例）+ 仿真 15
+（真实执行叠放与旁放）；cached 离线复跑通过；叠放视频抽帧人工确认。
+
+**P0 十六项全部完成** ✅（技能五件套齐：pick/place_in/place_on/place_next_to/verify）

@@ -165,6 +165,109 @@ def place_in(session, object_id: str, target_id: str) -> SkillResult:
 
 
 @_guard
+def place_on(session, object_id: str, target_id: str) -> SkillResult:
+    """把夹持中的物体叠放到另一个可叠放物体上。"""
+    from lingxi.scene.world_model import half_height
+    from lingxi.simulation.desk_scene import OBJECT_META
+
+    if target_id not in session.base_env.objects or \
+            "stackable" not in OBJECT_META.get(target_id, {}).get("affordances", []):
+        return _fail("place_on", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
+                     f"{target_id} 不支持叠放")
+    if target_id == object_id:
+        return _fail("place_on", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
+                     "不能把物体放到它自己上面")
+    if not session.world.is_grasped(object_id):
+        return _fail("place_on", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
+                     f"夹爪当前未持有 {object_id}")
+
+    tgt_p = session.base_env.objects[target_id].pose.sp.p
+    tcp_q = session.base_env.agent.tcp.pose.sp.q
+
+    over_pose = sapien.Pose([tgt_p[0], tgt_p[1], CARRY_Z], tcp_q)
+    if not session.move_to_pose(over_pose):
+        return _fail("place_on", "move_over", SkillErrorCode.PLAN_FAILED,
+                     f"无法规划到 {target_id} 上方")
+    if not session.world.is_grasped(object_id):
+        return _fail("place_on", "move_over", SkillErrorCode.OBJECT_DROPPED,
+                     f"{object_id} 在移动过程中掉落")
+
+    release_z = tgt_p[2] + half_height(target_id) + half_height(object_id) + 0.012
+    release_pose = sapien.Pose([tgt_p[0], tgt_p[1], release_z], tcp_q)
+    if not session.move_to_pose(release_pose):
+        return _fail("place_on", "descend", SkillErrorCode.PLAN_FAILED, "下降段规划失败")
+    session.open_gripper()
+    session.move_to_pose(over_pose)
+    session.settle(15)
+
+    if not session.world.is_object_on(object_id, target_id):
+        return _fail("place_on", "post_check", SkillErrorCode.VERIFY_FAILED,
+                     f"{object_id} 未稳定叠放在 {target_id} 上")
+    return SkillResult(skill="place_on", success=True, phase="done",
+                       message=f"已将 {object_id} 叠放到 {target_id} 上")
+
+
+# place_next_to 的候选偏移（先左右后前后，7cm 间距）与安全边界
+_NEXT_TO_OFFSETS = ((0.0, 0.07), (0.0, -0.07), (0.07, 0.0), (-0.07, 0.0))
+_WORKSPACE = dict(x=(-0.12, 0.12), y=(-0.20, 0.20))  # 避开 ±0.28 的两个容器
+
+
+@_guard
+def place_next_to(session, object_id: str, target_id: str) -> SkillResult:
+    """把夹持中的物体放到参照物体旁边的空位上。"""
+    from lingxi.scene.world_model import CONTAINER_IDS, half_height
+
+    if target_id not in session.base_env.objects:
+        return _fail("place_next_to", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
+                     f"场景中不存在 {target_id}")
+    if target_id == object_id:
+        return _fail("place_next_to", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
+                     "参照物不能是它自己")
+    if not session.world.is_grasped(object_id):
+        return _fail("place_next_to", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
+                     f"夹爪当前未持有 {object_id}")
+
+    positions = session.world.positions()
+    ref_p = positions[target_id]
+    occupied = [p for oid, p in positions.items()
+                if oid not in (object_id,) and oid not in CONTAINER_IDS]
+
+    spot = None
+    for dx, dy in _NEXT_TO_OFFSETS:
+        x, y = ref_p[0] + dx, ref_p[1] + dy
+        if not (_WORKSPACE["x"][0] <= x <= _WORKSPACE["x"][1]
+                and _WORKSPACE["y"][0] <= y <= _WORKSPACE["y"][1]):
+            continue
+        if all(np.hypot(x - p[0], y - p[1]) > 0.05 for p in occupied):
+            spot = (x, y)
+            break
+    if spot is None:
+        return _fail("place_next_to", "find_spot", SkillErrorCode.PLAN_FAILED,
+                     f"{target_id} 旁边没有合适的空位")
+
+    tcp_q = session.base_env.agent.tcp.pose.sp.q
+    over_pose = sapien.Pose([spot[0], spot[1], CARRY_Z], tcp_q)
+    if not session.move_to_pose(over_pose):
+        return _fail("place_next_to", "move_over", SkillErrorCode.PLAN_FAILED, "移动段规划失败")
+    if not session.world.is_grasped(object_id):
+        return _fail("place_next_to", "move_over", SkillErrorCode.OBJECT_DROPPED,
+                     f"{object_id} 在移动过程中掉落")
+
+    release_pose = sapien.Pose([spot[0], spot[1], half_height(object_id) + 0.015], tcp_q)
+    if not session.move_to_pose(release_pose):
+        return _fail("place_next_to", "descend", SkillErrorCode.PLAN_FAILED, "下降段规划失败")
+    session.open_gripper()
+    session.move_to_pose(over_pose)
+    session.settle(15)
+
+    if not session.world.is_object_next_to(object_id, target_id):
+        return _fail("place_next_to", "post_check", SkillErrorCode.VERIFY_FAILED,
+                     f"{object_id} 未放置在 {target_id} 旁边")
+    return SkillResult(skill="place_next_to", success=True, phase="done",
+                       message=f"已将 {object_id} 放到 {target_id} 旁边")
+
+
+@_guard
 def verify(session, condition: str, object_id: Optional[str] = None,
            target_id: Optional[str] = None) -> SkillResult:
     """纯真值判定，不移动机械臂。"""
@@ -173,6 +276,12 @@ def verify(session, condition: str, object_id: Optional[str] = None,
         actual = session.world.containment(object_id)
         ok = actual == target_id
         msg = f"{object_id} 当前在 {actual or '容器外'}"
+    elif condition == "object_on_target":
+        ok = session.world.is_object_on(object_id, target_id)
+        msg = f"{object_id} {'已叠放在' if ok else '不在'} {target_id} 上"
+    elif condition == "object_next_to_target":
+        ok = session.world.is_object_next_to(object_id, target_id)
+        msg = f"{object_id} {'在' if ok else '不在'} {target_id} 旁边"
     elif condition == "is_grasped":
         ok = session.world.is_grasped(object_id)
         msg = f"{object_id} {'已被夹持' if ok else '未被夹持'}"
@@ -199,6 +308,16 @@ SKILL_REGISTRY = {
         "fn": place_in,
         "description": "把当前夹持的物体放入容器",
         "params": {"object_id": "当前夹持的对象 ID", "target_id": "目标容器 ID"},
+    },
+    "place_on": {
+        "fn": place_on,
+        "description": "把当前夹持的物体叠放到另一个可叠放物体上",
+        "params": {"object_id": "当前夹持的对象 ID", "target_id": "被叠放的对象 ID"},
+    },
+    "place_next_to": {
+        "fn": place_next_to,
+        "description": "把当前夹持的物体放到参照物体旁边的空位",
+        "params": {"object_id": "当前夹持的对象 ID", "target_id": "参照对象 ID"},
     },
     "verify": {
         "fn": verify,

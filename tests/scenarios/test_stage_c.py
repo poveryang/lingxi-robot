@@ -138,3 +138,29 @@ class TestContextualReference:
         assert len(turn2.goals) == 1
         assert turn2.goals[0].object_id == "red_cylinder_01"
         assert turn2.goals[0].target_id == "right_bin_01", "'也放进去'应沿用上文目标容器"
+
+
+class TestPlaceOnNextToLanguage:
+    """place_on / place_next_to 的语言层解析。"""
+
+    def test_place_on_parsed(self, dm):
+        turn = dm.handle("把红色圆柱放到蓝色方块上面", _snapshot())
+        assert len(turn.goals) == 1
+        g = turn.goals[0]
+        assert g.action.value == "place_on"
+        assert g.object_id == "red_cylinder_01"
+        assert g.target_id == "blue_cube_01"
+
+    def test_place_next_to_parsed(self, dm):
+        turn = dm.handle("把蓝色方块放到红色圆柱旁边", _snapshot())
+        g = turn.goals[0]
+        assert g.action.value == "place_next_to"
+        assert g.object_id == "blue_cube_01"
+        assert g.target_id == "red_cylinder_01"
+
+    def test_ambiguous_reference_asks(self, dm):
+        # "放到红色的东西旁边"：两个红色候选 → 必须问
+        turn = dm.handle("把蓝色方块放到红色的东西旁边", _snapshot())
+        assert turn.goals == []
+        assert dm.state == DialogueState.WAITING_CLARIFICATION
+        assert "哪一个" in turn.reply

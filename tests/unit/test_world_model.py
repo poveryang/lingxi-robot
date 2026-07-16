@@ -72,3 +72,22 @@ class TestSnapshot:
         reds = [e for e in snap if e["attributes"]["color"] == "red"
                 and "pickable" in e["affordances"]]
         assert len(reds) == 2
+
+
+class TestStackGeometry:
+    def test_is_on_top(self):
+        from lingxi.scene.world_model import is_on_top
+        from lingxi.simulation.desk_scene import CUBE_HALF
+        tgt = np.array([0.0, 0.0, CUBE_HALF])
+        obj = np.array([0.005, -0.005, CUBE_HALF * 3])  # 恰好叠上
+        assert is_on_top(obj, tgt, CUBE_HALF, CUBE_HALF)
+        assert not is_on_top(np.array([0.08, 0, CUBE_HALF * 3]), tgt, CUBE_HALF, CUBE_HALF)
+        assert not is_on_top(np.array([0.0, 0.0, 0.15]), tgt, CUBE_HALF, CUBE_HALF)
+
+    def test_is_next_to(self):
+        from lingxi.scene.world_model import is_next_to
+        ref = np.array([0.0, 0.0, 0.02])
+        assert is_next_to(np.array([0.0, 0.07, 0.02]), ref)
+        assert not is_next_to(np.array([0.0, 0.30, 0.02]), ref)   # 太远
+        assert not is_next_to(np.array([0.0, 0.005, 0.02]), ref)  # 重叠（太近）
+        assert not is_next_to(np.array([0.0, 0.07, 0.20]), ref)   # 不在桌面

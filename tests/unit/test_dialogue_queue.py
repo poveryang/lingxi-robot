@@ -110,3 +110,23 @@ def test_all_matching_expands():
     turn = dm.handle("把所有东西都放进左边盒子", snap)
     assert len(turn.goals) == 3
     assert all(g.target_id == "left_bin_01" for g in turn.goals)
+
+
+def test_merge_pick_place_dedup():
+    """LLM 把'放'拆成 pick+place 时，确定性归并丢弃冗余 pick。"""
+    from lingxi.dialogue.manager import DialogueManager
+    q = ObjectQuery(color="red", shape="cylinder", on_table=True)
+    tasks = [
+        TaskSpec(action=ActionType.PICK, object_query=q),
+        TaskSpec(action=ActionType.PLACE_IN, object_query=q,
+                 target_query=TargetQuery(color="yellow")),
+    ]
+    merged = DialogueManager._merge_pick_place(tasks)
+    assert len(merged) == 1
+    assert merged[0].action == ActionType.PLACE_IN
+
+
+def test_merge_keeps_pure_pick():
+    from lingxi.dialogue.manager import DialogueManager
+    tasks = [TaskSpec(action=ActionType.PICK, object_query=ObjectQuery(color="blue"))]
+    assert len(DialogueManager._merge_pick_place(tasks)) == 1

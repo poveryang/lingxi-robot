@@ -48,6 +48,8 @@ class ExecEvent:
 STEP_NARRATION = {
     "pick": "正在抓取{obj}…",
     "place_in": "正在把{obj}放入{tgt}…",
+    "place_on": "正在把{obj}放到{tgt}上面…",
+    "place_next_to": "正在把{obj}放到{tgt}旁边…",
     "verify": "正在验证结果…",
 }
 
@@ -289,9 +291,15 @@ class Orchestrator:
                           tgt=describe(step.args.get("target_id", "")))
 
     def _done_message(self, plan: Plan) -> str:
+        obj, tgt = describe(plan.goal.object_id), describe(plan.goal.target_id or "")
+        action = plan.goal.action.value
+        if action == "place_on":
+            return f"{obj}已经叠放到{tgt}上面，任务完成。"
+        if action == "place_next_to":
+            return f"{obj}已经放到{tgt}旁边，任务完成。"
         if plan.goal.target_id:
-            return f"{describe(plan.goal.object_id)}已经放入{describe(plan.goal.target_id)}，任务完成。"
-        return f"我已经拿起了{describe(plan.goal.object_id)}。"
+            return f"{obj}已经放入{tgt}，任务完成。"
+        return f"我已经拿起了{obj}。"
 
     def _flush_video(self):
         if not self.video_dir:

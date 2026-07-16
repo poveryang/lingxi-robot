@@ -67,3 +67,29 @@ class TestPatch:
         assert patched[0].args["target_id"] == "right_bin_01"
         assert patched[1].args["target_id"] == "right_bin_01"
         assert plan.goal.target_id == "right_bin_01"
+
+
+class TestPlaceOnNextToPlans:
+    def test_place_on_expands(self):
+        goal = TaskGoal(ActionType.PLACE_ON, "blue_cube_01", "red_cube_01")
+        plan = make_plan(goal, _snapshot())
+        assert [s.skill for s in plan.steps] == ["pick", "place_on", "verify"]
+        assert plan.steps[2].args["condition"] == "object_on_target"
+        assert "上面" in plan.explanation
+
+    def test_place_on_unstackable_rejected(self):
+        # 圆柱不可叠放（affordances 无 stackable）
+        goal = TaskGoal(ActionType.PLACE_ON, "blue_cube_01", "red_cylinder_01")
+        with pytest.raises(PlanError, match="叠放"):
+            make_plan(goal, _snapshot())
+
+    def test_place_on_self_rejected(self):
+        goal = TaskGoal(ActionType.PLACE_ON, "blue_cube_01", "blue_cube_01")
+        with pytest.raises(PlanError, match="同一个"):
+            make_plan(goal, _snapshot())
+
+    def test_place_next_to_expands(self):
+        goal = TaskGoal(ActionType.PLACE_NEXT_TO, "red_cylinder_01", "blue_cube_01")
+        plan = make_plan(goal, _snapshot())
+        assert [s.skill for s in plan.steps] == ["pick", "place_next_to", "verify"]
+        assert plan.steps[2].args["condition"] == "object_next_to_target"

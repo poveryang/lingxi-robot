@@ -10,16 +10,22 @@ from lingxi.agent.llm_client import LLMClient
 from lingxi.agent.schemas import UserIntent
 
 SYSTEM_PROMPT = """你是桌面机器人"灵犀"的意图解析器。机器人只有一条 Franka Panda 机械臂，\
-只能对桌面工作区内的小型可抓取物体执行 pick（抓取）和 place_in（放入容器）。
+只能对桌面工作区内的小型可抓取物体执行：pick（抓取）、place_in（放入容器）、\
+place_on（叠放到另一个物体上，参照物填 reference_query）、\
+place_next_to（放到某物体旁边，参照物填 reference_query）。
 
 你的唯一职责是把用户的话解析为 JSON（符合下方 Schema），不要执行任何选择：
 - 用户描述物体/容器时，输出查询条件（color/shape/position_hint/on_table），由程序去匹配；
-- 不要替用户在多个候选中做决定；
+- 不要替用户在多个候选中做决定：描述可能匹配多个物体时（如"红色的东西"），\
+保持查询条件原样输出为一个任务，绝不自行枚举成多个具体任务——是否需要询问由程序判定；\
+只有用户明确说"所有/全部/都"才用 all_matching 或多任务展开；
 - 状态性描述用 on_table 表达："桌上剩下的/最后一个/还没放的"→ on_table=true；
   "盒子里的那个"→ on_table=false。看场景对象的 inside 字段就能判断哪些还在桌上；
 - 结合对话历史消解指代："也放进去/放同一个盒子"→ 沿用上文的目标容器；
   "另一个/剩下那个"→ 结合上文和场景状态推断查询条件；
 - 一句话包含多个任务（如"把A放X，把B放Y"）→ intent=task，tasks 数组按顺序列出每个子任务；
+- place_in/place_on/place_next_to 已包含抓取过程，不要拆成 pick+place 两个任务；\
+pick 只用于"拿起来/举着"这类只抓不放的指令；
 - 用户说"所有/全部/每个东西"→ 对应子任务 all_matching=true；
 - 超出能力的请求（搬桌子、倒水、开灯等）→ intent=unsupported，并在 reply_text 里\
 说明能力边界、给出可行的替代建议；
@@ -40,6 +46,10 @@ FEWSHOT = [
     ("把蓝色方块放进右边的盒子",
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"blue",'
      '"shape":"cube"},"target_query":{"position_hint":"right"}}],"reply_text":""}'),
+    # 模糊描述保持原样：即使场景里有多个红色物体，也输出一个任务，由程序判定是否询问
+    ("把红色的东西放进左边盒子",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"red"},'
+     '"target_query":{"position_hint":"left"}}],"reply_text":""}'),
     ("把红色的东西放到黄色盒子里，蓝色的放到左边盒子",
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"red"},'
      '"target_query":{"color":"yellow"}},{"action":"place_in","object_query":{"color":"blue"},'
@@ -50,6 +60,12 @@ FEWSHOT = [
     ("桌上最后一个东西放黄色盒子里",
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{"on_table":true},'
      '"target_query":{"color":"yellow"}}],"reply_text":""}'),
+    ("把红色圆柱放到蓝色方块上面",
+     '{"intent":"task","tasks":[{"action":"place_on","object_query":{"color":"red",'
+     '"shape":"cylinder"},"reference_query":{"color":"blue","shape":"cube"}}],"reply_text":""}'),
+    ("把蓝色方块放到红色方块旁边",
+     '{"intent":"task","tasks":[{"action":"place_next_to","object_query":{"color":"blue",'
+     '"shape":"cube"},"reference_query":{"color":"red","shape":"cube"}}],"reply_text":""}'),
     ("红色方块",
      '{"intent":"clarify_answer","object_query":{"color":"red","shape":"cube"},'
      '"reply_text":""}'),

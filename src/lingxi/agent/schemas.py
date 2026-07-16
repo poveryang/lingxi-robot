@@ -21,8 +21,10 @@ class IntentType(str, Enum):
 
 
 class ActionType(str, Enum):
-    PICK = "pick"            # 只抓起
-    PLACE_IN = "place_in"    # 抓起并放入容器
+    PICK = "pick"                      # 只抓起
+    PLACE_IN = "place_in"              # 抓起并放入容器
+    PLACE_ON = "place_on"              # 抓起并叠放到另一个物体上
+    PLACE_NEXT_TO = "place_next_to"    # 抓起并放到某物体旁边
 
 
 class ObjectQuery(BaseModel):
@@ -52,7 +54,8 @@ class TaskSpec(BaseModel):
     """单个子任务：一句话可以包含多个（按执行顺序排列）。"""
     action: ActionType
     object_query: ObjectQuery
-    target_query: Optional[TargetQuery] = None
+    target_query: Optional[TargetQuery] = None          # place_in 的容器
+    reference_query: Optional[ObjectQuery] = None       # place_on/place_next_to 的参照物体
     # 用户明确说"所有/全部/每个"时置 true：匹配到的所有物体都执行
     all_matching: bool = False
 
@@ -65,6 +68,7 @@ class UserIntent(BaseModel):
     # intent=clarify_answer 时：用户的选择（查询条件），或 select_all=true 表示"都要"
     object_query: Optional[ObjectQuery] = None
     target_query: Optional[TargetQuery] = None
+    reference_query: Optional[ObjectQuery] = None
     select_all: bool = False
     control: Optional[ControlType] = None
     reply_text: str = Field(default="", description="给用户的自然语言答复（chitchat/unsupported 时必填）")

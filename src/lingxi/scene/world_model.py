@@ -43,6 +43,30 @@ def containment_of(obj_pos: np.ndarray, bin_positions: dict[str, np.ndarray]) ->
     return None
 
 
+def half_height(obj_id: str) -> float:
+    """物体半高（放置高度计算与几何判定用）。"""
+    from lingxi.simulation.desk_scene import CUBE_HALF, CYL_HALF_LEN
+
+    shape = OBJECT_META[obj_id]["shape"]
+    return CYL_HALF_LEN if shape == "cylinder" else CUBE_HALF
+
+
+def is_on_top(obj_pos: np.ndarray, tgt_pos: np.ndarray, obj_half: float, tgt_half: float,
+              xy_tol: float = 0.03, z_tol: float = 0.02) -> bool:
+    """obj 是否叠放在 tgt 上：xy 对齐，obj 底面贴合 tgt 顶面。"""
+    dx, dy = abs(obj_pos[0] - tgt_pos[0]), abs(obj_pos[1] - tgt_pos[1])
+    gap = (obj_pos[2] - obj_half) - (tgt_pos[2] + tgt_half)
+    return bool(dx <= xy_tol and dy <= xy_tol and abs(gap) <= z_tol)
+
+
+def is_next_to(obj_pos: np.ndarray, ref_pos: np.ndarray,
+               min_d: float = 0.03, max_d: float = 0.14,
+               max_z: float = 0.08) -> bool:
+    """obj 是否在 ref 旁边：桌面高度、水平距离在近邻范围内。"""
+    d = float(np.hypot(obj_pos[0] - ref_pos[0], obj_pos[1] - ref_pos[1]))
+    return bool(min_d <= d <= max_d and obj_pos[2] <= max_z)
+
+
 def build_snapshot(positions: dict[str, np.ndarray],
                    grasped_id: Optional[str] = None) -> list[dict]:
     """从 {对象ID: 位置} 生成结构化场景图（纯函数）。"""
@@ -99,3 +123,12 @@ class WorldModel:
 
     def is_grasped(self, obj_id: str) -> bool:
         return bool(self.env.agent.is_grasping(self.env.objects[obj_id]).item())
+
+    def is_object_on(self, obj_id: str, target_id: str) -> bool:
+        pos = self.positions()
+        return is_on_top(pos[obj_id], pos[target_id],
+                         half_height(obj_id), half_height(target_id))
+
+    def is_object_next_to(self, obj_id: str, ref_id: str) -> bool:
+        pos = self.positions()
+        return is_next_to(pos[obj_id], pos[ref_id])

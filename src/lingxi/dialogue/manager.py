@@ -27,6 +27,7 @@ from lingxi.dialogue.resolver import (
     ResolutionStatus,
     describe,
     resolve_object,
+    resolve_reference,
     resolve_target,
 )
 
@@ -72,11 +73,12 @@ class _PendingTask:
     action: ActionType
     object_query: ObjectQuery
     target_query: Optional[TargetQuery]
+    reference_query: Optional[ObjectQuery] = None   # place_on / place_next_to 的参照物
     all_matching: bool = False
     object_id: Optional[str] = None
     target_id: Optional[str] = None
     candidates: list = field(default_factory=list)
-    clarify_kind: str = ""       # "object" | "target"
+    clarify_kind: str = ""       # "object" | "target" | "reference"
 
 
 class DialogueManager:
@@ -129,14 +131,34 @@ class DialogueManager:
         if intent.intent == IntentType.TASK:
             if not intent.tasks:
                 return DialogueTurn(reply="你想让我抓取哪个物体？", state=self.state)
+            tasks = self._merge_pick_place(intent.tasks)
             self._queue = [
                 _PendingTask(action=t.action, object_query=t.object_query,
-                             target_query=t.target_query, all_matching=t.all_matching)
-                for t in intent.tasks
+                             target_query=t.target_query,
+                             reference_query=t.reference_query,
+                             all_matching=t.all_matching)
+                for t in tasks
             ]
             return self._resolve_queue(snapshot)
         return DialogueTurn(reply="我没太理解，你可以说：把红色方块放进左边盒子。",
                             state=self.state)
+
+    @staticmethod
+    def _merge_pick_place(tasks: list) -> list:
+        """确定性归并：LLM 偶尔把"放"拆成 pick+place 两个任务，
+        同一对象的 pick 紧跟 place_* 时丢弃冗余的 pick（place 已含抓取）。"""
+        merged = []
+        i = 0
+        while i < len(tasks):
+            t = tasks[i]
+            if (t.action == ActionType.PICK and i + 1 < len(tasks)
+                    and tasks[i + 1].action != ActionType.PICK
+                    and tasks[i + 1].object_query == t.object_query):
+                i += 1  # 跳过 pick，place 自带抓取
+                continue
+            merged.append(t)
+            i += 1
+        return merged
 
     def _coerce_clarification(self, user_text: str, intent: UserIntent) -> UserIntent:
         """等待澄清时：纠正 LLM 常见误判，避免覆盖队列或漏掉 select_all。"""
@@ -174,6 +196,12 @@ class DialogueManager:
                 p.candidates = []
         elif p.clarify_kind == "target" and intent.target_query:
             p.target_query = intent.target_query
+        elif p.clarify_kind == "reference":
+            # 参照物澄清：用户描述的是一个物体（object_query 或 reference_query 均可）
+            ref = intent.reference_query or intent.object_query
+            if ref:
+                p.reference_query = ref
+                p.candidates = []
         p_first = self._queue[0]
         p_first.clarify_kind = ""
 
@@ -212,6 +240,28 @@ class DialogueManager:
                     break
                 p.object_id = res.matched_id
 
+            # -- 参照物（place_on / place_next_to）--
+            if p.action in (ActionType.PLACE_ON, ActionType.PLACE_NEXT_TO) \
+                    and p.target_id is None:
+                rel = "上面" if p.action == ActionType.PLACE_ON else "旁边"
+                if p.reference_query is None:
+                    p.clarify_kind = "reference"
+                    question = f"你希望放到哪个物体的{rel}？"
+                    break
+                res = resolve_reference(p.reference_query, snapshot,
+                                        exclude_id=p.object_id)
+                if res.status == ResolutionStatus.NOT_FOUND:
+                    notes.append("我没有找到符合描述的参照物体，先跳过这一项")
+                    self._queue.pop(0)
+                    continue
+                if res.status == ResolutionStatus.AMBIGUOUS:
+                    p.candidates = res.candidates
+                    p.clarify_kind = "reference"
+                    names = "和".join(describe(c) for c in res.candidates)
+                    question = f"我看到了{names}。你希望放到哪一个的{rel}？"
+                    break
+                p.target_id = res.matched_id
+
             # -- 容器 --
             if p.action == ActionType.PLACE_IN and p.target_id is None:
                 if p.target_query is None:
@@ -237,8 +287,14 @@ class DialogueManager:
         if goals:
             descs = []
             for g in goals:
-                d = f"把{describe(g.object_id)}放入{describe(g.target_id)}" if g.target_id \
-                    else f"抓取{describe(g.object_id)}"
+                if g.action == ActionType.PLACE_ON:
+                    d = f"把{describe(g.object_id)}放到{describe(g.target_id)}上面"
+                elif g.action == ActionType.PLACE_NEXT_TO:
+                    d = f"把{describe(g.object_id)}放到{describe(g.target_id)}旁边"
+                elif g.target_id:
+                    d = f"把{describe(g.object_id)}放入{describe(g.target_id)}"
+                else:
+                    d = f"抓取{describe(g.object_id)}"
                 descs.append(d)
             parts.append("好的。我将依次" + "，然后".join(descs) if len(descs) > 1
                          else f"好的。我将{descs[0]}")

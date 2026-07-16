@@ -54,6 +54,20 @@ def resolve_object(query: ObjectQuery, snapshot: list[dict]) -> Resolution:
     return _to_resolution(hits)
 
 
+def resolve_reference(query: ObjectQuery, snapshot: list[dict],
+                      exclude_id: Optional[str] = None) -> Resolution:
+    """解析 place_on/place_next_to 的参照物体：可为可抓物或容器，排除被移动对象自身。"""
+    if query.object_id:
+        hits = [e for e in snapshot if e["id"] == query.object_id]
+    else:
+        hits = [e for e in snapshot
+                if not e["state"].get("grasped")
+                and _match_entry(e, color=query.color)
+                and (query.shape is None or e["attributes"].get("shape") == query.shape)]
+    hits = [e for e in hits if e["id"] != exclude_id]
+    return _to_resolution(hits)
+
+
 def resolve_target(query: TargetQuery, snapshot: list[dict]) -> Resolution:
     """在场景图中匹配容器。"""
     if query.target_id:

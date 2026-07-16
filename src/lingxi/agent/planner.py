@@ -50,6 +50,24 @@ def make_plan(goal: TaskGoal, snapshot: list[dict]) -> Plan:
     if goal.action.value == "pick":
         steps.append(PlanStep("pick", {"object_id": goal.object_id}))
         explanation = f"我将抓取{describe(goal.object_id)}"
+    elif goal.action.value in ("place_on", "place_next_to"):
+        ref = _find(snapshot, goal.target_id or "")
+        if ref is None:
+            raise PlanError("参照物体不存在")
+        if ref["id"] == goal.object_id:
+            raise PlanError("目标和参照物是同一个物体")
+        if goal.action.value == "place_on" and "stackable" not in ref["affordances"]:
+            raise PlanError(f"{describe(ref['id'])}不支持叠放")
+        skill = goal.action.value
+        cond = "object_on_target" if skill == "place_on" else "object_next_to_target"
+        rel = "上面" if skill == "place_on" else "旁边"
+        steps.append(PlanStep("pick", {"object_id": goal.object_id}))
+        steps.append(PlanStep(skill, {"object_id": goal.object_id,
+                                      "target_id": goal.target_id}))
+        steps.append(PlanStep("verify", {"condition": cond,
+                                         "object_id": goal.object_id,
+                                         "target_id": goal.target_id}))
+        explanation = f"我将把{describe(goal.object_id)}放到{describe(goal.target_id)}{rel}"
     elif goal.action.value == "place_in":
         tgt = _find(snapshot, goal.target_id or "")
         if tgt is None or "container" not in tgt["affordances"]:

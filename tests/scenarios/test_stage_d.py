@@ -192,3 +192,26 @@ class TestResetWhileGrasping:
         assert all(e["state"].get("inside") is None
                    for e in snap if "pickable" in e["affordances"]), \
             "重置后对象应回到桌面"
+
+
+class TestPlaceOnNextToExecution:
+    def test_place_on_executes(self, rig):
+        env, session, orch, events = rig
+        plan = make_plan(TaskGoal(ActionType.PLACE_ON, "blue_cube_01", "red_cube_01"),
+                         orch.snapshot())
+        assert orch.submit(plan)
+        orch.wait(180)
+        assert session.world.is_object_on("blue_cube_01", "red_cube_01"), \
+            "蓝方块应叠放在红方块上"
+        assert any(e.kind == "plan_done" for e in events)
+
+    def test_place_next_to_executes(self, rig):
+        env, session, orch, events = rig
+        plan = make_plan(TaskGoal(ActionType.PLACE_NEXT_TO, "red_cylinder_01", "blue_cube_01"),
+                         orch.snapshot())
+        assert orch.submit(plan)
+        orch.wait(180)
+        assert session.world.is_object_next_to("red_cylinder_01", "blue_cube_01"), \
+            "圆柱应在蓝方块旁边"
+        assert not session.world.grasped_id()
+        assert any(e.kind == "plan_done" for e in events)
