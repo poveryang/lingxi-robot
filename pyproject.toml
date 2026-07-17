@@ -15,6 +15,8 @@ dependencies = [
     "imageio[ffmpeg]>=2.34",
     # mplib 0.1.1 (mani-skill 强制固定) 与 numpy 2.x 二进制不兼容，会在 Planner 初始化时段错误
     "numpy<2",
+    "faster-whisper>=1.2.1",
+    "edge-tts>=7.2.8",
 ]
 
 [dependency-groups]

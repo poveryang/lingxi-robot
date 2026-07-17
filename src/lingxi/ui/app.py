@@ -36,7 +36,27 @@ class LingxiApp:
         self.seed = seed
         self.logger = new_session_logger("ui")
         self._switching = False   # 场景重建窗口内 tick 不得触碰 env（已 close，agent 为 None）
+        self._last_reply = ""     # 最近一句机器人回复（供语音播报）
+        from lingxi.voice.asr import WhisperASR
+        from lingxi.voice.tts import EdgeTTS
+        self.asr = WhisperASR(logger=self.logger)   # 模型懒加载，启动不阻塞
+        self.tts = EdgeTTS(logger=self.logger)
+        # 流式麦克风 VAD 状态（点一次开启，停顿自动截句发送）
+        self._vad_lock = threading.Lock()
+        self._vad_reset()
+        # 听/说解耦：截句音频入队，独立线程做 ASR→对话→TTS——麦克风永不中断，
+        # 播报中也能继续说话（语音打断"暂停/取消"因此可用；回声靠浏览器 AEC 消除）
+        import queue
+        self._utt_queue: queue.Queue = queue.Queue()
+        self._tts_out: deque = deque()   # 待送往前端的播报音频（tick 取走）
+        threading.Thread(target=self._voice_worker, daemon=True).start()
         self._build(scene_key)
+
+    def _vad_reset(self):
+        self._vbuf: list = []          # 累积的 int16 音频块
+        self._v_sr: int = 16000
+        self._v_speech_sec = 0.0       # 已累计的有效语音时长
+        self._v_silence_sec = 0.0      # 语音之后的连续静音时长
 
     def _build(self, scene_key: str):
         self.spec, self.env, self.session = build_scene(scene_key, seed=self.seed)
@@ -85,6 +105,8 @@ class LingxiApp:
     def _append(self, role: str, content: str):
         with self._chat_lock:
             self.chat_log = self.chat_log + [{"role": role, "content": content}]
+        if role == "assistant":
+            self._last_reply = content
 
     def history(self) -> list[dict]:
         with self._chat_lock:
@@ -176,6 +198,80 @@ class LingxiApp:
         self._append("assistant", "\n".join(r for r in replies if r))
         return "", self.history()
 
+    # ---------------- 语音输入（流式麦克风 → VAD 截句 → ASR → 对话 → TTS） ----------------
+    # 能量 VAD：说过话（≥MIN_SPEECH）后连续静音 ≥SILENCE 即截句发送——
+    # 用户只需第一次点开麦克风，之后说完停顿即自动执行，无需任何按键
+    VAD_RMS_THRESHOLD = 300     # int16 均方根能量门限（安静室内人声远高于此）
+    VAD_SILENCE_SEC = 1.2
+    VAD_MIN_SPEECH_SEC = 0.35
+
+    def voice_stream(self, chunk):
+        """流式回调只做 VAD 截句入队（毫秒级返回）——绝不阻塞麦克风流。"""
+        try:
+            self._voice_stream(chunk)
+        except Exception as e:  # noqa: BLE001 - UI 事件绝不裸抛
+            import traceback
+            self.logger.log("ui", "voice_crash", error=repr(e),
+                            traceback=traceback.format_exc())
+
+    def _voice_stream(self, chunk):
+        import numpy as np
+        if chunk is None or self._switching:
+            return
+        sr, data = chunk
+        if data.ndim > 1:
+            data = data.mean(axis=1)
+        if np.issubdtype(data.dtype, np.floating):
+            data = (np.clip(data, -1, 1) * 32767).astype(np.int16)
+        else:
+            data = data.astype(np.int16)
+        dur = len(data) / sr
+        rms = float(np.sqrt(np.mean(data.astype(np.float64) ** 2)))
+        with self._vad_lock:
+            self._v_sr = sr
+            self._vbuf.append(data)
+            if rms >= self.VAD_RMS_THRESHOLD:
+                self._v_speech_sec += dur
+                self._v_silence_sec = 0.0
+            else:
+                self._v_silence_sec += dur
+                if self._v_speech_sec < self.VAD_MIN_SPEECH_SEC:
+                    # 还没开口：只保留最近 1 秒的前导缓冲，防无限增长
+                    while sum(len(b) for b in self._vbuf) > sr:
+                        self._vbuf.pop(0)
+                    return
+            if not (self._v_speech_sec >= self.VAD_MIN_SPEECH_SEC
+                    and self._v_silence_sec >= self.VAD_SILENCE_SEC):
+                return
+            audio = np.concatenate(self._vbuf)
+            self._vad_reset()
+        self._utt_queue.put((audio, sr))
+
+    def _voice_worker(self):
+        """语音工作线程：顺序消费截句 → ASR → 对话 → TTS 入 deque（tick 送前端）。"""
+        import tempfile
+        import wave as wavmod
+        while True:
+            audio, sr = self._utt_queue.get()
+            try:
+                path = tempfile.mktemp(suffix=".wav")
+                with wavmod.open(path, "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(sr)
+                    w.writeframes(audio.tobytes())
+                text = self.asr.transcribe(path)
+                if not text:
+                    continue
+                self._user_message(text)
+                tts_path = self.tts.synthesize(self._last_reply)
+                if tts_path:
+                    self._tts_out.append(tts_path)
+            except Exception as e:  # noqa: BLE001 - 工作线程绝不允许死
+                import traceback
+                self.logger.log("ui", "voice_worker_crash", error=repr(e),
+                                traceback=traceback.format_exc())
+
     # ---------------- 按钮 ----------------
     def btn_pause(self):
         return self._ctl(self.orch.pause, "暂停")
@@ -233,13 +329,15 @@ class LingxiApp:
 
     def tick(self):
         if self._switching:
-            return self.history(), None, "**机器人状态**：场景切换中……", None
+            return (self.history(), None, "**机器人状态**：场景切换中……", None,
+                    gr.skip())
         while self._events:
             ev = self._events.popleft()
             if ev.message and ev.kind != "video_saved":
                 self._append("assistant", ev.message)
+        tts = self._tts_out.popleft() if self._tts_out else gr.skip()
         return (self.history(), self.camera_frame(), self.status_text(),
-                self.percep_frame())
+                self.percep_frame(), tts)
 
 
 def build_app(seed: int = 42) -> gr.Blocks:
@@ -260,28 +358,27 @@ def build_app(seed: int = 42) -> gr.Blocks:
             with gr.Column(scale=1, min_width=180):
                 status = gr.Markdown(app.status_text())
                 hint_md = gr.Markdown(app.spec.ui_hint)
+        # 暂停/继续/取消已由语音（或打字）随时下达——按钮只留演示工具
         with gr.Row():
-            b_pause = gr.Button("⏸ 暂停")
-            b_resume = gr.Button("▶ 继续")
-            b_cancel = gr.Button("⏹ 取消")
-            b_fault = gr.Button("💥 注入失败")
-            b_reset = gr.Button("🔄 重置场景")
-        # ---- 输入框在前（未来替换为语音键），对话记录随后可折叠 ----
-        box = gr.Textbox(placeholder="对灵犀说…（回车发送）", show_label=False)
+            b_fault = gr.Button("💥 注入失败", scale=0, min_width=140)
+            b_reset = gr.Button("🔄 重置场景", scale=0, min_width=140)
+        # ---- 语音输入 → 播报 → 文本输入（回落）→ 对话记录（可折叠） ----
+        mic = gr.Audio(sources=["microphone"], type="numpy", streaming=True,
+                       label="🎤 点一次开启常听模式：直接说话，停顿约 1 秒自动发送")
+        reply_audio = gr.Audio(label="灵犀播报", autoplay=True, interactive=False)
+        box = gr.Textbox(placeholder="或打字：对灵犀说…（回车发送）", show_label=False)
         with gr.Accordion("对话记录", open=True):
             chat = gr.Chatbot(label="对话")
 
         box.submit(app.user_message, box, [box, chat])
-        b_pause.click(app.btn_pause, None, chat)
-        b_resume.click(app.btn_resume, None, chat)
-        b_cancel.click(app.btn_cancel, None, chat)
+        mic.stream(app.voice_stream, mic, None, stream_every=0.3)
         b_fault.click(app.btn_fault, None, chat)
         b_reset.click(app.btn_reset, None, chat)
         scene_dd.change(app.switch_scene, scene_dd, [chat, camera, status])
         scene_dd.change(lambda cn: next(sp.ui_hint for sp in SCENES.values()
                                         if sp.cn_name == cn), scene_dd, hint_md)
         timer = gr.Timer(0.15)  # ~6-7fps；只做只读搬运，负载可忽略
-        timer.tick(app.tick, None, [chat, camera, status, percep])
+        timer.tick(app.tick, None, [chat, camera, status, percep, reply_audio])
     return demo
 
 
