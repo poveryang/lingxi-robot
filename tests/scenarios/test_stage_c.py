@@ -214,6 +214,18 @@ class TestStandingLanguage:
         assert turn.standing_rule.object_query.color == "blue"
         assert turn.standing_rule.target_id == "good_bin_01"
 
+    def test_swap_rule_targets(self):
+        """规则去向交换（2026-07-17 用户实测话术）：一句话产出两条替换规则。"""
+        from lingxi.dialogue.manager import DialogueManager
+        from lingxi.scene.registry import SCENES
+        dm = DialogueManager(scene=SCENES["conveyor"])
+        dm.standing_desc = ["红色零件 → 左边的废料盒", "蓝色零件 → 右边的成品盒"]
+        turn = dm.handle("现在把红色的放到黄色盒子，蓝色的放到灰色盒子",
+                         self._conveyor_snapshot())
+        got = {(r.object_query.color, r.target_id) for r in turn.standing_rules}
+        assert got == {("red", "good_bin_01"), ("blue", "defect_bin_01")}, \
+            f"应产出交换后的两条常驻规则，实际 {got}"
+
     def test_stop_single_rule(self):
         from lingxi.dialogue.manager import DialogueManager
         from lingxi.scene.registry import SCENES

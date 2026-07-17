@@ -9,7 +9,9 @@ import pytest
 from lingxi.agent.schemas import ActionType, ObjectQuery, StandingRule
 from lingxi.execution.orchestrator import Orchestrator, RobotState
 from lingxi.scene.registry import SCENES, build_scene
-from lingxi.simulation.conveyor_scene import BELT_X_CENTER, QUEUE_GAP, SPAWN_Y, STATION_Y
+from lingxi.simulation.conveyor_scene import (
+    BELT_X_CENTER, LATERAL_SCATTER, QUEUE_GAP, SPAWN_Y, STATION_Y,
+)
 
 pytestmark = pytest.mark.slow
 
@@ -31,23 +33,40 @@ def conveyor(tmp_path):
     session.capture_every = 10**9  # 测试不录像
     events = []
     orch = Orchestrator(session, on_event=events.append,
-                        logger=JsonlLogger(tmp_path / "exec.jsonl"))
+                        logger=JsonlLogger(tmp_path / "exec.jsonl"),
+                        continuous=True)   # 生产同款：监控线程常开
     yield env, session, orch, events
     orch.cancel()
     orch.wait(90)
+    orch.close()   # 常开线程必须停稳后才能关环境
     env.close()
 
 
 class TestConveyorScene:
+    def test_belt_runs_before_any_rule(self, conveyor):
+        """产线常开：没有任何对话/规则，常开监控线程也应推动皮带送料。"""
+        env, session, orch, events = conveyor
+        base = env.unwrapped
+        assert orch.state == RobotState.IDLE and not orch.standing_rules
+        assert wait_until(lambda: base.parts_spawned() >= 2, timeout=120), \
+            "空闲状态下零件应自动入场（常开线程步进世界）"
+        y0 = float(base.objects["part_red_01"].pose.sp.p[1])
+        assert wait_until(
+            lambda: float(base.objects["part_red_01"].pose.sp.p[1]) > y0 + 0.03,
+            timeout=60), "皮带应持续输送零件前进"
+
     def test_parts_spawn_and_queue(self, conveyor):
         env, session, orch, events = conveyor
         base = env.unwrapped
-        # 空转：队首走完入场→工位行程，再多入场 3 个节拍
-        session.settle(int((STATION_Y - SPAWN_Y) / base.belt_step) + base.spawn_every * 3)
-        assert base.parts_spawned() >= 4
+        # 常开线程自行步进世界（主线程严禁 settle，避免并发 env.step），等队首到工位
+        ok = wait_until(
+            lambda: base.parts_spawned() >= 4
+            and abs(float(base.objects["part_red_01"].pose.sp.p[1]) - STATION_Y) < 0.02,
+            timeout=180)
+        assert ok, "队首零件应抵达检测工位且后续零件持续入场"
         p1 = base.objects["part_red_01"].pose.sp.p
-        assert abs(p1[1] - STATION_Y) < 0.02 and abs(p1[0] - BELT_X_CENTER) < 0.02, \
-            "队首零件应停在检测工位"
+        assert abs(p1[0] - BELT_X_CENTER) <= LATERAL_SCATTER + 0.02, \
+            "零件应落在带宽内（x 向允许散布）"
         p2 = base.objects["part_blue_01"].pose.sp.p
         assert p2[1] < p1[1] - QUEUE_GAP / 2, "后车应与前车保持间距"
 

@@ -28,9 +28,11 @@ place_next_to（放到某物体旁边，参照物填 reference_query）。
 pick 只用于"拿起来/举着"这类只抓不放的指令；
 - 持续性任务（流水线场景说"把…都放进…"，或用户说"一直/持续/每当来一个就…"）\
 → standing=true（常驻规则，之后新出现的匹配物体也自动处理）；\
-流水线场景中按颜色/形状描述一类零件的放置指令（如"蓝色的放到黄色盒子里"），\
-零件会源源不断到来，默认就是持续任务 → standing=true；\
-已有持续任务在跑时再下新的持续指令 → 照常输出 standing=true 任务（规则会追加，互不影响）；
+流水线场景中按颜色/形状描述一类零件的放置指令（如"蓝色的放到黄色盒子里"、\
+"现在把红色的放到黄色盒子"），零件会源源不断到来，默认就是持续任务 → standing=true；\
+已有持续任务在跑时再下新的持续指令 → 照常输出 standing=true 任务（规则会追加，\
+同类替换旧规则）；用户要求调整/交换现有持续规则的去向（见[当前持续规则]）→ \
+输出调整后的全部 standing=true 任务；
 - 用户说"所有/全部/每个东西"→ 对应子任务 all_matching=true；
 - 超出能力的请求（搬桌子、倒水、开灯等）→ intent=unsupported，并在 reply_text 里\
 说明能力边界、给出可行的替代建议；
@@ -89,6 +91,13 @@ FEWSHOT = [
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"blue"},'
      '"target_query":{"color":"yellow"},"all_matching":true,"standing":true}],'
      '"reply_text":""}'),
+    # 调整持续规则去向：一句话给出多条 → 全部 standing=true（同类自动替换旧规则）
+    ("现在把红色的放到黄色盒子，蓝色的放到灰色盒子",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"red"},'
+     '"target_query":{"color":"yellow"},"all_matching":true,"standing":true},'
+     '{"action":"place_in","object_query":{"color":"blue"},'
+     '"target_query":{"color":"gray"},"all_matching":true,"standing":true}],'
+     '"reply_text":""}'),
     ("停止抓红色",
      '{"intent":"control","control":"stop_rule","object_query":{"color":"red"},'
      '"reply_text":""}'),
@@ -111,7 +120,8 @@ class IntentParser:
     def parse(self, user_text: str, snapshot: list[dict],
               awaiting_clarification: str | None = None,
               history: list[dict] | None = None,
-              scene_desc: str | None = None) -> UserIntent:
+              scene_desc: str | None = None,
+              standing_rules: list[str] | None = None) -> UserIntent:
         """history: 最近若干轮 [{"role": "user"|"assistant", "content": 文本}]，
         用于指代消解（"也放进去/另一个/最后一个"）。
 
@@ -119,7 +129,7 @@ class IntentParser:
         from lingxi.agent.llm_client import LLMInvalidResponse
 
         messages = self._build_messages(user_text, snapshot, awaiting_clarification,
-                                        history, scene_desc)
+                                        history, scene_desc, standing_rules)
         try:
             raw = self.llm.chat_json(messages)
         except LLMInvalidResponse as e:
@@ -137,7 +147,7 @@ class IntentParser:
                 raise ParseError(f"意图解析两次失败: {e}") from first_err
 
     def _build_messages(self, user_text, snapshot, awaiting_clarification,
-                        history=None, scene_desc=None):
+                        history=None, scene_desc=None, standing_rules=None):
         from lingxi.agent.schemas import intent_json_schema
 
         scene_brief = [
@@ -153,6 +163,10 @@ class IntentParser:
         context = ""
         if scene_desc:
             context += f"[场景说明] {scene_desc}\n\n"
+        if standing_rules:
+            context += ("[当前持续规则] " + "；".join(standing_rules)
+                        + "\n（用户要求调整/交换这些规则的去向时，输出调整后的完整"
+                          " standing=true 任务列表，同一类零件的新规则会替换旧规则）\n\n")
         context += f"当前场景对象:\n{json.dumps(scene_brief, ensure_ascii=False)}\n"
         if history:
             recent = "\n".join(

@@ -66,9 +66,12 @@ STEP_NARRATION = {
 
 
 class Orchestrator:
+    # concise 播报下不推给用户的过程事件（日志始终全量）
+    _CHATTER_KINDS = frozenset({"plan_started", "step_started", "step_done"})
+
     def __init__(self, session, on_event: Optional[Callable[[ExecEvent], None]] = None,
                  video_dir: Optional[Path] = None, log_path: Optional[Path] = None,
-                 logger=None):
+                 logger=None, continuous: bool = False, narration: str = "detailed"):
         from lingxi.obs import JsonlLogger
 
         self.session = session
@@ -80,6 +83,11 @@ class Orchestrator:
         self.logger = logger or (JsonlLogger(Path(log_path)) if log_path else None)
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
+        # continuous：动态场景（如流水线）监控线程随会话常开——没有规则也空闲步进
+        # 推动世界（皮带在对话开始前就转起来）；规则集空时状态仍显示空闲
+        self._continuous = continuous
+        self._narration = narration   # detailed=逐步骤播报；concise=每件一句结果
+        self._monitor_thread: Optional[threading.Thread] = None
         self._queue: deque[Plan] = deque()
         self._patch_target: Optional[str] = None
         self._standing_rules: list[StandingRule] = []   # 常驻规则集（可动态增删）
@@ -89,6 +97,8 @@ class Orchestrator:
         self._snapshot: list[dict] = session.world.snapshot()
         self._snap_counter = 0
         session.step_listeners.append(self._refresh_snapshot)
+        if continuous:
+            self._start_monitor()
 
     # ---------------- 快照（跨线程安全读） ----------------
     def _refresh_snapshot(self):
@@ -116,9 +126,9 @@ class Orchestrator:
 
     # ---------------- 对外控制接口（主线程调用） ----------------
     def submit(self, plan: Plan) -> bool:
-        """空闲时立即执行；忙碌时加入队列（当前任务成功后顺序执行）。"""
+        """空闲时立即执行；忙碌或监控线程在跑时加入队列（由其顺序消费）。"""
         with self._lock:
-            if self.state != RobotState.IDLE:
+            if self.state != RobotState.IDLE or self._monitor_alive:
                 self._queue.append(plan)
                 self._emit("queued", f"已排队：{plan.explanation}")
                 return True
@@ -171,14 +181,27 @@ class Orchestrator:
         with self._lock:
             return list(self._standing_rules)
 
+    @property
+    def _monitor_alive(self) -> bool:
+        return bool(self._monitor_thread and self._monitor_thread.is_alive())
+
+    def _start_monitor(self):
+        self._standing_done = set()
+        self._last_positions = {}
+        self._release_candidates: list[str] = []
+        self._monitor_thread = threading.Thread(target=self._standing_loop, daemon=True)
+        self._monitor_thread.start()
+
     def start_standing(self, rule: StandingRule) -> bool:
-        """新增一条常驻规则。空闲时启动监控线程；监控/执行中直接追加（热更新）。
-        与已有规则查询条件相同时替换（如"红色改放另一个盒子"）。"""
+        """新增一条常驻规则。监控线程在跑（常开或已有规则）→ 热追加/替换
+        （查询条件相同时替换，如"红色改放另一个盒子"）；否则启动监控线程。"""
         with self._lock:
-            if self._standing_rules:   # 监控线程已在运行 → 热追加/替换
+            if self._monitor_alive:
                 self._standing_rules = (
                     [r for r in self._standing_rules
                      if r.object_query != rule.object_query] + [rule])
+                if self.state == RobotState.IDLE:
+                    self.state = RobotState.MONITORING
                 self._log({"type": "standing_rule_added", "rule": rule.description,
                            "rules": [r.description for r in self._standing_rules]})
                 return True
@@ -187,14 +210,10 @@ class Orchestrator:
             self.state = RobotState.MONITORING
             self._standing_rules = [rule]
         self.control.reset()
-        self._standing_done = set()
-        self._last_positions = {}
-        self._release_candidates: list[str] = []
         self._patch_target = None
         self._log({"type": "standing_started", "rule": rule.description,
                    "target": rule.target_id})
-        self._thread = threading.Thread(target=self._standing_loop, daemon=True)
-        self._thread.start()
+        self._start_monitor()
         return True
 
     def stop_rule(self, query) -> Optional[str]:
@@ -207,6 +226,9 @@ class Orchestrator:
                         and (query.shape is None or q.shape == query.shape)):
                     self._standing_rules = [x for x in self._standing_rules if x is not r]
                     remaining = [x.description for x in self._standing_rules]
+                    if (not self._standing_rules and not self._in_plan
+                            and self.state == RobotState.MONITORING):
+                        self.state = RobotState.IDLE   # 常开模式：无规则回到空闲（线程续跑）
                     self._log({"type": "standing_rule_removed", "rule": r.description,
                                "rules": remaining})
                     return r.description
@@ -216,7 +238,7 @@ class Orchestrator:
         from lingxi.skills.base import SkillCancelled
 
         try:
-            while self._standing_rules:
+            while self._continuous or self._standing_rules:
                 plan = None
                 with self._lock:
                     if self._queue:
@@ -229,7 +251,8 @@ class Orchestrator:
                     if hasattr(base, "release_station"):
                         for pid in self._release_candidates:
                             if base.release_station(pid):
-                                self._emit("say", f"{describe(pid)}不在分拣规则内，放行。")
+                                self._emit("say", f"{describe(pid)}不在分拣规则内，放行。",
+                                           chatter=True)
                     self._release_candidates = []
                 if plan is not None:
                     with self._lock:
@@ -237,15 +260,32 @@ class Orchestrator:
                         self._in_plan = True
                     outcome = self._execute_plan(plan)
                     self._in_plan = False
-                    if outcome == "plan_cancelled" or not self._standing_rules:
+                    if outcome == "plan_cancelled":
+                        if not self._continuous:
+                            break
+                        # 常开模式：取消只清任务与规则，产线继续运转
+                        with self._lock:
+                            self._standing_rules = []
+                            self._queue.clear()
+                            self.state = RobotState.IDLE
+                        self.control.reset()
+                        continue
+                    if not (self._continuous or self._standing_rules):
                         break
                     with self._lock:
-                        self.state = RobotState.MONITORING
+                        self.state = (RobotState.MONITORING if self._standing_rules
+                                      else RobotState.IDLE)
                 else:
                     try:
                         self.session.settle(8)  # 空闲步进：皮带前进、画面更新
                     except SkillCancelled:
-                        break
+                        if not self._continuous:
+                            break
+                        with self._lock:
+                            self._standing_rules = []
+                            self._queue.clear()
+                            self.state = RobotState.IDLE
+                        self.control.reset()
         except Exception as e:  # noqa: BLE001 - 与 _run_plan 同款兜底
             import traceback
 
@@ -313,7 +353,7 @@ class Orchestrator:
                 self._standing_done.add(e["id"])
                 continue
             self._standing_done.add(e["id"])
-            self._emit("say", f"发现{describe(e['id'])}，开始处理。")
+            self._emit("say", f"发现{describe(e['id'])}，开始处理。", chatter=True)
             return plan
         return None
 
@@ -492,9 +532,14 @@ class Orchestrator:
         if saved:
             self._emit("video_saved", str(saved))
 
-    def _emit(self, kind: str, message: str = "", data: Optional[dict] = None):
+    def _emit(self, kind: str, message: str = "", data: Optional[dict] = None,
+              chatter: bool = False):
+        """chatter=True 标记纯过程性播报（"发现X/放行X"等）。
+        concise 模式下过程事件只入日志不进对话，用户只看到每件的结果一句话。"""
         event = ExecEvent(kind, message, data or {})
         self._log({"type": "event", "kind": kind, "message": message, **(data or {})})
+        if self._narration == "concise" and (chatter or kind in self._CHATTER_KINDS):
+            return
         self.on_event(event)
 
     def _log(self, record: dict):
@@ -504,5 +549,12 @@ class Orchestrator:
             self.logger.log("exec", kind, state=self.state.value, **record)
 
     def close(self):
+        # 常开监控线程必须先停再关（否则 env.close 时线程还在步进仿真）
+        self._continuous = False
+        if self._monitor_alive:
+            self.control.request_cancel()
+            self._monitor_thread.join(30)
+        if self._refresh_snapshot in self.session.step_listeners:
+            self.session.step_listeners.remove(self._refresh_snapshot)  # 防重建后泄漏
         if self.logger and self._owns_logger:
             self.logger.close()

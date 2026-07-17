@@ -47,6 +47,8 @@ class LingxiApp:
             on_event=self._events.append,
             video_dir=REPO_ROOT / "artifacts" / "videos",
             logger=self.logger,
+            continuous=self.spec.continuous,   # 流水线：监控线程常开，对话前皮带就转
+            narration=self.spec.narration,     # 流水线简洁播报，桌面逐步骤播报
         )
         self.dm = DialogueManager(
             parser=IntentParser(LLMClient(logger=self.logger)), logger=self.logger,
@@ -135,6 +137,8 @@ class LingxiApp:
             return "", self.history()
         self._append("user", text)
         with self._dm_lock:
+            # 当前规则集注入解析上下文（"交换/调整规则去向"需要知道现有规则）
+            self.dm.standing_desc = [r.description for r in self.orch.standing_rules]
             turn = self.dm.handle(text, self.orch.snapshot())
             replies = [turn.reply]
             if turn.control:
@@ -151,9 +155,10 @@ class LingxiApp:
                     replies.append("（当前没有正在执行的任务）")
                 if not ok and turn.control == "stop_rule":
                     replies.append("（没有找到这一类的持续任务）")
-            if turn.standing_rule is not None:
-                if not self.orch.start_standing(turn.standing_rule):
+            for rule in turn.standing_rules:
+                if not self.orch.start_standing(rule):
                     replies.append("我正在忙，请先说'取消'再下达持续任务。")
+                    break
             if turn.goals:
                 for goal in turn.goals:
                     try:
@@ -184,16 +189,26 @@ class LingxiApp:
 
     def btn_reset(self):
         self.logger.log("ui", "button", name="reset")
-        self.orch.cancel()
-        self.orch.wait(60)
-        self.env.reset(seed=self.seed)
-        self.session.sync_after_reset()     # 关键：刷新接触缓存，消除抓取误报
-        self.orch.force_snapshot_refresh()
-        self.dm.reset()
-        self.dm.clear_history()  # 历史里的场景事实已随重置失效
-        with self._chat_lock:
-            drained = len(self._events)
-            self._events.clear()            # 丢弃重置前遗留的执行事件
+        self._switching = True   # 重建窗口内 tick 不得触碰 env（与切场景同款防线）
+        try:
+            self.orch.cancel()
+            self.orch.wait(60)
+            self.orch.close()    # 常开监控线程必须停稳，env.reset 不能与步进并发
+            self.env.reset(seed=self.seed)
+            self.session.sync_after_reset()  # 关键：刷新接触缓存，消除抓取误报
+            self.dm.reset()
+            self.dm.clear_history()  # 历史里的场景事实已随重置失效
+            with self._chat_lock:
+                drained = len(self._events)
+                self._events.clear()         # 丢弃重置前遗留的执行事件
+            # 重建编排器（监控线程不可复活，直接换新；logger 是共享的不会被关闭）
+            self.orch = Orchestrator(
+                self.session, on_event=self._events.append,
+                video_dir=REPO_ROOT / "artifacts" / "videos",
+                logger=self.logger, continuous=self.spec.continuous,
+                narration=self.spec.narration)
+        finally:
+            self._switching = False
         self.logger.log("ui", "reset_done", dropped_events=drained)
         self._append("assistant", "场景已重置。")
         return self.history()

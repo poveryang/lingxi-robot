@@ -13,6 +13,8 @@ class SceneSpec:
     description: str          # 注入 LLM 上下文的场景说明
     ui_hint: str              # UI 页头提示
     continuous: bool = False  # 动态场景（需要空闲步进推动世界）
+    # 播报风格：detailed=逐步骤播报（桌面演示），concise=每件一句结果（流水线，防刷屏）
+    narration: str = "detailed"
     # 常驻规则的拾取区（检测工位 + 排队位；零件停稳才处理）
     pickup_zone: dict | None = None
     env_kwargs: dict = field(default_factory=dict)
@@ -36,9 +38,11 @@ SCENES: dict[str, SceneSpec] = {
             "（如'把红色零件都放进废料盒'）时应视为常驻任务（standing=true）。"),
         ui_hint="试试：把流水线上的红色零件都挑到废料盒里（下达后自动持续分拣，可随时说停止）。",
         continuous=True,
+        narration="concise",
         # 检测工位（y=0）+ 其后两个排队位；与 conveyor_scene 布局对应
         # 只认领检测工位附近（多规则模式下不匹配零件即时放行，无堵线，无需覆盖排队位）
-        pickup_zone={"x_min": -0.02, "x_max": 0.22, "y_min": -0.08, "y_max": 0.08},
+        # x 覆盖整个带宽（零件横向散布）
+        pickup_zone={"x_min": -0.05, "x_max": 0.25, "y_min": -0.08, "y_max": 0.08},
     ),
 }
 
