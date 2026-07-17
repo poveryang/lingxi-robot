@@ -292,7 +292,8 @@ class DialogueManager:
             p = self._queue[0]
             # -- 物体 --
             if p.object_id is None:
-                res = resolve_object(p.object_query, snapshot, exclude_ids=claimed)
+                res = resolve_object(p.object_query, snapshot, exclude_ids=claimed,
+                                     prefer_grasped=p.action != ActionType.PICK)
                 if p.all_matching and res.status != ResolutionStatus.NOT_FOUND:
                     hits = res.candidates or []
                     if res.matched_id:

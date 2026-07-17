@@ -93,3 +93,17 @@ class TestPlaceOnNextToPlans:
         plan = make_plan(goal, _snapshot())
         assert [s.skill for s in plan.steps] == ["pick", "place_next_to", "verify"]
         assert plan.steps[2].args["condition"] == "object_next_to_target"
+
+
+class TestGraspedObject:
+    def test_place_in_grasped_object_allowed(self):
+        """"拿起X"后"放进Y"：已持有对象的 place 计划应正常展开
+        （2026-07-17 用户实测曾被"已在夹爪中"误拦）。"""
+        goal = TaskGoal(ActionType.PLACE_IN, "blue_cube_01", "left_bin_01")
+        plan = make_plan(goal, _snapshot(grasped_id="blue_cube_01"))
+        assert [s.skill for s in plan.steps] == ["pick", "place_in", "verify"]
+
+    def test_pick_grasped_object_rejected(self):
+        with pytest.raises(PlanError, match="夹爪中"):
+            make_plan(TaskGoal(ActionType.PICK, "blue_cube_01"),
+                      _snapshot(grasped_id="blue_cube_01"))

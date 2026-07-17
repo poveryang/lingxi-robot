@@ -38,16 +38,24 @@ def _match_entry(entry: dict, **conditions) -> bool:
 
 
 def resolve_object(query: ObjectQuery, snapshot: list[dict],
-                   exclude_ids: Optional[set] = None) -> Resolution:
-    """在场景图中匹配可抓取物体。exclude_ids：本轮已被前序任务认领的对象。"""
+                   exclude_ids: Optional[set] = None,
+                   prefer_grasped: bool = False) -> Resolution:
+    """在场景图中匹配可抓取物体。exclude_ids：本轮已被前序任务认领的对象。
+
+    prefer_grasped（place 类动作）：夹爪中的匹配对象直接命中——"拿起X"后接
+    "放进Y"天然指手里这个（2026-07-17 用户实测：曾被 grasped 过滤判为找不到）；
+    pick 动作保持排除（"再拿一个红色的"应匹配没拿着的那个）。"""
     if query.object_id:
         hits = [e for e in snapshot if e["id"] == query.object_id
                 and "pickable" in e["affordances"]]
     else:
         hits = [e for e in snapshot
                 if "pickable" in e["affordances"]
-                and not e["state"].get("grasped")
                 and _match_entry(e, color=query.color, shape=query.shape)]
+        grasped = [e for e in hits if e["state"].get("grasped")]
+        if prefer_grasped and grasped:
+            return _to_resolution(grasped)
+        hits = [e for e in hits if not e["state"].get("grasped")]
         if query.on_table is True:      # 桌面上（不在任何容器内）
             hits = [e for e in hits if e["state"].get("inside") is None]
         elif query.on_table is False:   # 在某个容器内

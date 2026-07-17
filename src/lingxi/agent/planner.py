@@ -45,7 +45,9 @@ def make_plan(goal: TaskGoal, snapshot: list[dict]) -> Plan:
     obj = _find(snapshot, goal.object_id)
     if obj is None or "pickable" not in obj["affordances"]:
         raise PlanError(f"场景中没有可抓取的 {describe(goal.object_id)}")
-    if obj["state"].get("grasped"):
+    if obj["state"].get("grasped") and goal.action.value == "pick":
+        # 只拦重复抓取；place 类计划对已持有对象是常规流（"拿起X"→"放进Y"，
+        # 计划内的 pick 步骤幂等直通）——2026-07-17 用户实测曾被误拦
         raise PlanError(f"{describe(goal.object_id)} 已经在夹爪中")
 
     steps: list[PlanStep] = []

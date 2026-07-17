@@ -84,3 +84,17 @@ class TestOnTableFilter:
         res = resolve_object(ObjectQuery(on_table=False), self._late_game_snapshot())
         assert res.status == ResolutionStatus.AMBIGUOUS
         assert {c["id"] for c in res.candidates} == {"red_cube_01", "blue_cube_01"}
+
+    def test_grasped_object_resolves_first(self):
+        """拿起蓝方块后说"放到左边盒子"：夹爪中的匹配对象应直接命中
+        （2026-07-17 用户实测：曾被 grasped 过滤判为找不到）。"""
+        import numpy as np
+        from lingxi.simulation.desk_scene import BIN_LAYOUT, CUBE_HALF, OBJECT_LAYOUT
+        from lingxi.scene.world_model import build_snapshot
+        pos = {oid: np.array([x, y, CUBE_HALF]) for oid, (x, y) in OBJECT_LAYOUT.items()}
+        pos.update({bid: np.array([x, y, 0.0]) for bid, (x, y) in BIN_LAYOUT.items()})
+        snap = build_snapshot(pos, grasped_id="blue_cube_01")
+        res = resolve_object(ObjectQuery(color="blue", shape="cube"), snap,
+                             prefer_grasped=True)
+        assert res.status == ResolutionStatus.RESOLVED
+        assert res.matched_id == "blue_cube_01"
