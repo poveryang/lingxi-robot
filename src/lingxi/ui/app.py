@@ -35,6 +35,7 @@ class LingxiApp:
     def __init__(self, seed: int = 42, scene_key: str = "desk"):
         self.seed = seed
         self.logger = new_session_logger("ui")
+        self._switching = False   # 场景重建窗口内 tick 不得触碰 env（已 close，agent 为 None）
         self._build(scene_key)
 
     def _build(self, scene_key: str):
@@ -60,15 +61,19 @@ class LingxiApp:
     def switch_scene(self, scene_cn: str):
         key = next((k for k, sp in SCENES.items() if sp.cn_name == scene_cn), "desk")
         self.logger.log("ui", "switch_scene", scene=key)
-        self.orch.cancel()
-        self.orch.wait(90)
-        self.orch.close()
-        self.env.close()
-        with self._chat_lock:
-            self.chat_log = []
-            self._events.clear()
-        self._build(scene_key=key)
-        self._refresh_idle_frame()
+        self._switching = True
+        try:
+            self.orch.cancel()
+            self.orch.wait(90)
+            self.orch.close()
+            self.env.close()
+            with self._chat_lock:
+                self.chat_log = []
+                self._events.clear()
+            self._build(scene_key=key)
+            self._refresh_idle_frame()
+        finally:
+            self._switching = False
         self._append("assistant", f"已切换到{self.spec.cn_name}场景。{self.spec.ui_hint}")
         return self.history(), self.camera_frame(), self.status_text()
 
@@ -197,6 +202,8 @@ class LingxiApp:
 
     # ---------------- 定时刷新（只读 + 事件搬运，不做重活） ----------------
     def tick(self):
+        if self._switching:
+            return self.history(), None, "**机器人状态**：场景切换中……"
         while self._events:
             ev = self._events.popleft()
             if ev.message and ev.kind != "video_saved":
