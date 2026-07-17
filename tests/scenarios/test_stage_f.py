@@ -40,13 +40,14 @@ def conveyor(tmp_path):
 class TestConveyorScene:
     def test_parts_spawn_and_queue(self, conveyor):
         env, session, orch, events = conveyor
-        session.settle(400)
+        session.settle(500)
         base = env.unwrapped
-        assert base.parts_spawned() >= 5
+        assert base.parts_spawned() >= 4
         p1 = base.objects["part_red_01"].pose.sp.p
-        assert abs(p1[0] - 0.06) < 0.02, "队首零件应停在拾取线"
+        assert abs(p1[1] - 0.0) < 0.02 and abs(p1[0] - 0.10) < 0.02, \
+            "队首零件应停在检测工位"
         p2 = base.objects["part_blue_01"].pose.sp.p
-        assert p2[0] > p1[0] + 0.04, "后车应与前车保持间距"
+        assert p2[1] < p1[1] - 0.04, "后车应与前车保持间距"
 
 
 class TestStandingRule:
@@ -55,7 +56,9 @@ class TestStandingRule:
         rule = StandingRule(action=ActionType.PLACE_IN,
                             object_query=ObjectQuery(color="red"),
                             target_id="defect_bin_01",
-                            description="红色零件 → 废料盒", x_max=0.19)
+                            description="红色零件 → 废料盒",
+                            zone={"x_min": 0.02, "x_max": 0.18,
+                                  "y_min": -0.17, "y_max": 0.05})
         assert orch.start_standing(rule)
         assert orch.state in (RobotState.MONITORING, RobotState.EXECUTING)
 

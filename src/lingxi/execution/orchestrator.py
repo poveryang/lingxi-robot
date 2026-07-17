@@ -174,6 +174,7 @@ class Orchestrator:
         self._standing = rule
         self._standing_done = set()
         self._last_positions = {}
+        self._release_candidates: list[str] = []
         self._patch_target = None
         self._log({"type": "standing_started", "rule": rule.description,
                    "target": rule.target_id})
@@ -192,6 +193,14 @@ class Orchestrator:
                         plan = self._queue.popleft()
                 if plan is None:
                     plan = self._match_standing_rule()
+                if plan is None and self._release_candidates:
+                    # 工位保持语义：不匹配规则的零件显式放行（仅工位零件受理）
+                    base = self.session.base_env
+                    if hasattr(base, "release_station"):
+                        for pid in self._release_candidates:
+                            if base.release_station(pid):
+                                self._emit("say", f"{describe(pid)}不在分拣规则内，放行。")
+                    self._release_candidates = []
                 if plan is not None:
                     with self._lock:
                         self.state = RobotState.EXECUTING
@@ -232,23 +241,35 @@ class Orchestrator:
         prev = getattr(self, "_last_positions", {})
         self._last_positions = {e["id"]: e["state"]["position"] for e in snap
                                 if "pickable" in e["affordances"]}
+        self._release_candidates = []
         for e in snap:
             if "pickable" not in e["affordances"] or e["state"].get("grasped"):
                 continue
-            if e["id"] in self._standing_done or e["state"].get("inside"):
-                continue
-            q = rule.object_query
-            if q.color and e["attributes"].get("color") != q.color:
-                continue
-            if q.shape and e["attributes"].get("shape") != q.shape:
+            if e["state"].get("inside"):
                 continue
             pos = e["state"]["position"]
-            if rule.x_max is not None:
-                if pos[0] > rule.x_max:
-                    continue
+            stationary_in_zone = False
+            if rule.zone is not None:
+                z = rule.zone
+                in_zone = (z.get("x_min", -9) <= pos[0] <= z.get("x_max", 9)
+                           and z.get("y_min", -9) <= pos[1] <= z.get("y_max", 9))
+                if e["id"] in self._standing_done and not in_zone:
+                    # 已处理零件离开拾取区（回收再上线）→ 视为新一轮零件
+                    self._standing_done.discard(e["id"])
                 last = prev.get(e["id"])
-                if last is None or abs(pos[0] - last[0]) > 1e-4:
-                    continue  # 还在移动，等停稳
+                stationary = (last is not None and abs(pos[0] - last[0]) <= 1e-4
+                              and abs(pos[1] - last[1]) <= 1e-4)
+                if not (in_zone and stationary):
+                    continue  # 区域外或还在移动（对移动零件抓取会扑空）
+                stationary_in_zone = True
+            q = rule.object_query
+            matches = ((not q.color or e["attributes"].get("color") == q.color)
+                       and (not q.shape or e["attributes"].get("shape") == q.shape))
+            if not matches or e["id"] in self._standing_done:
+                if stationary_in_zone:
+                    # 工位保持语义：停稳但不该处理 → 交给放行流程
+                    self._release_candidates.append(e["id"])
+                continue
             try:
                 goal = TaskGoal(rule.action, e["id"], rule.target_id)
                 plan = make_plan(goal, snap)

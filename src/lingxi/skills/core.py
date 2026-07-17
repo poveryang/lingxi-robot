@@ -52,8 +52,13 @@ def _compute_grasp_pose(session, actor) -> sapien.Pose:
     env = session.base_env
     obb = get_actor_obb(actor)
     approaching = np.array([0, 0, -1])
-    target_closing = (
-        env.agent.tcp.pose.to_transformation_matrix()[0, :3, 1].cpu().numpy())
+    # 场景可指定合拢方向（如传送带要求横跨皮带，避开排队邻件）
+    override = getattr(env, "GRASP_CLOSING_DIR", None)
+    if override is not None:
+        target_closing = np.array(override, dtype=float)
+    else:
+        target_closing = (
+            env.agent.tcp.pose.to_transformation_matrix()[0, :3, 1].cpu().numpy())
     grasp_info = compute_grasp_info_by_obb(
         obb, approaching=approaching, target_closing=target_closing, depth=FINGER_LENGTH)
     return env.agent.build_grasp_pose(

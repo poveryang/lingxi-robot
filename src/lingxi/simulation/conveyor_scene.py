@@ -1,17 +1,18 @@
-"""ConveyorLine-v1：工业流水线分拣场景。
+"""ConveyorLine-v1：工业流水线分拣场景（循环贯通版）。
 
-- 传送带沿 x 轴（远端 x=0.55 → 拾取区 x=0.06，朝机械臂方向输送）；
-- 零件池预建（3 红 3 蓝），按节拍从驻车区瞬移到带首，皮带以步进回调推进；
-- 零件到拾取停止线停住，后车与前车保持间距排队；
-- 左侧灰色废料盒（defect_bin_01）、右侧黄色成品盒（good_bin_01），
-  与桌面场景同款容器（几何判定复用）。
+产线形态（工位节拍式输送，工业标配）：
+- 皮带横贯工作区（沿 y 轴，x≈0.10 带位），零件从 y=-0.50 入场向 +y 输送；
+- 检测工位在 y=0（机械臂正前方）：每个零件到位后**停留 DWELL 步**接受处理；
+- 停留期满未被抓走的零件继续前进，从 y=+0.55 出线（"流入下道工序"）；
+- 出线零件与在分拣盒中停留超时的零件回收再入队 → **无限循环**；
+- 左（-y）灰色废料盒、右（+y）黄色成品盒，放在皮带内侧（x=-0.06）。
 
-世界推进约定：本环境的 on_sim_step() 需在每个 env.step 后调用
-（由场景注册表挂到 RobotSession.step_listeners）——机械臂空闲时由
-编排器监控循环负责空转步进，皮带才会持续运转。
+世界推进约定：on_sim_step() 需在每个 env.step 后调用（场景注册表挂接）。
 """
 
 from __future__ import annotations
+
+from collections import deque
 
 import numpy as np
 import sapien
@@ -29,22 +30,23 @@ from mani_skill.utils.structs.pose import Pose
 from lingxi.scene.catalog import CONVEYOR_OBJECTS as OBJECT_META
 from lingxi.simulation.desk_scene import COLOR_RGBA, CUBE_HALF, DeskCollaborationEnv
 
-# 布局常量
-BELT_Y_HALF = 0.07          # 皮带半宽
-BELT_X_RANGE = (0.02, 0.60)  # 皮带沿 x 覆盖范围
-BELT_TOP_Z = 0.01           # 皮带顶面高度
+# ---------------- 布局常量 ----------------
+BELT_X_CENTER = 0.10        # 带位中心线
+BELT_X_HALF = 0.07          # 皮带半宽
+BELT_Y_RANGE = (-0.55, 0.55)
+BELT_TOP_Z = 0.01
 PART_Z = BELT_TOP_Z + CUBE_HALF
-SPAWN_X = 0.55              # 入场点
-STOP_X = 0.06               # 拾取停止线
-QUEUE_GAP = 0.055           # 排队间距
-PARK_POS = (1.5, 1.5, CUBE_HALF)  # 驻车区（视野外）
+SPAWN_Y = -0.50             # 入场点
+STATION_Y = 0.0             # 检测工位（机械臂正前方）
+EXIT_Y = 0.55               # 出线点
+QUEUE_GAP = 0.07            # 排队间距（大于夹爪单侧外展，防下爪碰邻件）
+PARK_POS = (1.5, 1.5, CUBE_HALF)
 
 BIN_LAYOUT = {
-    "defect_bin_01": (-0.02, -0.28),
-    "good_bin_01": (-0.02, 0.28),
+    "defect_bin_01": (-0.06, -0.28),
+    "good_bin_01": (-0.06, 0.28),
 }
 
-# 入场顺序（确定性演示节奏：红蓝相间）
 SPAWN_ORDER = ["part_red_01", "part_blue_01", "part_red_02",
                "part_blue_02", "part_red_03", "part_blue_03"]
 
@@ -54,24 +56,33 @@ class ConveyorLineEnv(BaseEnv):
     SUPPORTED_ROBOTS = ["panda"]
     SUPPORTED_REWARD_MODES = ("none", "sparse")
     agent: Panda
+    # 抓取合拢方向：横跨皮带（x 向）。零件沿 y 排队，若手指沿 y 张开
+    # 会撞到 7cm 外的邻件（外展跨度约 10cm）——实测踩过
+    GRASP_CLOSING_DIR = (1.0, 0.0, 0.0)
 
-    def __init__(self, *args, robot_uids="panda", spawn_every: int = 60,
-                 belt_step: float = 0.002, **kwargs):
-        self.spawn_every = spawn_every   # 每多少 sim 步入场一个零件
-        self.belt_step = belt_step       # 皮带每 sim 步推进距离（米）
+    def __init__(self, *args, robot_uids="panda", spawn_every: int = 80,
+                 belt_step: float = 0.002, dwell_steps: int = 1600,
+                 recycle_steps: int = 2000, **kwargs):
+        self.spawn_every = spawn_every       # 入场节拍（sim 步）
+        self.belt_step = belt_step           # 皮带速度（米/sim 步）
+        # 工位保持（station hold）：dwell_steps 只是无人处理时的兜底放行时长；
+        # 监控系统对不匹配零件调用 release_station() 显式放行（工业 PLC 语义）
+        self.dwell_steps = dwell_steps
+        self.recycle_steps = recycle_steps   # 入盒零件回收（"转运"）时长
         self._tick = 0
-        self._spawn_idx = 0
+        self._spawn_queue: deque[str] = deque(SPAWN_ORDER)
+        self._states: dict[str, dict] = {}   # pid -> {phase, dwell_left, bin_since}
         super().__init__(*args, robot_uids=robot_uids, **kwargs)
 
-    # ---------------- 相机（能看到皮带纵深） ----------------
+    # ---------------- 相机 ----------------
     @property
     def _default_sensor_configs(self):
-        pose = sapien_utils.look_at(eye=[0.75, -0.45, 0.55], target=[0.05, 0.0, 0.05])
+        pose = sapien_utils.look_at(eye=[0.72, -0.42, 0.52], target=[0.02, 0.0, 0.05])
         return [CameraConfig("front_camera", pose, 640, 480, np.pi / 2.5, 0.01, 100)]
 
     @property
     def _default_human_render_camera_configs(self):
-        pose = sapien_utils.look_at(eye=[0.85, -0.5, 0.65], target=[0.05, 0.0, 0.05])
+        pose = sapien_utils.look_at(eye=[0.82, -0.48, 0.62], target=[0.02, 0.0, 0.05])
         return CameraConfig("render_camera", pose, 640, 480, np.pi / 2.5, 0.01, 100)
 
     # ---------------- 场景构建 ----------------
@@ -83,18 +94,16 @@ class ConveyorLineEnv(BaseEnv):
         self.table_scene.build()
         self.objects: dict[str, object] = {}
 
-        # 皮带（深灰长条，静态）
         builder = self.scene.create_actor_builder()
-        cx = (BELT_X_RANGE[0] + BELT_X_RANGE[1]) / 2
-        half_len = (BELT_X_RANGE[1] - BELT_X_RANGE[0]) / 2
-        builder.add_box_collision(half_size=[half_len, BELT_Y_HALF, BELT_TOP_Z / 2])
+        cy = (BELT_Y_RANGE[0] + BELT_Y_RANGE[1]) / 2
+        half_len = (BELT_Y_RANGE[1] - BELT_Y_RANGE[0]) / 2
+        builder.add_box_collision(half_size=[BELT_X_HALF, half_len, BELT_TOP_Z / 2])
         builder.add_box_visual(
-            half_size=[half_len, BELT_Y_HALF, BELT_TOP_Z / 2],
+            half_size=[BELT_X_HALF, half_len, BELT_TOP_Z / 2],
             material=sapien.render.RenderMaterial(base_color=[0.25, 0.25, 0.28, 1.0]))
-        builder.set_initial_pose(sapien.Pose(p=[cx, 0, BELT_TOP_Z / 2]))
+        builder.set_initial_pose(sapien.Pose(p=[BELT_X_CENTER, cy, BELT_TOP_Z / 2]))
         self._belt = builder.build_static(name="belt")
 
-        # 零件池（先全部驻车）
         for pid, meta in OBJECT_META.items():
             if "pickable" not in meta["affordances"]:
                 continue
@@ -102,7 +111,6 @@ class ConveyorLineEnv(BaseEnv):
                 self.scene, half_size=CUBE_HALF, color=COLOR_RGBA[meta["color"]],
                 name=pid, initial_pose=sapien.Pose(p=list(PARK_POS)))
 
-        # 分拣盒（复用桌面场景的容器构建）
         for bin_id, xy in BIN_LAYOUT.items():
             self.objects[bin_id] = DeskCollaborationEnv._build_bin(
                 self, bin_id, COLOR_RGBA[OBJECT_META[bin_id]["color"]], xy)
@@ -113,7 +121,8 @@ class ConveyorLineEnv(BaseEnv):
             b = len(env_idx)
             self.table_scene.initialize(env_idx)
             self._tick = 0
-            self._spawn_idx = 0
+            self._spawn_queue = deque(SPAWN_ORDER)
+            self._states = {}
             for pid, meta in OBJECT_META.items():
                 if "pickable" not in meta["affordances"]:
                     continue
@@ -121,33 +130,96 @@ class ConveyorLineEnv(BaseEnv):
                 q = torch.tensor([[1.0, 0, 0, 0]]).repeat(b, 1)
                 self.objects[pid].set_pose(Pose.create_from_pq(xyz, q))
 
-    # ---------------- 皮带推进（每 sim 步调用） ----------------
+    # ---------------- 世界推进（每 sim 步调用） ----------------
     def on_sim_step(self):
         self._tick += 1
-        if self._tick % self.spawn_every == 0 and self._spawn_idx < len(SPAWN_ORDER):
-            pid = SPAWN_ORDER[self._spawn_idx]
-            self.objects[pid].set_pose(sapien.Pose(p=[SPAWN_X, 0.0, PART_Z]))
-            self._spawn_idx += 1
+        self._maybe_spawn()
 
-        # 收集在带零件（按 x 升序 = 队首在前）
+        # 收集在带零件（领头在前）；被抓走/掉落/入盒的自动脱离带控
         on_belt = []
-        for pid in SPAWN_ORDER[:self._spawn_idx]:
+        for pid, st in self._states.items():
+            if st["phase"] not in ("approach", "dwell", "pass"):
+                continue
             p = self.objects[pid].pose.sp.p
-            if (BELT_X_RANGE[0] - 0.02 <= p[0] <= BELT_X_RANGE[1] + 0.02
-                    and abs(p[1]) <= BELT_Y_HALF + 0.02 and p[2] <= BELT_TOP_Z + 0.06):
-                on_belt.append((p[0], pid, p))
-        on_belt.sort()
+            if not (abs(p[0] - BELT_X_CENTER) <= BELT_X_HALF + 0.03
+                    and p[2] <= BELT_TOP_Z + 0.06):
+                st["phase"] = "off_belt"   # 被机械臂拿走或掉落
+                continue
+            on_belt.append((p[1], pid, p, st))
+        on_belt.sort(reverse=True)  # y 大者在前
 
-        front_x = None
-        for x, pid, p in on_belt:
-            stop = STOP_X if front_x is None else max(STOP_X, front_x + QUEUE_GAP)
-            new_x = max(stop, x - self.belt_step)
-            if new_x != x:
-                self.objects[pid].set_pose(sapien.Pose(p=[new_x, p[1], p[2]]))
-            front_x = new_x
+        prev_y = None  # 前车位置（仅对未通过工位的车流限位）
+        for y, pid, p, st in on_belt:
+            if st["phase"] == "pass":
+                new_y = y + self.belt_step
+                if new_y > EXIT_Y:  # 出线 → 回收再入队（无限循环）
+                    self._park(pid)
+                    st["phase"] = "recycled"
+                    continue
+            elif st["phase"] == "dwell":
+                st["dwell_left"] -= 1
+                if st["dwell_left"] <= 0:
+                    st["phase"] = "pass"
+                new_y = y
+            else:  # approach：向工位推进，前车限位
+                stop = STATION_Y if prev_y is None else min(STATION_Y, prev_y - QUEUE_GAP)
+                new_y = min(y + self.belt_step, stop)
+                if abs(new_y - STATION_Y) < 1e-9:
+                    st["phase"] = "dwell"
+                    st["dwell_left"] = self.dwell_steps
+            if new_y != y:
+                self.objects[pid].set_pose(sapien.Pose(p=[p[0], new_y, p[2]]))
+            if st["phase"] in ("approach", "dwell"):
+                prev_y = new_y
+
+        self._recycle_binned()
+
+    def _maybe_spawn(self):
+        if self._tick % self.spawn_every != 0 or not self._spawn_queue:
+            return
+        # 入场点被占时顺延（防重叠）
+        for pid, st in self._states.items():
+            if st["phase"] in ("approach", "dwell", "pass"):
+                p = self.objects[pid].pose.sp.p
+                if abs(p[1] - SPAWN_Y) < QUEUE_GAP:
+                    return
+        pid = self._spawn_queue.popleft()
+        self.objects[pid].set_pose(sapien.Pose(p=[BELT_X_CENTER, SPAWN_Y, PART_Z]))
+        self._states[pid] = {"phase": "approach", "dwell_left": 0, "bin_since": None}
+
+    def _recycle_binned(self):
+        """入盒零件停留一段时间后"转运"回料仓（供无限循环）。"""
+        for pid, st in self._states.items():
+            if st["phase"] not in ("off_belt",):
+                continue
+            p = self.objects[pid].pose.sp.p
+            in_bin = any(abs(p[0] - bx) < 0.09 and abs(p[1] - by) < 0.09 and p[2] < 0.12
+                         for bx, by in BIN_LAYOUT.values())
+            if not in_bin:
+                st["bin_since"] = None
+                continue
+            if st["bin_since"] is None:
+                st["bin_since"] = self._tick
+            elif self._tick - st["bin_since"] >= self.recycle_steps:
+                self._park(pid)
+                st["phase"] = "recycled"
+
+    def _park(self, pid: str):
+        self.objects[pid].set_pose(sapien.Pose(p=list(PARK_POS)))
+        self._spawn_queue.append(pid)
+        self._states[pid]["bin_since"] = None
+
+    def release_station(self, pid: str) -> bool:
+        """显式放行工位上的零件（监控系统判定不匹配规则时调用）。
+        仅对正在工位停留的零件生效——排队中的零件不受影响。"""
+        st = self._states.get(pid)
+        if st and st["phase"] == "dwell":
+            st["phase"] = "pass"
+            return True
+        return False
 
     def parts_spawned(self) -> int:
-        return self._spawn_idx
+        return len(self._states)
 
     # ---------------- 评估 ----------------
     def evaluate(self):

@@ -219,9 +219,7 @@ class DialogueManager:
         rule = StandingRule(
             action=task.action, object_query=q, target_id=res.matched_id,
             description=f"{what} → {describe(res.matched_id)}",
-            # 拾取区覆盖停止线(0.06)与前两个排队位(0.115/0.17)——
-            # 不匹配的零件停在线首时，后面的目标零件仍可达
-            x_max=0.19 if self.scene and self.scene.continuous else None,
+            zone=self.scene.pickup_zone if self.scene else None,
         )
         reply = (f"收到。我会持续把{what}放进{describe(res.matched_id)}，"
                  f"新来的也会自动处理。你可以随时说'停止'。")

@@ -201,7 +201,7 @@ class TestStandingLanguage:
         assert turn.standing_rule is not None
         assert turn.standing_rule.target_id == "defect_bin_01"
         assert turn.standing_rule.object_query.color == "red"
-        assert turn.standing_rule.x_max == 0.19
+        assert turn.standing_rule.zone is not None
         assert "停止" in turn.reply  # 告知用户可随时叫停
 
     def test_stop_ends_standing(self):

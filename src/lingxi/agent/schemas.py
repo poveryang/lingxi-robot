@@ -82,7 +82,8 @@ class StandingRule(BaseModel):
     object_query: ObjectQuery
     target_id: str
     description: str = ""            # 播报用（"红色零件 → 废料盒"）
-    x_max: Optional[float] = None    # 拾取区门限（零件停稳才处理）
+    # 拾取区矩形（键：x_min/x_max/y_min/y_max，均可省略）；None = 不限区域
+    zone: Optional[dict] = None
 
 
 def intent_json_schema() -> dict:
