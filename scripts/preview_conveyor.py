@@ -4,11 +4,14 @@
 import imageio.v2 as iio
 
 from lingxi.scene.registry import build_scene
+from lingxi.simulation.conveyor_scene import SPAWN_Y, STATION_Y
 
 spec, env, session = build_scene("conveyor", seed=42)
-session.settle(300)  # 空转 300 步：应入场约 5 个零件并排队
 base = env.unwrapped
-print("spawned:", base.parts_spawned())
+# 空转到队首零件抵达工位再多入场几件：入场→工位行程 + 4 个入场节拍
+steps = int((STATION_Y - SPAWN_Y) / base.belt_step) + base.spawn_every * 4
+session.settle(steps)
+print(f"settled {steps} steps, spawned: {base.parts_spawned()}")
 for pid in ("part_red_01", "part_blue_01", "part_red_02"):
     print(pid, [round(float(v), 3) for v in base.objects[pid].pose.sp.p])
 session.capture_frame()

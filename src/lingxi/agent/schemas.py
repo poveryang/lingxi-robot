@@ -48,6 +48,7 @@ class ControlType(str, Enum):
     RESUME = "resume"
     CANCEL = "cancel"
     MODIFY = "modify"
+    STOP_RULE = "stop_rule"   # 停止某一条常驻规则（object_query 指明哪一类），其余规则继续
 
 
 class TaskSpec(BaseModel):

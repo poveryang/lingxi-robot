@@ -1,11 +1,12 @@
 """ConveyorLine-v1：工业流水线分拣场景（循环贯通版）。
 
 产线形态（工位节拍式输送，工业标配）：
-- 皮带横贯工作区（沿 y 轴，x≈0.10 带位），零件从 y=-0.50 入场向 +y 输送；
+- 皮带横贯工作区（沿 y 轴，带宽 0.24，长 2.0——占满桌面纵深，观感接近真实产线），
+  零件从 y=-0.95 入场向 +y 缓速输送，间隔拉大；
 - 检测工位在 y=0（机械臂正前方）：每个零件到位后**停留 DWELL 步**接受处理；
-- 停留期满未被抓走的零件继续前进，从 y=+0.55 出线（"流入下道工序"）；
+- 停留期满未被抓走的零件继续前进，从 y=+1.0 出线（"流入下道工序"）；
 - 出线零件与在分拣盒中停留超时的零件回收再入队 → **无限循环**；
-- 左（-y）灰色废料盒、右（+y）黄色成品盒，放在皮带内侧（x=-0.06）。
+- 左（-y）灰色废料盒、右（+y）黄色成品盒，放在皮带内侧（x=-0.12）。
 
 世界推进约定：on_sim_step() 需在每个 env.step 后调用（场景注册表挂接）。
 """
@@ -31,20 +32,21 @@ from lingxi.scene.catalog import CONVEYOR_OBJECTS as OBJECT_META
 from lingxi.simulation.desk_scene import COLOR_RGBA, CUBE_HALF, DeskCollaborationEnv
 
 # ---------------- 布局常量 ----------------
-BELT_X_CENTER = 0.10        # 带位中心线
-BELT_X_HALF = 0.07          # 皮带半宽
-BELT_Y_RANGE = (-0.55, 0.55)
+# 桌面实测范围 x∈[-0.725, 0.485]、y∈[-1.209, 1.209]（TableSceneBuilder AABB）
+BELT_X_CENTER = 0.10        # 带位中心线（零件始终走中心线，可达性与带宽无关）
+BELT_X_HALF = 0.12          # 皮带半宽
+BELT_Y_RANGE = (-1.0, 1.0)
 BELT_TOP_Z = 0.01
 PART_Z = BELT_TOP_Z + CUBE_HALF
-SPAWN_Y = -0.50             # 入场点
+SPAWN_Y = -0.95             # 入场点
 STATION_Y = 0.0             # 检测工位（机械臂正前方）
-EXIT_Y = 0.55               # 出线点
-QUEUE_GAP = 0.07            # 排队间距（大于夹爪单侧外展，防下爪碰邻件）
+EXIT_Y = 1.0                # 出线点
+QUEUE_GAP = 0.12            # 排队间距（大于夹爪单侧外展，防下爪碰邻件）
 PARK_POS = (1.5, 1.5, CUBE_HALF)
 
 BIN_LAYOUT = {
-    "defect_bin_01": (-0.06, -0.28),
-    "good_bin_01": (-0.06, 0.28),
+    "defect_bin_01": (-0.12, -0.35),
+    "good_bin_01": (-0.12, 0.35),
 }
 
 SPAWN_ORDER = ["part_red_01", "part_blue_01", "part_red_02",
@@ -60,8 +62,8 @@ class ConveyorLineEnv(BaseEnv):
     # 会撞到 7cm 外的邻件（外展跨度约 10cm）——实测踩过
     GRASP_CLOSING_DIR = (1.0, 0.0, 0.0)
 
-    def __init__(self, *args, robot_uids="panda", spawn_every: int = 80,
-                 belt_step: float = 0.002, dwell_steps: int = 1600,
+    def __init__(self, *args, robot_uids="panda", spawn_every: int = 140,
+                 belt_step: float = 0.0015, dwell_steps: int = 1600,
                  recycle_steps: int = 2000, **kwargs):
         self.spawn_every = spawn_every       # 入场节拍（sim 步）
         self.belt_step = belt_step           # 皮带速度（米/sim 步）
@@ -77,12 +79,12 @@ class ConveyorLineEnv(BaseEnv):
     # ---------------- 相机 ----------------
     @property
     def _default_sensor_configs(self):
-        pose = sapien_utils.look_at(eye=[0.72, -0.42, 0.52], target=[0.02, 0.0, 0.05])
+        pose = sapien_utils.look_at(eye=[1.05, -1.05, 0.85], target=[0.0, 0.0, 0.05])
         return [CameraConfig("front_camera", pose, 640, 480, np.pi / 2.5, 0.01, 100)]
 
     @property
     def _default_human_render_camera_configs(self):
-        pose = sapien_utils.look_at(eye=[0.82, -0.48, 0.62], target=[0.02, 0.0, 0.05])
+        pose = sapien_utils.look_at(eye=[1.15, -1.15, 0.95], target=[0.0, 0.0, 0.05])
         return CameraConfig("render_camera", pose, 640, 480, np.pi / 2.5, 0.01, 100)
 
     # ---------------- 场景构建 ----------------
@@ -103,6 +105,15 @@ class ConveyorLineEnv(BaseEnv):
             material=sapien.render.RenderMaterial(base_color=[0.25, 0.25, 0.28, 1.0]))
         builder.set_initial_pose(sapien.Pose(p=[BELT_X_CENTER, cy, BELT_TOP_Z / 2]))
         self._belt = builder.build_static(name="belt")
+
+        # 两侧护栏（纯视觉细节；高 2cm，距中心线 ±0.12，夹爪在 x∈[0.05,0.15] 下爪不受影响）
+        rail_mat = sapien.render.RenderMaterial(base_color=[0.55, 0.56, 0.60, 1.0])
+        for side in (-1.0, 1.0):
+            rb = self.scene.create_actor_builder()
+            rb.add_box_visual(half_size=[0.008, half_len, 0.014], material=rail_mat)
+            rb.set_initial_pose(sapien.Pose(
+                p=[BELT_X_CENTER + side * BELT_X_HALF, cy, BELT_TOP_Z + 0.014]))
+            rb.build_static(name=f"belt_rail_{'l' if side < 0 else 'r'}")
 
         for pid, meta in OBJECT_META.items():
             if "pickable" not in meta["affordances"]:

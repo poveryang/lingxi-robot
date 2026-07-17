@@ -82,7 +82,7 @@ class Orchestrator:
         self._thread: Optional[threading.Thread] = None
         self._queue: deque[Plan] = deque()
         self._patch_target: Optional[str] = None
-        self._standing: Optional[StandingRule] = None
+        self._standing_rules: list[StandingRule] = []   # 常驻规则集（可动态增删）
         self._standing_done: set = set()
         self._in_plan = False
         self._task_count = 0
@@ -141,7 +141,7 @@ class Orchestrator:
         if self.state != RobotState.PAUSED:
             return False
         self.state = (RobotState.EXECUTING if self._in_plan
-                      else RobotState.MONITORING if self._standing
+                      else RobotState.MONITORING if self._standing_rules
                       else RobotState.EXECUTING)
         self.control.resume()
         self._emit("resumed", "继续执行。")
@@ -152,9 +152,10 @@ class Orchestrator:
         if self.state not in (RobotState.EXECUTING, RobotState.PAUSED,
                               RobotState.MONITORING):
             return False
-        if self._standing:
-            self._standing = None
-            self._emit("standing_stopped", "已停止持续分拣。")
+        if self._standing_rules:
+            with self._lock:
+                self._standing_rules = []
+            self._emit("standing_stopped", "已停止全部持续任务。")
         with self._lock:
             dropped = len(self._queue)
             self._queue.clear()
@@ -164,14 +165,28 @@ class Orchestrator:
         self.control.request_cancel()
         return True
 
-    # ---------------- 常驻指令（监控模式） ----------------
-    def start_standing(self, rule: StandingRule) -> bool:
+    # ---------------- 常驻指令（监控模式，规则集可动态增删） ----------------
+    @property
+    def standing_rules(self) -> list[StandingRule]:
         with self._lock:
+            return list(self._standing_rules)
+
+    def start_standing(self, rule: StandingRule) -> bool:
+        """新增一条常驻规则。空闲时启动监控线程；监控/执行中直接追加（热更新）。
+        与已有规则查询条件相同时替换（如"红色改放另一个盒子"）。"""
+        with self._lock:
+            if self._standing_rules:   # 监控线程已在运行 → 热追加/替换
+                self._standing_rules = (
+                    [r for r in self._standing_rules
+                     if r.object_query != rule.object_query] + [rule])
+                self._log({"type": "standing_rule_added", "rule": rule.description,
+                           "rules": [r.description for r in self._standing_rules]})
+                return True
             if self.state != RobotState.IDLE:
                 return False
             self.state = RobotState.MONITORING
+            self._standing_rules = [rule]
         self.control.reset()
-        self._standing = rule
         self._standing_done = set()
         self._last_positions = {}
         self._release_candidates: list[str] = []
@@ -182,19 +197,34 @@ class Orchestrator:
         self._thread.start()
         return True
 
+    def stop_rule(self, query) -> Optional[str]:
+        """按查询条件停止某一条常驻规则，返回其描述；无匹配返回 None。
+        最后一条被移除后监控线程自然退出回到空闲。"""
+        with self._lock:
+            for r in self._standing_rules:
+                q = r.object_query
+                if ((query.color is None or q.color == query.color)
+                        and (query.shape is None or q.shape == query.shape)):
+                    self._standing_rules = [x for x in self._standing_rules if x is not r]
+                    remaining = [x.description for x in self._standing_rules]
+                    self._log({"type": "standing_rule_removed", "rule": r.description,
+                               "rules": remaining})
+                    return r.description
+        return None
+
     def _standing_loop(self):
         from lingxi.skills.base import SkillCancelled
 
         try:
-            while self._standing is not None:
+            while self._standing_rules:
                 plan = None
                 with self._lock:
                     if self._queue:
                         plan = self._queue.popleft()
                 if plan is None:
-                    plan = self._match_standing_rule()
+                    plan = self._match_standing_rules()
                 if plan is None and self._release_candidates:
-                    # 工位保持语义：不匹配规则的零件显式放行（仅工位零件受理）
+                    # 工位保持语义：所有规则都不认领的零件显式放行（仅工位零件受理）
                     base = self.session.base_env
                     if hasattr(base, "release_station"):
                         for pid in self._release_candidates:
@@ -207,7 +237,7 @@ class Orchestrator:
                         self._in_plan = True
                     outcome = self._execute_plan(plan)
                     self._in_plan = False
-                    if outcome == "plan_cancelled" or self._standing is None:
+                    if outcome == "plan_cancelled" or not self._standing_rules:
                         break
                     with self._lock:
                         self.state = RobotState.MONITORING
@@ -223,19 +253,20 @@ class Orchestrator:
                        "traceback": traceback.format_exc()})
             self._emit("plan_failed", f"监控线程出现内部错误（{e}），已停止。")
         finally:
-            self._standing = None
-            self._in_plan = False
             with self._lock:
+                self._standing_rules = []
                 self._queue.clear()
                 self.state = RobotState.IDLE
+            self._in_plan = False
 
-    def _match_standing_rule(self) -> Optional[Plan]:
-        """规则匹配（确定性）：拾取区内、已停稳、未处理过、符合查询条件的第一个对象。
+    def _match_standing_rules(self) -> Optional[Plan]:
+        """规则集匹配（确定性）：对每个拾取区内已停稳且未处理过的零件，
+        按规则加入顺序找第一条认领它的规则；无人认领 → 放行候选。
 
         静止判定：与上一监控周期位置比较，仍在皮带上移动的零件不匹配
         （对移动零件计算的抓取位姿会扑空——诊断实测过）。"""
-        rule = self._standing
-        if rule is None:
+        rules = self.standing_rules
+        if not rules:
             return None
         snap = self.session.world.snapshot()
         prev = getattr(self, "_last_positions", {})
@@ -249,10 +280,10 @@ class Orchestrator:
                 continue
             pos = e["state"]["position"]
             stationary_in_zone = False
-            if rule.zone is not None:
-                z = rule.zone
-                in_zone = (z.get("x_min", -9) <= pos[0] <= z.get("x_max", 9)
-                           and z.get("y_min", -9) <= pos[1] <= z.get("y_max", 9))
+            zone = next((r.zone for r in rules if r.zone is not None), None)
+            if zone is not None:
+                in_zone = (zone.get("x_min", -9) <= pos[0] <= zone.get("x_max", 9)
+                           and zone.get("y_min", -9) <= pos[1] <= zone.get("y_max", 9))
                 if e["id"] in self._standing_done and not in_zone:
                     # 已处理零件离开拾取区（回收再上线）→ 视为新一轮零件
                     self._standing_done.discard(e["id"])
@@ -262,12 +293,17 @@ class Orchestrator:
                 if not (in_zone and stationary):
                     continue  # 区域外或还在移动（对移动零件抓取会扑空）
                 stationary_in_zone = True
-            q = rule.object_query
-            matches = ((not q.color or e["attributes"].get("color") == q.color)
-                       and (not q.shape or e["attributes"].get("shape") == q.shape))
-            if not matches or e["id"] in self._standing_done:
+            rule = None
+            if e["id"] not in self._standing_done:
+                for r in rules:
+                    q = r.object_query
+                    if ((not q.color or e["attributes"].get("color") == q.color)
+                            and (not q.shape or e["attributes"].get("shape") == q.shape)):
+                        rule = r
+                        break
+            if rule is None:
                 if stationary_in_zone:
-                    # 工位保持语义：停稳但不该处理 → 交给放行流程
+                    # 工位保持语义：停稳但没有规则认领 → 交给放行流程
                     self._release_candidates.append(e["id"])
                 continue
             try:

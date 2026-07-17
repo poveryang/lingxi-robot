@@ -104,8 +104,9 @@ class LingxiApp:
         state = STATE_CN.get(self.orch.state.value, self.orch.state.value)
         queued = len(self.orch._queue)
         lines = [f"**机器人状态**：{state}" + (f"（队列 {queued} 个任务）" if queued else "")]
-        if self.orch._standing is not None:
-            lines.append(f"**持续任务**：{self.orch._standing.description}")
+        rules = self.orch.standing_rules
+        if rules:
+            lines.append("**持续任务**：" + "；".join(r.description for r in rules))
         lines.append("**场景对象**：")
         for e in self.orch.snapshot():
             mark = ""
@@ -143,9 +144,13 @@ class LingxiApp:
                     "cancel": self.orch.cancel,
                     "modify": (lambda: self.orch.patch_target(turn.patch_target_id)
                                if turn.patch_target_id else False),
+                    "stop_rule": (lambda: self.orch.stop_rule(turn.rule_query)
+                                  is not None),
                 }[turn.control]()
                 if not ok and turn.control in ("pause", "resume", "cancel"):
                     replies.append("（当前没有正在执行的任务）")
+                if not ok and turn.control == "stop_rule":
+                    replies.append("（没有找到这一类的持续任务）")
             if turn.standing_rule is not None:
                 if not self.orch.start_standing(turn.standing_rule):
                     replies.append("我正在忙，请先说'取消'再下达持续任务。")

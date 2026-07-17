@@ -27,14 +27,19 @@ place_next_to（放到某物体旁边，参照物填 reference_query）。
 - place_in/place_on/place_next_to 已包含抓取过程，不要拆成 pick+place 两个任务；\
 pick 只用于"拿起来/举着"这类只抓不放的指令；
 - 持续性任务（流水线场景说"把…都放进…"，或用户说"一直/持续/每当来一个就…"）\
-→ standing=true（常驻规则，之后新出现的匹配物体也自动处理）；
+→ standing=true（常驻规则，之后新出现的匹配物体也自动处理）；\
+流水线场景中按颜色/形状描述一类零件的放置指令（如"蓝色的放到黄色盒子里"），\
+零件会源源不断到来，默认就是持续任务 → standing=true；\
+已有持续任务在跑时再下新的持续指令 → 照常输出 standing=true 任务（规则会追加，互不影响）；
 - 用户说"所有/全部/每个东西"→ 对应子任务 all_matching=true；
 - 超出能力的请求（搬桌子、倒水、开灯等）→ intent=unsupported，并在 reply_text 里\
 说明能力边界、给出可行的替代建议；
 - 问候/闲聊/询问能力 → intent=chitchat，reply_text 里友好回应；
 - "暂停/等一下/先停一下"→ control=pause（可继续）；"继续"→ control=resume；\
-"取消/算了/停止/不用做了/结束"→ control=cancel（终止任务；持续分拣进行中说"停止/停止分拣"\
-即结束整个常驻任务）；"改成…/换成…"→ control=modify 且同时给出新的 object_query/target_query；
+"取消/算了/停止/不用做了/结束/全部停止/停止分拣"→ control=cancel（终止任务与全部持续规则）；\
+"停止抓红色/别再分拣蓝色的了"（指明了某一类）→ control=stop_rule 且 object_query 给出该类条件\
+（只停这一条规则，其余持续任务继续）；\
+"改成…/换成…"→ control=modify 且同时给出新的 object_query/target_query；
 - 若当前处于"等待用户澄清"状态且用户的话是在回答澄清问题 → intent=clarify_answer：\
 选某一个 → object_query 给出选择条件；说"都要/都移/两个都"→ select_all=true；\
 澄清回答后面还带了新任务（如"都移进去，然后剩下的放右边"）→ 新任务放进 tasks 数组。
@@ -79,6 +84,16 @@ FEWSHOT = [
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"red"},'
      '"target_query":{"position_hint":"left"},"all_matching":true,"standing":true}],'
      '"reply_text":""}'),
+    # 流水线场景：按类放置默认持续（零件源源不断），已有规则在跑也照常追加
+    ("流水线上蓝色的放到黄色盒子里",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"blue"},'
+     '"target_query":{"color":"yellow"},"all_matching":true,"standing":true}],'
+     '"reply_text":""}'),
+    ("停止抓红色",
+     '{"intent":"control","control":"stop_rule","object_query":{"color":"red"},'
+     '"reply_text":""}'),
+    ("全部停止",
+     '{"intent":"control","control":"cancel","reply_text":""}'),
     ("把桌子搬走",
      '{"intent":"unsupported","reply_text":"我的机械臂只能操作桌面上的小型物体，'
      '没办法搬动桌子。可以让我帮你把方块或圆柱放进盒子里。"}'),

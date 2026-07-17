@@ -63,6 +63,7 @@ class DialogueTurn:
     control: Optional[str] = None
     patch_target_id: Optional[str] = None
     standing_rule: Optional[object] = None  # StandingRule：常驻指令（流水线持续分拣）
+    rule_query: Optional[object] = None     # ObjectQuery：control=stop_rule 时指明停哪一类
 
     @property
     def goal(self) -> Optional[TaskGoal]:
@@ -222,7 +223,8 @@ class DialogueManager:
             zone=self.scene.pickup_zone if self.scene else None,
         )
         reply = (f"收到。我会持续把{what}放进{describe(res.matched_id)}，"
-                 f"新来的也会自动处理。你可以随时说'停止'。")
+                 f"新来的也会自动处理。可以随时追加别的规则，"
+                 f"说'停止处理{what}'取消这一条，或'全部停止'。")
         return DialogueTurn(reply=reply, state=self.state, standing_rule=rule)
 
     def _duplicates_pending(self, task) -> bool:
@@ -384,6 +386,16 @@ class DialogueManager:
                     reply="你想改放到哪个盒子？左边的灰色盒子还是右边的黄色盒子？",
                     state=self.state)
             patch_id = res.matched_id
+        if intent.control.value == "stop_rule":
+            if intent.object_query is None:
+                # 没说清停哪类 → 当作全部停止
+                return DialogueTurn(reply="收到，停止全部持续任务。", state=self.state,
+                                    control="cancel")
+            what = (self._COLOR_CN.get(intent.object_query.color, "")
+                    + ("零件" if self.scene and self.scene.key == "conveyor" else "物体"))
+            return DialogueTurn(reply=f"收到，不再处理{what}，其余持续任务继续。",
+                                state=self.state, control="stop_rule",
+                                rule_query=intent.object_query)
         ack = {"pause": "先暂停当前动作。", "resume": "继续执行。",
                "cancel": "取消当前任务。", "modify": "按新的要求调整。"}[intent.control.value]
         return DialogueTurn(reply=f"收到，{ack}", state=self.state,

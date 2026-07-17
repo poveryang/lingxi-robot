@@ -82,6 +82,13 @@ def pick(session, object_id: str, max_retries: int = 1) -> SkillResult:
     if holding is not None:
         return _fail("pick", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
                      f"夹爪已持有 {holding}，需先放下")
+    # 可达性预检：目标超出工作空间（如传送带回收零件瞬移到场外料仓）时快速失败，
+    # 绝不让运动规划对不可达位姿反复重试卡死执行线程（2026-07-17 实测踩过）
+    target_p = session.base_env.objects[object_id].pose.sp.p
+    base_p = session.base_env.agent.robot.pose.sp.p
+    if float(np.linalg.norm(np.asarray(target_p[:2]) - np.asarray(base_p[:2]))) > 0.82:
+        return _fail("pick", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
+                     f"{object_id} 超出机械臂可达范围")
 
     result = None
     for attempt in range(max_retries + 1):

@@ -204,6 +204,24 @@ class TestStandingLanguage:
         assert turn.standing_rule.zone is not None
         assert "停止" in turn.reply  # 告知用户可随时叫停
 
+    def test_typed_place_defaults_to_standing_on_conveyor(self):
+        """流水线场景按类放置（2026-07-17 用户实测话术）应默认解析为常驻规则。"""
+        from lingxi.dialogue.manager import DialogueManager
+        from lingxi.scene.registry import SCENES
+        dm = DialogueManager(scene=SCENES["conveyor"])
+        turn = dm.handle("把蓝色的放到黄色盒子里", self._conveyor_snapshot())
+        assert turn.standing_rule is not None, "流水线按类放置应是持续任务而非一次性任务"
+        assert turn.standing_rule.object_query.color == "blue"
+        assert turn.standing_rule.target_id == "good_bin_01"
+
+    def test_stop_single_rule(self):
+        from lingxi.dialogue.manager import DialogueManager
+        from lingxi.scene.registry import SCENES
+        dm = DialogueManager(scene=SCENES["conveyor"])
+        turn = dm.handle("停止抓红色", self._conveyor_snapshot())
+        assert turn.control == "stop_rule"
+        assert turn.rule_query is not None and turn.rule_query.color == "red"
+
     def test_stop_ends_standing(self):
         from lingxi.dialogue.manager import DialogueManager
         from lingxi.scene.registry import SCENES

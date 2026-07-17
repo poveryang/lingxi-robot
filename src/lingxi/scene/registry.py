@@ -37,7 +37,8 @@ SCENES: dict[str, SceneSpec] = {
         ui_hint="试试：把流水线上的红色零件都挑到废料盒里（下达后自动持续分拣，可随时说停止）。",
         continuous=True,
         # 检测工位（y=0）+ 其后两个排队位；与 conveyor_scene 布局对应
-        pickup_zone={"x_min": 0.02, "x_max": 0.18, "y_min": -0.17, "y_max": 0.05},
+        # 只认领检测工位附近（多规则模式下不匹配零件即时放行，无堵线，无需覆盖排队位）
+        pickup_zone={"x_min": -0.02, "x_max": 0.22, "y_min": -0.08, "y_max": 0.08},
     ),
 }
 
