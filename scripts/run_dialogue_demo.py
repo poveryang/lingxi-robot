@@ -24,7 +24,7 @@ def make_snapshot():
 def main():
     dm = DialogueManager()
     snap = make_snapshot()
-    print("灵犀桌面机器人（阶段 C 文本模式）。桌上有：红色方块、红色圆柱体、蓝色方块，左右两个盒子。")
+    print("灵犀机器人（阶段 C 文本模式）。桌上有：红色方块、红色圆柱体、蓝色方块，左右两个盒子。")
     print("示例：把红色的东西放进左边盒子 ｜ 输入 q 退出\n")
     while True:
         try:

@@ -418,3 +418,30 @@ stop_rule 解析 LLM 实测）。另修 UI 切场景竞态（已单独提交 0e8
 pro 中位延迟 4.0s vs flash 2.7s → 保持 flash（延迟优先）。
 
 **验收 91/91** + 用户 UI 实测通过。
+
+## 2026-07-17 — 阶段 G 完成：RGBD 感知 + UI 改版 + 项目改名（用户验收通过）
+
+**RGBD 感知（G1~G3）：**
+
+- `perception/rgbd.py`：手动取流 front_camera（obs_mode=none，按需 capture 不拖累
+  仿真）→ HSV 分割 → 掩码点云内参反投影 + 外参变换世界系 → 顶面带质心定位
+  （避开"表面点当中心"系统偏差）→ 形状判别（顶面 xy 长宽比 + 占空比区分方块/
+  立置圆柱/躺置圆柱）；同色最近邻真值身份关联（v1，文档标注升级路径=卡尔曼跟踪）
+- `perception/world.py`：PerceivedWorldModel 与真值 WorldModel 同接口；单对象漏检
+  回退真值记日志、整帧失败播报一次；viz_frame 带锁缓存供 UI
+- SceneSpec.perception=groundtruth|rgbd（两场景默认 rgbd），环境变量
+  LINGXI_PERCEPTION 整体覆盖（演示降级开关）
+- scripts/perception_report.py：双轨误差报告——**实测桌面平均 3.4mm / 流水线 4.4mm**
+- 接入踩坑：①常开模式主线程直读快照撞渲染线程→改带锁缓存；②静止判定 0.1mm 阈值
+  在感知抖动下永不成立→放宽 5mm（皮带位移 12mm/周期，界限清晰）；③立置圆柱顶面
+  是圆非矩形→占空比判别
+
+**UI 改版（画面优先）：** 全局第三人称渲染相机（机械臂全身+RGBD 覆盖区/整条产线
+入画）；布局＝小标题行→全局视角|RGBD 感知|状态侧栏→按钮→输入框→对话记录（可折叠）；
+状态栏区块空行分隔修 Markdown 吞换行。
+
+**项目改名**：灵犀桌面机器人 → 灵犀机器人（呼应未来移动机器人方向），
+UI/README/pyproject/脚本/文档统一。
+
+**验收 93/93** + 用户 UI 实测通过。未来方向（roadmap）：开放世界在线编号、
+属性驱动操作约束。

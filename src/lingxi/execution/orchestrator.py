@@ -109,8 +109,10 @@ class Orchestrator:
                 self._snapshot = snap
 
     def snapshot(self) -> list[dict]:
-        if self.state == RobotState.IDLE:
-            return self.session.world.snapshot()  # 空闲时主线程直读是安全的
+        # 监控线程在跑（常开模式）时必须读带锁缓存——感知型 world.snapshot()
+        # 会触发渲染取流，主线程直读与机器人线程冲突
+        if self.state == RobotState.IDLE and not self._monitor_alive:
+            return self.session.world.snapshot()  # 真空闲时主线程直读安全
         with self._lock:
             return self._snapshot
 
@@ -328,8 +330,9 @@ class Orchestrator:
                     # 已处理零件离开拾取区（回收再上线）→ 视为新一轮零件
                     self._standing_done.discard(e["id"])
                 last = prev.get(e["id"])
-                stationary = (last is not None and abs(pos[0] - last[0]) <= 1e-4
-                              and abs(pos[1] - last[1]) <= 1e-4)
+                # 阈值容忍感知抖动（毫米级）；皮带零件每监控周期位移 ≥12mm，界限清晰
+                stationary = (last is not None and abs(pos[0] - last[0]) <= 5e-3
+                              and abs(pos[1] - last[1]) <= 5e-3)
                 if not (in_zone and stationary):
                     continue  # 区域外或还在移动（对移动零件抓取会扑空）
                 stationary_in_zone = True

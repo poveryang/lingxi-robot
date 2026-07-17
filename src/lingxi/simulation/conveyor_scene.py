@@ -87,7 +87,8 @@ class ConveyorLineEnv(BaseEnv):
 
     @property
     def _default_human_render_camera_configs(self):
-        pose = sapien_utils.look_at(eye=[1.25, -1.3, 1.05], target=[0.0, 0.0, 0.05])
+        # 全局第三人称：机械臂全身 + 整条产线入画
+        pose = sapien_utils.look_at(eye=[1.55, -1.5, 1.3], target=[-0.05, 0.0, 0.05])
         return CameraConfig("render_camera", pose, 640, 480, np.pi / 2.5, 0.01, 100)
 
     # ---------------- 场景构建 ----------------

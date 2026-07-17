@@ -15,6 +15,9 @@ class SceneSpec:
     continuous: bool = False  # 动态场景（需要空闲步进推动世界）
     # 播报风格：detailed=逐步骤播报（桌面演示），concise=每件一句结果（流水线，防刷屏）
     narration: str = "detailed"
+    # 感知来源：rgbd=RGBD 感知场景图（真值兜底）；groundtruth=纯真值。
+    # 环境变量 LINGXI_PERCEPTION 可整体覆盖（演示降级开关）
+    perception: str = "groundtruth"
     # 常驻规则的拾取区（检测工位 + 排队位；零件停稳才处理）
     pickup_zone: dict | None = None
     env_kwargs: dict = field(default_factory=dict)
@@ -27,6 +30,7 @@ SCENES: dict[str, SceneSpec] = {
         cn_name="桌面协作",
         description="桌面场景：红色方块、红色圆柱体、蓝色方块，左边灰色盒子和右边黄色盒子。",
         ui_hint="试试：把红色的东西放进左边盒子；被追问时可以选一个，也可以说\"都移\"。",
+        perception="rgbd",
     ),
     "conveyor": SceneSpec(
         key="conveyor",
@@ -39,6 +43,7 @@ SCENES: dict[str, SceneSpec] = {
         ui_hint="试试：把流水线上的红色零件都挑到废料盒里（下达后自动持续分拣，可随时说停止）。",
         continuous=True,
         narration="concise",
+        perception="rgbd",
         # 检测工位（y=0）+ 其后两个排队位；与 conveyor_scene 布局对应
         # 只认领检测工位附近（多规则模式下不匹配零件即时放行，无堵线，无需覆盖排队位）
         # x 覆盖整个带宽（零件横向散布）
@@ -70,4 +75,8 @@ def build_scene(key: str, seed: int = 42, **extra_env_kwargs):
     base = env.unwrapped
     if hasattr(base, "on_sim_step"):
         session.step_listeners.append(base.on_sim_step)
+    import os
+    if os.environ.get("LINGXI_PERCEPTION", spec.perception) == "rgbd":
+        from lingxi.perception.world import PerceivedWorldModel
+        session.world = PerceivedWorldModel(env, classify_shape=(spec.key == "desk"))
     return spec, env, session

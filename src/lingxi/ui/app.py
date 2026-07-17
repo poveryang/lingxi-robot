@@ -40,6 +40,8 @@ class LingxiApp:
 
     def _build(self, scene_key: str):
         self.spec, self.env, self.session = build_scene(scene_key, seed=self.seed)
+        if hasattr(self.session.world, "logger"):
+            self.session.world.logger = self.logger   # 感知回退/失败入全链路日志
         self.session.last_frame = None
         self._events: deque = deque()
         self.orch = Orchestrator(
@@ -105,19 +107,22 @@ class LingxiApp:
     def status_text(self) -> str:
         state = STATE_CN.get(self.orch.state.value, self.orch.state.value)
         queued = len(self.orch._queue)
-        lines = [f"**机器人状态**：{state}" + (f"（队列 {queued} 个任务）" if queued else "")]
+        # 每个区块之间用空行分隔——Markdown 会吞掉单个换行，导致"空闲"和
+        # "场景对象"挤在同一行
+        blocks = [f"**机器人状态**：{state}" + (f"（队列 {queued} 个任务）" if queued else "")]
         rules = self.orch.standing_rules
         if rules:
-            lines.append("**持续任务**：" + "；".join(r.description for r in rules))
-        lines.append("**场景对象**：")
+            blocks.append("**持续任务**：" + "；".join(r.description for r in rules))
+        obj_lines = ["**场景对象**："]
         for e in self.orch.snapshot():
             mark = ""
             if e["state"].get("grasped"):
                 mark = "（夹爪中）"
             elif e["state"].get("inside"):
                 mark = f"（在 {e['state']['inside']} 内）"
-            lines.append(f"- {e['id']} {mark}")
-        return "\n".join(lines)
+            obj_lines.append(f"- {e['id']} {mark}")
+        blocks.append("\n".join(obj_lines))
+        return "\n\n".join(blocks)
 
     # ---------------- 对话 ----------------
     def user_message(self, text: str):
@@ -221,37 +226,50 @@ class LingxiApp:
         return self.history()
 
     # ---------------- 定时刷新（只读 + 事件搬运，不做重活） ----------------
+    def percep_frame(self):
+        """RGBD 感知面板：感知场景图的带锁可视化缓存（任意线程可读）。"""
+        viz = getattr(self.session.world, "viz_frame", None)
+        return viz() if viz else None
+
     def tick(self):
         if self._switching:
-            return self.history(), None, "**机器人状态**：场景切换中……"
+            return self.history(), None, "**机器人状态**：场景切换中……", None
         while self._events:
             ev = self._events.popleft()
             if ev.message and ev.kind != "video_saved":
                 self._append("assistant", ev.message)
-        return self.history(), self.camera_frame(), self.status_text()
+        return (self.history(), self.camera_frame(), self.status_text(),
+                self.percep_frame())
 
 
 def build_app(seed: int = 42) -> gr.Blocks:
     app = LingxiApp(seed=seed)
-    with gr.Blocks(title="灵犀桌面机器人") as demo:
-        gr.Markdown("# 灵犀桌面机器人\n听得懂、问得清、做得到。")
-        with gr.Row():
+    with gr.Blocks(title="灵犀机器人") as demo:
+        with gr.Row(equal_height=True):
+            gr.Markdown("## 灵犀机器人\n交互自然 · 行为透明 · 灵性互动的全场景智能机器人",
+                        scale=1)
             scene_dd = gr.Dropdown(choices=[sp.cn_name for sp in SCENES.values()],
-                                   value=app.spec.cn_name, label="场景", scale=2)
-            hint_md = gr.Markdown(app.spec.ui_hint)
-        with gr.Row():
-            with gr.Column(scale=5):
-                camera = gr.Image(value=app.camera_frame(), label="机器人视角", interactive=False)
+                                   value=app.spec.cn_name, label="场景",
+                                   scale=0, min_width=200)
+        # ---- 画面优先：全局视角 + RGBD 感知并排，状态侧栏 ----
+        with gr.Row(equal_height=True):
+            camera = gr.Image(value=app.camera_frame(), label="全局视角",
+                              interactive=False, scale=2)
+            percep = gr.Image(value=app.percep_frame(), interactive=False, scale=4,
+                              label="RGBD 感知（左：检测叠加｜右：深度）")
+            with gr.Column(scale=1, min_width=180):
                 status = gr.Markdown(app.status_text())
-            with gr.Column(scale=5):
-                chat = gr.Chatbot(label="对话")
-                box = gr.Textbox(placeholder="对灵犀说…（回车发送）", show_label=False)
-                with gr.Row():
-                    b_pause = gr.Button("⏸ 暂停")
-                    b_resume = gr.Button("▶ 继续")
-                    b_cancel = gr.Button("⏹ 取消")
-                    b_fault = gr.Button("💥 注入失败")
-                    b_reset = gr.Button("🔄 重置场景")
+                hint_md = gr.Markdown(app.spec.ui_hint)
+        with gr.Row():
+            b_pause = gr.Button("⏸ 暂停")
+            b_resume = gr.Button("▶ 继续")
+            b_cancel = gr.Button("⏹ 取消")
+            b_fault = gr.Button("💥 注入失败")
+            b_reset = gr.Button("🔄 重置场景")
+        # ---- 输入框在前（未来替换为语音键），对话记录随后可折叠 ----
+        box = gr.Textbox(placeholder="对灵犀说…（回车发送）", show_label=False)
+        with gr.Accordion("对话记录", open=True):
+            chat = gr.Chatbot(label="对话")
 
         box.submit(app.user_message, box, [box, chat])
         b_pause.click(app.btn_pause, None, chat)
@@ -263,7 +281,7 @@ def build_app(seed: int = 42) -> gr.Blocks:
         scene_dd.change(lambda cn: next(sp.ui_hint for sp in SCENES.values()
                                         if sp.cn_name == cn), scene_dd, hint_md)
         timer = gr.Timer(0.15)  # ~6-7fps；只做只读搬运，负载可忽略
-        timer.tick(app.tick, None, [chat, camera, status])
+        timer.tick(app.tick, None, [chat, camera, status, percep])
     return demo
 
 
