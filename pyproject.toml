@@ -23,6 +23,15 @@ dev = [
     "ruff>=0.8",
 ]
 
+# 服务器驱动 535 (CUDA 12.2)：torch 必须用 cu126 构建（cu13x 需要 580+ 驱动）
+[tool.uv.sources]
+torch = { index = "pytorch-cu126" }
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
