@@ -527,3 +527,19 @@ desk_v1 1500 帧微调：val mAP50 **0.993**；全新部署视角留出集 30 �
 核心证据）：杯 4.2%/汤罐 0%/记号笔 0% vs 自训模型全 100%——证实"纯色几何体
 会误导结论"的预判，真实物品对照组价值兑现。Cursor 中途自修三坑（语法/相对
 路径/BGR-RGB 传参致指标虚低），BGR 坑记入 handoff 供 P4。
+
+## 2026-07-18 — 感知 v2 P4：自训模型部署接入（Cursor 执行 + Claude 修复，用户验收）
+
+- ModelDetector（YOLO11s-seg best.pt，BGR 输入，conf 0.4）与 HSV 同 Detection 接口，
+  类名→(color,shape) 映射对齐 catalog，associate 零改动；定位数学提炼共享函数
+  （world_points_from_mask/center_from_world_points/detection_from_mask）
+- 三级降级：模型（权重缺失/加载失败/连续 3 帧零检出）→HSV→逐对象真值兜底，
+  感知面板标注来源；降级链拔权重自测通过
+- desk perception=rgbd_model（7 类定位误差 0.9~5.5mm），conveyor 保持 HSV（模型
+  未见传送带背景）
+- Claude 复检修三处：①Cursor 的 fallback 日志 source= 撞 JsonlLogger 位置参数
+  （每次感知快照 TypeError、执行线程崩溃、2242 条堆栈刷屏）→backend=；
+  ②面板文字英文化（cv2 无中文字形）；③空间坐标移深度图侧（RGB 只留检测框+ID）
+- 教训：派单验收需含"带 logger 冒烟"路径
+
+**验收 66 单元 + stage_g/attributes 仿真 5/5** + 用户 UI 实测通过。

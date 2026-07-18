@@ -1,4 +1,4 @@
-"""阶段 G 验收：RGBD 感知场景图（HSV 分割 + 深度反投影，真值兜底）。"""
+"""阶段 G 验收：RGBD 感知场景图（HSV / YOLO-seg + 深度反投影，真值兜底）。"""
 
 from __future__ import annotations
 
@@ -15,6 +15,13 @@ from lingxi.scene.world_model import WorldModel
 
 pytestmark = pytest.mark.slow
 
+DESK_PICKABLES = (
+    "red_cube_01", "red_cylinder_01", "blue_cube_01",
+    "cup_01", "banana_01", "soup_can_01", "marker_01",
+)
+# 15mm：模型掩码边缘 vs HSV 阈值边缘，定位误差略大于纯色阈值法
+DESK_ERR_MM = 15
+
 
 def wait_until(pred, timeout=240.0, interval=0.2):
     deadline = time.time() + timeout
@@ -26,27 +33,32 @@ def wait_until(pred, timeout=240.0, interval=0.2):
 
 
 def test_desk_perception_accuracy_and_shape():
-    """桌面：三个可抓物全部被感知定位，误差 <10mm（含红圆柱形状判别）。"""
+    """桌面 rgbd_model：7 个可抓物全部被感知定位，误差 <15mm。"""
     spec, env, session = build_scene("desk", seed=42)
     try:
+        assert spec.perception == "rgbd_model"
         assert isinstance(session.world, PerceivedWorldModel)
         session.settle(60)
         truth = WorldModel(env).positions()
         perceived = session.world.positions()
-        for oid in ("red_cube_01", "red_cylinder_01", "blue_cube_01"):
-            err = np.linalg.norm(perceived[oid] - truth[oid]) * 1000
-            assert err < 10, f"{oid} 感知误差 {err:.1f}mm 超限"
-        assert session.world.viz_frame() is not None   # UI 面板缓存已生成
+        errors_mm = {}
+        for oid in DESK_PICKABLES:
+            err = float(np.linalg.norm(perceived[oid] - truth[oid]) * 1000)
+            errors_mm[oid] = err
+            assert err < DESK_ERR_MM, f"{oid} 感知误差 {err:.1f}mm 超限（阈值 {DESK_ERR_MM}mm）"
+        viz = session.world.viz_frame()
+        assert viz is not None and viz.size > 0
     finally:
         env.close()
 
 
 def test_conveyor_sorting_driven_by_perception():
-    """流水线：常驻分拣完全由感知场景图驱动（定位来自 RGBD）。"""
+    """流水线：常驻分拣完全由感知场景图驱动（定位来自 RGBD HSV）。"""
     spec, env, session = build_scene("conveyor", seed=42)
     session.capture_every = 10**9
     orch = Orchestrator(session, continuous=True)
     try:
+        assert spec.perception == "rgbd"
         assert isinstance(session.world, PerceivedWorldModel)
         rule = StandingRule(action=ActionType.PLACE_IN,
                             object_query=ObjectQuery(color="red"),
