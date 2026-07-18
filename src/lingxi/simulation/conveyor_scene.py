@@ -77,6 +77,8 @@ class ConveyorLineEnv(BaseEnv):
         self._tick = 0
         self._spawn_queue: deque[str] = deque(SPAWN_ORDER)
         self._states: dict[str, dict] = {}   # pid -> {phase, dwell_left, bin_since}
+        # 入料事件：(sim_tick, part_id)，供感知层按入料顺序绑定 track（PLC 语义，非位置作弊）
+        self._spawn_events: deque[tuple[int, str]] = deque(maxlen=64)
         super().__init__(*args, robot_uids=robot_uids, **kwargs)
 
     # ---------------- 相机 ----------------
@@ -138,6 +140,7 @@ class ConveyorLineEnv(BaseEnv):
             self._tick = 0
             self._spawn_queue = deque(SPAWN_ORDER)
             self._states = {}
+            self._spawn_events.clear()
             for pid, meta in OBJECT_META.items():
                 if "pickable" not in meta["affordances"]:
                     continue
@@ -203,6 +206,7 @@ class ConveyorLineEnv(BaseEnv):
             self._episode_rng.uniform(-LATERAL_SCATTER, LATERAL_SCATTER))
         self.objects[pid].set_pose(sapien.Pose(p=[x, SPAWN_Y, PART_Z]))
         self._states[pid] = {"phase": "approach", "dwell_left": 0, "bin_since": None}
+        self._spawn_events.append((self._tick, pid))
 
     def _recycle_binned(self):
         """入盒零件停留一段时间后"转运"回料仓（供无限循环）。"""
@@ -237,6 +241,14 @@ class ConveyorLineEnv(BaseEnv):
 
     def parts_spawned(self) -> int:
         return len(self._states)
+
+    def spawn_events(self) -> list[tuple[int, str]]:
+        """只读：最近入场的 (sim_tick, part_id) 列表（上游 PLC 入料信号语义）。"""
+        return list(self._spawn_events)
+
+    def recycled_parts(self) -> set[str]:
+        """phase=recycled 的零件（已出线/入盒回收，感知应解绑其 track）。"""
+        return {pid for pid, st in self._states.items() if st.get("phase") == "recycled"}
 
     # ---------------- 评估 ----------------
     def evaluate(self):

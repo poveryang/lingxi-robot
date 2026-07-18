@@ -53,7 +53,7 @@ def test_desk_perception_accuracy_and_shape():
 
 
 def test_conveyor_sorting_driven_by_perception():
-    """流水线：常驻分拣完全由感知场景图驱动（定位来自 RGBD HSV）。"""
+    """流水线：常驻分拣完全由感知场景图驱动（tracker+入料绑定，无真值关联）。"""
     spec, env, session = build_scene("conveyor", seed=42)
     session.capture_every = 10**9
     orch = Orchestrator(session, continuous=True)
@@ -73,4 +73,75 @@ def test_conveyor_sorting_driven_by_perception():
         orch.cancel()
         orch.wait(90)
         orch.close()
+        env.close()
+
+
+def test_conveyor_occlusion_identity_stable():
+    """分拣执行中（机械臂横穿相机）红件 identity 不互换；真值仅用于断言。"""
+    spec, env, session = build_scene("conveyor", seed=42)
+    session.capture_every = 10**9
+    base = env.unwrapped
+    truth_wm = WorldModel(env)
+    orch = Orchestrator(session, continuous=True)
+    red_parts = ("part_red_01", "part_red_02", "part_red_03")
+    try:
+        assert wait_until(lambda: base.parts_spawned() >= 2, timeout=120)
+        for _ in range(5):
+            session.world.positions()
+
+        def identity_ok() -> bool:
+            truth = truth_wm.positions()
+            perceived = session.world.positions()
+            for pid in red_parts:
+                st = base._states.get(pid)
+                if not st or st.get("phase") == "recycled":
+                    continue
+                tp = truth[pid]
+                pp = perceived[pid]
+                for other in red_parts:
+                    if other == pid:
+                        continue
+                    ost = base._states.get(other)
+                    if not ost or ost.get("phase") == "recycled":
+                        continue
+                    d_self = float(np.linalg.norm(pp[:2] - tp[:2]))
+                    d_other = float(np.linalg.norm(pp[:2] - truth[other][:2]))
+                    if d_other + 0.025 < d_self:
+                        return False
+            return True
+
+        rule = StandingRule(action=ActionType.PLACE_IN,
+                            object_query=ObjectQuery(color="red"),
+                            target_id="defect_bin_01",
+                            description="红色零件 → 废料盒",
+                            zone=SCENES["conveyor"].pickup_zone)
+        assert orch.start_standing(rule)
+        ok_count = 0
+
+        def repeated_ok():
+            nonlocal ok_count
+            if identity_ok():
+                ok_count += 1
+            return ok_count >= 12
+
+        assert wait_until(repeated_ok, timeout=300), "遮挡期间发生红件 identity 互换"
+    finally:
+        orch.cancel()
+        orch.wait(90)
+        orch.close()
+        env.close()
+
+
+def test_perceived_world_model_logger_path():
+    """PerceivedWorldModel 挂 logger 时 positions() 不抛错（P4/P5 回归）。"""
+    from lingxi.obs import NullLogger
+
+    spec, env, session = build_scene("desk", seed=42)
+    try:
+        session.world.logger = NullLogger()
+        session.settle(30)
+        pos = session.world.positions()
+        assert "red_cube_01" in pos
+        assert session.world.viz_frame() is not None
+    finally:
         env.close()

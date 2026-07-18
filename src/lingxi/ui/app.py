@@ -339,6 +339,8 @@ class LingxiApp:
             self.dm.clear_history()  # 历史里的场景事实已随重置失效
             from lingxi.scene.catalog import clear_taught_attributes
             clear_taught_attributes()
+            if hasattr(self.session.world, "reset"):
+                self.session.world.reset()
             with self._chat_lock:
                 drained = len(self._events)
                 self._events.clear()         # 丢弃重置前遗留的执行事件

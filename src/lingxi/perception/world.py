@@ -1,9 +1,9 @@
 """感知场景图：接口与真值 WorldModel 完全相同，位置来自 RGBD 感知。
 
-- 位置：RGBD 检测（HSV 或 YOLO-seg + 深度反投影，见 rgbd / model_detector）
-- 身份：同色（+形状）与真值最近邻关联（v1；v2 换逐帧跟踪后脱离真值）
-- 夹爪状态：机器人本体感知（is_grasping）——真实机器人也知道自己的手
-- 兜底：某对象未被检测到（被抓/遮挡/场外）→ 该对象回退真值位置（记日志）；
+- 位置：检测 → 卡尔曼跟踪 → track 绑定 → 各对象位置（v2，无真值关联）
+- 身份：桌面按 (color,shape) 直接绑定；流水线按入料顺序绑定（spawn_events）
+- 夹爪状态：机器人本体感知（is_grasping）——被抓对象用真值位置，track 挂起
+- 兜底：某对象无 track（被抓/遮挡/场外）→ 该对象回退真值位置（记日志）；
   整帧取流失败 → 全部回退真值，只在首次播报
 - 后端：backend="model" 失败（权重/加载/连续 3 帧零检出）自动降级 HSV
 
@@ -17,8 +17,10 @@ import threading
 
 import numpy as np
 
+from lingxi.perception.binding import TrackBinding, pickable_ids_for_scene
 from lingxi.perception.model_detector import ModelDetector, ModelLoadError
-from lingxi.perception.rgbd import RGBDPerceptor, annotate, associate, depth_colormap
+from lingxi.perception.rgbd import Detection, RGBDPerceptor, annotate, depth_colormap
+from lingxi.perception.tracker import MultiObjectTracker
 from lingxi.scene.world_model import OBJECT_META, WorldModel
 
 ZERO_DETECT_FALLBACK = 3
@@ -26,9 +28,10 @@ ZERO_DETECT_FALLBACK = 3
 
 class PerceivedWorldModel(WorldModel):
     def __init__(self, env, backend: str = "hsv", classify_shape: bool = False,
-                 logger=None, model_path=None):
+                 scene_key: str = "desk", logger=None, model_path=None):
         super().__init__(env)
         self.logger = logger
+        self.scene_key = scene_key
         self._requested_backend = backend
         self._active_backend = backend
         self._zero_detect_streak = 0
@@ -36,6 +39,8 @@ class PerceivedWorldModel(WorldModel):
         self._viz_lock = threading.Lock()
         self._viz: np.ndarray | None = None
         self._last_fallback_count = 0
+        self._tracker = MultiObjectTracker(allow_multi=(scene_key == "conveyor"))
+        self._binding = TrackBinding(scene_key=scene_key)
         self._hsv = RGBDPerceptor(env, classify_shape=classify_shape)
         self._model: ModelDetector | None = None
         if backend == "model":
@@ -45,6 +50,13 @@ class PerceivedWorldModel(WorldModel):
                 self._model._ensure_model()
             except ModelLoadError as e:
                 self._degrade_to_hsv("model_load_failed", error=str(e))
+
+    def reset(self):
+        """场景 reset/switch 时清空跟踪与绑定状态。"""
+        self._tracker.reset()
+        self._binding.reset()
+        self._zero_detect_streak = 0
+        self._last_fallback_count = 0
 
     def _degrade_to_hsv(self, reason: str, **extra):
         if self._active_backend == "hsv":
@@ -69,8 +81,27 @@ class PerceivedWorldModel(WorldModel):
             return f"{label} | GT-fallback: {self._last_fallback_count}"
         return label
 
+    def _conveyor_signals(self) -> tuple[list[tuple[int, str]], set[str]]:
+        base = self.env
+        if hasattr(base, "spawn_events"):
+            return base.spawn_events(), base.recycled_parts()
+        return [], set()
+
+    def _drop_grasped_track(self, grasped: str):
+        """被抓对象改用真值位置；移除其 track，释放后由检测重新 spawn。"""
+        self._binding.suspend(grasped)
+        if self.scene_key == "conveyor":
+            tid = self._binding.conveyor._obj_to_track.pop(grasped, None)
+            if tid is not None:
+                self._binding.conveyor._track_to_obj.pop(tid, None)
+                self._tracker.drop_track(tid)
+        else:
+            meta = OBJECT_META.get(grasped, {})
+            self._tracker.drop_category(meta.get("color"), meta.get("shape", "cube"))
+
     def positions(self) -> dict[str, np.ndarray]:
         truth = super().positions()
+        grasped = self.grasped_id()
         perceptor = self._perceptor()
         try:
             frame = perceptor.capture()
@@ -101,17 +132,36 @@ class PerceivedWorldModel(WorldModel):
         elif self._active_backend == "model":
             self._zero_detect_streak = 0
 
-        pickable_truth = {oid: p for oid, p in truth.items()
-                          if "pickable" in OBJECT_META.get(oid, {}).get("affordances", [])}
-        assigned = associate(frame.detections, pickable_truth, OBJECT_META)
+        pickable = [oid for oid in pickable_ids_for_scene(self.scene_key)
+                    if oid in self.env.objects]
+        if grasped:
+            self._drop_grasped_track(grasped)
+
+        tracks = self._tracker.update(frame.detections)
+        spawn_events, recycled = self._conveyor_signals()
+        bound = self._binding.apply(
+            tracks, spawn_events=spawn_events, recycled=recycled,
+            grasped=grasped, meta=OBJECT_META)
+
         out = dict(truth)
+        assigned: dict[str, Detection] = {}
         misses = []
-        for oid in pickable_truth:
-            det = assigned.get(oid)
-            if det is not None:
-                out[oid] = det.position
+        for oid in pickable:
+            if oid == grasped:
+                out[oid] = truth[oid]
+                if bound.get(oid) and bound[oid].detection:
+                    assigned[oid] = bound[oid].detection
+                continue
+            tr = bound.get(oid)
+            if tr is not None:
+                out[oid] = tr.position
+                det = tr.detection or Detection(
+                    color=tr.color, position=tr.position, shape=tr.shape)
+                assigned[oid] = det
             else:
+                out[oid] = truth[oid]
                 misses.append(oid)
+
         self._last_fallback_count = len(misses)
         if misses and self.logger:
             self.logger.log("perception", "fallback", objects=misses,

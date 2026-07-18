@@ -121,6 +121,8 @@ class RobotSession:
         self.control.reset()
         self.gripper_state = OPEN
         self.fault_queue.clear()
+        if hasattr(self.world, "reset"):
+            self.world.reset()
         self.settle(4)          # 刷新接触缓存，消除 is_grasping 误报
         self.capture_frame()    # 刷新 UI 画面
         self.frames = []        # 重置动作不进任务视频

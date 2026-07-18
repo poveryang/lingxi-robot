@@ -168,7 +168,11 @@ class RGBDPerceptor:
 def associate(detections: list[Detection], truth: dict[str, np.ndarray],
               meta: dict[str, dict], max_dist: float = 0.08) -> dict[str, Detection]:
     """同色（+形状）候选与真值位置贪心最近邻关联 → {object_id: Detection}。
-    v1 身份关联借助真值（见模块 docstring）；距离超过 max_dist 视为无对应。"""
+
+    .. deprecated::
+        感知 v2 身份由 tracker+binding 提供；本函数仅保留给评估脚本
+        ``scripts/perception_report.py`` 做 HSV 基线对照，不参与运行时感知路径。
+    """
     assigned: dict[str, Detection] = {}
     used: set[int] = set()
     pairs = []

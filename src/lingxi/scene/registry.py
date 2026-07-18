@@ -81,5 +81,6 @@ def build_scene(key: str, seed: int = 42, **extra_env_kwargs):
         from lingxi.perception.world import PerceivedWorldModel
         backend = "model" if perception == "rgbd_model" else "hsv"
         session.world = PerceivedWorldModel(
-            env, backend=backend, classify_shape=(spec.key == "desk"))
+            env, backend=backend, classify_shape=(spec.key == "desk"),
+            scene_key=spec.key)
     return spec, env, session
