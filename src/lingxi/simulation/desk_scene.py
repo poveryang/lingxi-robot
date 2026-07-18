@@ -56,8 +56,54 @@ BIN_LAYOUT = {
     "right_bin_01": (-0.02, 0.28),
 }
 
+# 随机布局：可抓物工作区（避开左右盒子 y≈±0.28）与最小间距
+SPAWN_XY_RANGE = ((-0.18, 0.20), (-0.20, 0.20))
+SPAWN_MIN_SEP = 0.055
+
 # 语义属性统一放 lingxi/scene/catalog.py（全场景对象目录）
 from lingxi.scene.catalog import DESK_OBJECTS as OBJECT_META  # noqa: E402
+
+
+def _quat_mul_wxyz(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
+    """四元数乘法 (wxyz)，q1⊗q2。"""
+    w1, x1, y1, z1 = q1
+    w2, x2, y2, z2 = q2
+    return np.array([
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+    ], dtype=np.float64)
+
+
+def _yaw_quat(yaw: float) -> np.ndarray:
+    h = 0.5 * yaw
+    return np.array([np.cos(h), 0.0, 0.0, np.sin(h)], dtype=np.float64)
+
+
+def sample_non_overlapping_xy(
+    n: int,
+    rng: np.random.Generator,
+    xy_range=SPAWN_XY_RANGE,
+    min_sep: float = SPAWN_MIN_SEP,
+    max_tries: int = 200,
+) -> np.ndarray:
+    """在桌面矩形区内采样 n 个互不重叠的 (x,y)，返回 (n,2)。"""
+    (x0, x1), (y0, y1) = xy_range
+    pts = np.zeros((n, 2), dtype=np.float64)
+    for i in range(n):
+        for _ in range(max_tries):
+            p = np.array([rng.uniform(x0, x1), rng.uniform(y0, y1)])
+            if i == 0 or np.all(np.linalg.norm(pts[:i] - p, axis=1) >= min_sep):
+                pts[i] = p
+                break
+        else:
+            # 兜底：网格抖动，避免死循环
+            pts[i] = np.array([
+                x0 + (i + 0.5) * (x1 - x0) / n,
+                rng.uniform(y0, y1),
+            ])
+    return pts
 
 COLOR_RGBA = {
     "red": [1.0, 0.1, 0.1, 1.0],
@@ -76,16 +122,35 @@ class DeskCollaborationEnv(BaseEnv):
     SUPPORTED_REWARD_MODES = ("none", "sparse")
     agent: Panda
 
-    def __init__(self, *args, robot_uids="panda", spawn_noise: float = 0.0, **kwargs):
+    def __init__(self, *args, robot_uids="panda", spawn_noise: float = 0.0,
+                 wrist_camera: bool = False, random_layout: bool = False,
+                 **kwargs):
         # spawn_noise: 物体初始位置的均匀扰动幅度（米），演示时为 0 保证确定性
         self.spawn_noise = spawn_noise
+        # wrist_camera: 夹爪挂载 hand_camera（感知 v2 采集用，演示默认关）
+        self.wrist_camera = wrist_camera
+        # random_layout: 可抓物全桌打散 + 随机姿态（数据采集防过拟合；演示默认关）
+        self.random_layout = random_layout
         super().__init__(*args, robot_uids=robot_uids, **kwargs)
 
     # ---------------- 相机 ----------------
     @property
     def _default_sensor_configs(self):
         pose = sapien_utils.look_at(eye=[0.45, 0.0, 0.55], target=[-0.05, 0.0, 0.05])
-        return [CameraConfig("front_camera", pose, 640, 480, np.pi / 2.5, 0.01, 100)]
+        cams = [CameraConfig("front_camera", pose, 640, 480, np.pi / 2.5, 0.01, 100)]
+        if self.wrist_camera:
+            # RealSense 风格偏移（ManiSkill panda.py 注释位姿），FOV 与 front 对齐
+            hand = self.agent.robot.links_map["panda_hand"]
+            cams.append(CameraConfig(
+                "hand_camera",
+                sapien.Pose(
+                    p=[0.0464982, -0.0200011, 0.0360011],
+                    q=[0, 0.70710678, 0, 0.70710678],
+                ),
+                640, 480, np.pi / 2.5, 0.01, 100,
+                mount=hand,
+            ))
+        return cams
 
     @property
     def _default_human_render_camera_configs(self):
@@ -159,10 +224,77 @@ class DeskCollaborationEnv(BaseEnv):
         return builder.build_static(name=name)
 
     # ---------------- 回合初始化 ----------------
+    def _sample_object_pose(self, obj_id: str, rng: np.random.Generator):
+        """随机姿态 → (z, quat_wxyz)。偏置 z 略抬高，靠 settle 落稳。"""
+        yaw = float(rng.uniform(0, 2 * np.pi))
+        q_yaw = _yaw_quat(yaw)
+        lift = 0.008
+
+        if obj_id in ("red_cube_01", "blue_cube_01"):
+            # 随机哪一面朝上（90° 翻滚）+ 偏航
+            face = int(rng.integers(0, 6))
+            face_quats = [
+                np.array([1, 0, 0, 0], dtype=np.float64),
+                np.array([0, 1, 0, 0], dtype=np.float64),           # 180° x
+                np.array([0.7071068, 0.7071068, 0, 0], dtype=np.float64),  # +90° x
+                np.array([0.7071068, -0.7071068, 0, 0], dtype=np.float64),
+                np.array([0.7071068, 0, 0.7071068, 0], dtype=np.float64),  # +90° y
+                np.array([0.7071068, 0, -0.7071068, 0], dtype=np.float64),
+            ]
+            q = _quat_mul_wxyz(q_yaw, face_quats[face])
+            return CUBE_HALF + lift, q
+
+        if obj_id == "red_cylinder_01":
+            stand = np.array([0.7071068, 0, 0.7071068, 0], dtype=np.float64)
+            if rng.random() < 0.45:
+                # 侧躺：绕 x 再偏航
+                lie = np.array([1, 0, 0, 0], dtype=np.float64)  # 轴向沿 x（SAPIEN 默认）
+                q = _quat_mul_wxyz(q_yaw, lie)
+                return CYL_RADIUS + lift, q
+            q = _quat_mul_wxyz(q_yaw, stand)
+            return CYL_HALF_LEN + lift, q
+
+        # YCB：多数立置偏航；汤罐/记号笔可侧躺增加视角多样性
+        z0 = float(self._ycb_z[obj_id])
+        if obj_id == "soup_can_01" and rng.random() < 0.35:
+            # 绕 y 90° 侧躺
+            side = np.array([0.7071068, 0, 0.7071068, 0], dtype=np.float64)
+            q = _quat_mul_wxyz(q_yaw, side)
+            return 0.035 + lift, q  # 半径约量级，settle 校正
+        if obj_id == "marker_01" and rng.random() < 0.25:
+            tip = np.array([0.7071068, 0.7071068, 0, 0], dtype=np.float64)
+            q = _quat_mul_wxyz(q_yaw, tip)
+            return 0.02 + lift, q
+        if obj_id == "banana_01" and rng.random() < 0.20:
+            tip = np.array([0.7071068, 0, 0.7071068, 0], dtype=np.float64)
+            q = _quat_mul_wxyz(q_yaw, tip)
+            return 0.025 + lift, q
+        # 杯具保持立置（易碎叙事 + 避免乱滚）
+        return z0 + lift, q_yaw
+
     def _initialize_episode(self, env_idx: torch.Tensor, options: dict):
         with torch.device(self.device):
             b = len(env_idx)
             self.table_scene.initialize(env_idx)
+            obj_ids = list(OBJECT_LAYOUT.keys())
+
+            if self.random_layout:
+                rng = np.random.default_rng()
+                xys_batch = [sample_non_overlapping_xy(len(obj_ids), rng)
+                             for _ in range(b)]
+                for oi, obj_id in enumerate(obj_ids):
+                    xyz = torch.zeros((b, 3), device=self.device)
+                    quat = torch.zeros((b, 4), device=self.device)
+                    for bi in range(b):
+                        z, q = self._sample_object_pose(obj_id, rng)
+                        xyz[bi, 0] = float(xys_batch[bi][oi, 0])
+                        xyz[bi, 1] = float(xys_batch[bi][oi, 1])
+                        xyz[bi, 2] = z
+                        quat[bi] = torch.tensor(q, dtype=torch.float32,
+                                                device=self.device)
+                    self.objects[obj_id].set_pose(Pose.create_from_pq(xyz, quat))
+                return
+
             for obj_id, (x, y) in OBJECT_LAYOUT.items():
                 xyz = torch.zeros((b, 3))
                 xyz[:, 0], xyz[:, 1] = x, y

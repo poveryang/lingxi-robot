@@ -13,6 +13,7 @@ __pycache__/
 artifacts/videos/*
 artifacts/images/*
 artifacts/logs/*
+artifacts/dataset/*
 !artifacts/**/.gitkeep
 
 # Misc
