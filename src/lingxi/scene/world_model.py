@@ -49,8 +49,10 @@ def half_height(obj_id: str) -> float:
     """物体半高（放置高度计算与几何判定用）。"""
     from lingxi.simulation.desk_scene import CUBE_HALF, CUP_HALF_LEN, CYL_HALF_LEN
 
-    if OBJECT_META[obj_id]["category"] == "cup":
-        return CUP_HALF_LEN
+    _YCB_HALF = {"cup_01": 0.0325, "banana_01": 0.019,
+                 "soup_can_01": 0.0515, "marker_01": 0.010}
+    if obj_id in _YCB_HALF:
+        return _YCB_HALF[obj_id]
     shape = OBJECT_META[obj_id]["shape"]
     return CYL_HALF_LEN if shape == "cylinder" else CUBE_HALF
 
@@ -85,7 +87,7 @@ def build_snapshot(positions: dict[str, np.ndarray],
             "id": obj_id,
             "category": meta["category"],
             # 物理属性 = 静态目录 + 对话教的覆盖层（fragile/weight/material/stackable）
-            "attributes": {"color": meta["color"], "shape": meta["shape"],
+            "attributes": {"color": meta.get("color"), "shape": meta["shape"],
                            **physical_attributes(obj_id)},
             "affordances": list(meta["affordances"]),
             "state": {

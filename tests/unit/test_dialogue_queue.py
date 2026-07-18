@@ -109,7 +109,9 @@ def test_all_matching_expands():
     )
     dm = DialogueManager(parser=FakeParser([intent]))
     turn = dm.handle("把所有东西都放进左边盒子", snap)
-    assert len(turn.goals) == 4  # 含新增玻璃杯
+    from lingxi.scene.catalog import DESK_OBJECTS
+    n = sum(1 for m in DESK_OBJECTS.values() if "pickable" in m["affordances"])
+    assert len(turn.goals) == n
     assert all(g.target_id == "left_bin_01" for g in turn.goals)
 
 
@@ -174,7 +176,9 @@ def test_clarify_select_all_with_extra_task():
     # "剩下的"排除已认领的两个红色 → 蓝方块 + 玻璃杯
     assert ("blue_cube_01", "right_bin_01") in ids
     assert ("cup_01", "right_bin_01") in ids
-    assert len(ids) == 4
+    from lingxi.scene.catalog import DESK_OBJECTS
+    n = sum(1 for m in DESK_OBJECTS.values() if "pickable" in m["affordances"])
+    assert len(ids) == n
 
 
 def test_invalid_json_never_cached(tmp_path):

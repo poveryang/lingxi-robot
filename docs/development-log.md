@@ -493,3 +493,20 @@ UI/README/pyproject/脚本/文档统一。
 
 **验收 105/105**（新增：属性规则单测 5、teach/叠杯拒绝/取出放桌/拒后改述 LLM
 实测、轻放与取出仿真 E2E）+ 用户 UI 实测通过。
+
+## 2026-07-18 — 感知 v2 P1：YCB 真实物品入场（用户验收通过）
+
+方案见 docs/perception-v2-plan.md（用户批准，含视角域一致/数据存档/真实物品要求）。
+
+- 桌面场景四件 YCB 真实扫描件：011_banana、005_tomato_soup_can（初始位太靠边致
+  提升 IK 失败→内移 (0.06,0.16)）、065-b_cups（替换几何绿杯，6.2cm 夹爪开度内，
+  易碎属性沿用；025_mug 10.7cm 超开度弃用）、040_large_marker（挑战件）；
+  四件 pick+入盒 E2E 全过
+- 语言层：ObjectQuery.category（banana/can/cup/marker…）+ resolver 匹配 +
+  parser 词表与 few-shot；can/marker 不占颜色枚举（保护"红色的东西"演示语义）
+- 修真 bug：resolve_reference 漏 category（"放到杯子上面"误触歧义追问）；
+  拒后改述复读被拒动作 → manager 确定性方位词纠正（"旁边"↛place_on）
+- world_model half_height YCB 尺寸表；测试数量断言目录化（对象增删不再脆断）
+
+**验收 105/105** + 用户 UI 实测通过。下一步 P2：腕装相机采集（部署相机视角
+分布采样）→ 仿真自动分割标注 → artifacts/dataset/ 存档。

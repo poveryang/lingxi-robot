@@ -39,6 +39,17 @@ OBJECT_LAYOUT = {
     "red_cylinder_01": (0.06, 0.00),
     "blue_cube_01": (-0.06, 0.10),
     "cup_01": (0.13, 0.10),
+    "banana_01": (0.15, -0.16),
+    "soup_can_01": (0.06, 0.16),
+    "marker_01": (-0.14, -0.14),
+}
+
+# YCB 真实扫描物品（感知 v2：防纯色几何体误导训练结论）
+YCB_IDS = {
+    "cup_01": "065-b_cups",          # 真实绿色杯（替换几何杯，易碎属性沿用）
+    "banana_01": "011_banana",
+    "soup_can_01": "005_tomato_soup_can",
+    "marker_01": "040_large_marker",  # 挑战件：细小低矮
 }
 BIN_LAYOUT = {
     "left_bin_01": (-0.02, -0.28),
@@ -110,12 +121,19 @@ class DeskCollaborationEnv(BaseEnv):
             name="blue_cube_01",
             initial_pose=sapien.Pose(p=[*OBJECT_LAYOUT["blue_cube_01"], CUBE_HALF]),
         )
-        self.objects["cup_01"] = actors.build_cylinder(
-            self.scene, radius=CUP_RADIUS, half_length=CUP_HALF_LEN,
-            color=COLOR_RGBA["green"], name="cup_01",
-            initial_pose=sapien.Pose(
-                p=[*OBJECT_LAYOUT["cup_01"], CUP_HALF_LEN], q=standing_q),
-        )
+        # YCB 真实物品（含 cup_01 替换）：模型原点在包围盒中心附近，
+        # 落桌高度 = -bbox_min_z（初始化时统一计算）
+        from mani_skill.utils.building.actors.ycb import get_ycb_builder
+        self._ycb_z: dict[str, float] = {}
+        import json as _json
+        from mani_skill import ASSET_DIR
+        db = _json.load(open(ASSET_DIR / "assets/mani_skill2_ycb/info_pick_v0.json"))
+        for oid, ycb_id in YCB_IDS.items():
+            b = get_ycb_builder(self.scene, id=ycb_id)
+            z0 = -db[ycb_id]["bbox"]["min"][2] * db[ycb_id].get("scales", [1.0])[0]
+            self._ycb_z[oid] = z0 + 0.002
+            b.set_initial_pose(sapien.Pose(p=[*OBJECT_LAYOUT[oid], self._ycb_z[oid]]))
+            self.objects[oid] = b.build(name=oid)
         for bin_id, (bx, by) in BIN_LAYOUT.items():
             self.objects[bin_id] = self._build_bin(
                 bin_id, COLOR_RGBA[OBJECT_META[bin_id]["color"]], (bx, by))
@@ -153,9 +171,9 @@ class DeskCollaborationEnv(BaseEnv):
                 if obj_id == "red_cylinder_01":
                     xyz[:, 2] = CYL_HALF_LEN
                     q = torch.tensor([[0.7071068, 0, 0.7071068, 0]]).repeat(b, 1)
-                elif obj_id == "cup_01":
-                    xyz[:, 2] = CUP_HALF_LEN
-                    q = torch.tensor([[0.7071068, 0, 0.7071068, 0]]).repeat(b, 1)
+                elif obj_id in YCB_IDS:
+                    xyz[:, 2] = self._ycb_z[obj_id]
+                    q = torch.tensor([[1.0, 0, 0, 0]]).repeat(b, 1)
                 else:
                     xyz[:, 2] = CUBE_HALF
                     q = torch.tensor([[1.0, 0, 0, 0]]).repeat(b, 1)

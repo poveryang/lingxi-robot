@@ -100,7 +100,9 @@ class TestCompoundTasks:
 
     def test_all_matching_direct(self, dm):
         turn = dm.handle("把所有东西都放进左边盒子", _snapshot())
-        assert len(turn.goals) == 4  # 含玻璃杯
+        from lingxi.scene.catalog import DESK_OBJECTS
+        n = sum(1 for m in DESK_OBJECTS.values() if "pickable" in m["affordances"])
+        assert len(turn.goals) == n
         assert all(g.target_id == "left_bin_01" for g in turn.goals)
 
     def test_pick_one_after_compound(self, dm):
@@ -123,6 +125,9 @@ class TestContextualReference:
         pos["red_cube_01"] = pos["left_bin_01"] + np.array([0, 0, 0.03])
         pos["blue_cube_01"] = pos["right_bin_01"] + np.array([0, 0, 0.03])
         pos["cup_01"] = pos["right_bin_01"] + np.array([0.03, 0, 0.03])
+        pos["banana_01"] = pos["left_bin_01"] + np.array([0.03, 0, 0.03])
+        pos["soup_can_01"] = pos["left_bin_01"] + np.array([-0.03, 0, 0.03])
+        pos["marker_01"] = pos["right_bin_01"] + np.array([-0.03, 0, 0.03])
         return build_snapshot(pos)
 
     def test_last_object_on_table(self, dm):
@@ -185,7 +190,9 @@ class TestClarifyWithFollowupTask:
             ids += [(g.object_id, g.target_id) for g in turn3.goals]
         assert ("blue_cube_01", "right_bin_01") in ids
         assert ("cup_01", "right_bin_01") in ids
-        assert len(ids) == 4
+        from lingxi.scene.catalog import DESK_OBJECTS
+        n = sum(1 for m in DESK_OBJECTS.values() if "pickable" in m["affordances"])
+        assert len(ids) == n
 
 
 class TestStandingLanguage:

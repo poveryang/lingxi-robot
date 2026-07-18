@@ -19,7 +19,13 @@ DESK_OBJECTS = {
                          material="plastic", weight="light"),
     "cup_01": dict(category="cup", color="green", shape="cylinder",
                    affordances=["pickable"],
-                   material="glass", fragile=True, weight="light"),
+                   material="ceramic", fragile=True, weight="light"),
+    "banana_01": dict(category="banana", color="yellow", shape="banana",
+                      affordances=["pickable"], weight="light"),
+    "soup_can_01": dict(category="can", color=None, shape="can",
+                        affordances=["pickable"], material="metal"),
+    "marker_01": dict(category="marker", color=None, shape="marker",
+                      affordances=["pickable"], weight="light"),
     "left_bin_01": dict(category="bin", color="gray", shape="box",
                         affordances=["container"], position_hint="left"),
     "right_bin_01": dict(category="bin", color="yellow", shape="box",
@@ -42,7 +48,7 @@ CONVEYOR_OBJECTS = {
 OBJECT_META = {**DESK_OBJECTS, **CONVEYOR_OBJECTS}
 
 CN_NAMES = {
-    "red_cube_01": "红色方块", "red_cylinder_01": "红色圆柱体", "blue_cube_01": "蓝色方块", "cup_01": "绿色玻璃杯",
+    "red_cube_01": "红色方块", "red_cylinder_01": "红色圆柱体", "blue_cube_01": "蓝色方块", "cup_01": "绿色杯子", "banana_01": "香蕉", "soup_can_01": "番茄汤罐", "marker_01": "记号笔",
     "left_bin_01": "左边的灰色盒子", "right_bin_01": "右边的黄色盒子",
     "part_red_01": "红色零件1号", "part_red_02": "红色零件2号", "part_red_03": "红色零件3号",
     "part_blue_01": "蓝色零件1号", "part_blue_02": "蓝色零件2号", "part_blue_03": "蓝色零件3号",

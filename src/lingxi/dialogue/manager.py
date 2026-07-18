@@ -168,7 +168,8 @@ class DialogueManager:
             standing = [t for t in intent.tasks if t.standing]
             if standing:
                 return self._start_standing(standing, snapshot)
-            tasks = self._merge_pick_place(intent.tasks)
+            tasks = self._coerce_action_words(user_text, intent.tasks)
+            tasks = self._merge_pick_place(tasks)
             self._queue = [
                 _PendingTask(action=t.action, object_query=t.object_query,
                              target_query=t.target_query,
@@ -179,6 +180,22 @@ class DialogueManager:
             return self._resolve_queue(snapshot)
         return DialogueTurn(reply="我没太理解，你可以说：把红色方块放进左边盒子。",
                             state=self.state)
+
+    @staticmethod
+    def _coerce_action_words(user_text: str, tasks: list) -> list:
+        """确定性纠正 LLM 的方位词-动作错配（实测：拒后改述"那就放旁边吧"
+        被复读成 place_on）。只在方位词无歧义时生效。"""
+        has_beside = "旁边" in user_text
+        has_on = ("上面" in user_text) or ("叠" in user_text)
+        if has_beside and not has_on:
+            for t in tasks:
+                if t.action == ActionType.PLACE_ON:
+                    t.action = ActionType.PLACE_NEXT_TO
+        elif has_on and not has_beside:
+            for t in tasks:
+                if t.action == ActionType.PLACE_NEXT_TO:
+                    t.action = ActionType.PLACE_ON
+        return tasks
 
     @staticmethod
     def _merge_pick_place(tasks: list) -> list:

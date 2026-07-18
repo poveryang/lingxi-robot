@@ -32,7 +32,10 @@ class ActionType(str, Enum):
 class ObjectQuery(BaseModel):
     """对可抓取物体的描述条件（全部可选，程序按交集匹配）。"""
     color: Optional[Literal["red", "blue", "gray", "yellow", "green"]] = None
-    shape: Optional[Literal["cube", "cylinder"]] = None
+    shape: Optional[Literal["cube", "cylinder", "banana", "can", "marker"]] = None
+    # 真实物品优先用类别描述（"香蕉/汤罐/杯子/记号笔"）
+    category: Optional[Literal["cube", "cylinder", "cup", "banana",
+                               "can", "marker", "part"]] = None
     object_id: Optional[str] = None  # 用户明确指名时（如"红色方块"唯一解析后追问）
     # 状态条件："桌上剩下的/最后一个"→ on_table=true；"盒子里的"→ on_table=false
     on_table: Optional[bool] = None

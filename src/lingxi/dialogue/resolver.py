@@ -51,7 +51,8 @@ def resolve_object(query: ObjectQuery, snapshot: list[dict],
     else:
         hits = [e for e in snapshot
                 if "pickable" in e["affordances"]
-                and _match_entry(e, color=query.color, shape=query.shape)]
+                and _match_entry(e, color=query.color, shape=query.shape)
+                and (query.category is None or e["category"] == query.category)]
         grasped = [e for e in hits if e["state"].get("grasped")]
         if prefer_grasped and grasped:
             return _to_resolution(grasped)
@@ -74,7 +75,8 @@ def resolve_reference(query: ObjectQuery, snapshot: list[dict],
         hits = [e for e in snapshot
                 if not e["state"].get("grasped")
                 and _match_entry(e, color=query.color)
-                and (query.shape is None or e["attributes"].get("shape") == query.shape)]
+                and (query.shape is None or e["attributes"].get("shape") == query.shape)
+                and (query.category is None or e["category"] == query.category)]
     hits = [e for e in hits if e["id"] != exclude_id]
     return _to_resolution(hits)
 

@@ -49,12 +49,15 @@ material=glass|ceramic|metal|wood|plastic/stackable）；这不是任务，不�
 "改成…/换成…"→ control=modify 且同时给出新的 object_query/target_query——\
 但 modify 仅在机器人**正在执行任务**时有意义（见[机器人状态]）；机器人空闲时说\
 "那就放旁边吧/改放X"（如上一个请求被拒后改述）→ intent=task，结合[最近对话]\
-推断对象与参照物输出完整新任务；
+推断对象与参照物输出完整新任务——注意动作映射："放旁边"= place_next_to、\
+"放上面/叠上去"= place_on、"放进盒子"= place_in，绝不混用；
 - 若当前处于"等待用户澄清"状态且用户的话是在回答澄清问题 → intent=clarify_answer：\
 选某一个 → object_query 给出选择条件；说"都要/都移/两个都"→ select_all=true；\
 澄清回答后面还带了新任务（如"都移进去，然后剩下的放右边"）→ 新任务放进 tasks 数组。
 
-颜色枚举: red/blue/gray/yellow/green；形状枚举: cube/cylinder；位置枚举: left/right。
+颜色枚举: red/blue/gray/yellow/green；形状枚举: cube/cylinder/banana/can/marker；\
+类别枚举: cube/cylinder/cup/banana/can/marker/part（真实物品优先用 category：\
+香蕉→banana、汤罐/罐头→can、杯子→cup、记号笔/笔→marker）；位置枚举: left/right。
 中文颜色/位置必须翻译成上述英文枚举值。只输出 JSON，不要输出其他内容。
 
 Schema:
@@ -109,6 +112,12 @@ FEWSHOT = [
     ("把左边盒子里的红色圆柱拿出来放到桌上",
      '{"intent":"task","tasks":[{"action":"place_on_table","object_query":{"color":"red",'
      '"shape":"cylinder","on_table":false}}],"reply_text":""}'),
+    ("把香蕉放进左边盒子",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"category":"banana"},'
+     '"target_query":{"position_hint":"left"}}],"reply_text":""}'),
+    ("把番茄汤罐放到右边盒子里",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"category":"can"},'
+     '"target_query":{"position_hint":"right"}}],"reply_text":""}'),
     ("蓝色方块里面装了鸡蛋，很脆弱",
      '{"intent":"teach","object_query":{"color":"blue","shape":"cube"},'
      '"taught":{"fragile":true},"reply_text":""}'),
