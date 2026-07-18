@@ -4,11 +4,14 @@
 用法：
   uv run python scripts/collect_dataset.py --frames 20 --pilot
   uv run python scripts/collect_dataset.py --frames 500 --out artifacts/dataset/desk_v1
+  uv run python scripts/collect_dataset.py --free-camera --frames 300 --append \\
+      --out artifacts/dataset/desk_v1 --overlay-limit 12
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 from collections import Counter
 from pathlib import Path
@@ -45,6 +48,13 @@ ELEV_DEG = (25.0, 75.0)
 N_AZIM_BINS = 8
 ARM_BASE = np.array([-0.615, 0.0, 0.0], dtype=np.float64)
 MAX_REACH = 0.95  # 腕相机 eye 相对基座软上限（米）
+
+# 部署位标定采集（自由相机，不依赖臂展）
+WORKSPACE_CENTER = np.array([-0.05, 0.0, 0.05], dtype=np.float64)
+FREE_AZIM_DEG = (-40.0, 40.0)
+FREE_DIST_M = (0.75, 1.10)
+FREE_HEIGHT_M = (0.45, 0.70)
+AZIM_HIST_EDGES = list(range(-180, 181, 45))
 
 
 def _to_sapien_pose(ms_pose) -> sapien.Pose:
@@ -180,9 +190,9 @@ def try_ik_teleport(session, tcp_pose_world: sapien.Pose,
     return True
 
 
-def capture_hand(base):
+def _capture_sensor(base, sensor_name: str):
     """返回 rgb uint8 (H,W,3)、seg int (H,W)。"""
-    sensor = base.scene.sensors["hand_camera"]
+    sensor = base.scene.sensors[sensor_name]
     base.scene.update_render()
     sensor.capture()
     obs = sensor.get_obs(rgb=True, depth=False, position=False, segmentation=True)
@@ -192,6 +202,65 @@ def capture_hand(base):
     if seg.ndim == 3:
         seg = seg[..., 0]
     return rgb, seg
+
+
+def capture_hand(base):
+    return _capture_sensor(base, "hand_camera")
+
+
+def set_free_camera_pose(base, cam_world: sapien.Pose) -> None:
+    """世界系自由相机（复用 front_camera 传感器，不挂载机械臂）。"""
+    base.scene.sensors["front_camera"].camera.set_local_pose(cam_world)
+
+
+def capture_free(base):
+    return _capture_sensor(base, "front_camera")
+
+
+def sample_free_target(rng: np.random.Generator) -> np.ndarray:
+    """工作区中心 ±5cm 抖动。"""
+    c = WORKSPACE_CENTER.copy()
+    c[0] += float(rng.uniform(-0.05, 0.05))
+    c[1] += float(rng.uniform(-0.05, 0.05))
+    c[2] = float(rng.uniform(0.02, 0.08))
+    return c
+
+
+def sample_free_view(rng: np.random.Generator, target: np.ndarray):
+    """部署视角邻域：方位 [-40°,+40°]（+x 为 0°）、距离 0.75~1.10m、高度 0.45~0.70m。"""
+    azim_deg = float(rng.uniform(*FREE_AZIM_DEG))
+    dist = float(rng.uniform(*FREE_DIST_M))
+    eye_z = float(rng.uniform(*FREE_HEIGHT_M))
+    azim = math.radians(azim_deg)
+    dz = eye_z - target[2]
+    horiz_sq = dist * dist - dz * dz
+    if horiz_sq < 0.01:
+        return None
+    horiz = math.sqrt(horiz_sq)
+    eye = np.array([
+        target[0] + horiz * math.cos(azim),
+        target[1] + horiz * math.sin(azim),
+        eye_z,
+    ], dtype=np.float64)
+    delta = eye - target
+    actual_dist = float(np.linalg.norm(delta))
+    elev = math.degrees(math.atan2(delta[2], np.linalg.norm(delta[:2]) + 1e-9))
+    actual_azim = math.degrees(math.atan2(delta[1], delta[0]))
+    if not (FREE_AZIM_DEG[0] - 1.0 <= actual_azim <= FREE_AZIM_DEG[1] + 1.0):
+        return None
+    if not (FREE_DIST_M[0] - 0.05 <= actual_dist <= FREE_DIST_M[1] + 0.05):
+        return None
+    if not (FREE_HEIGHT_M[0] - 0.02 <= eye[2] <= FREE_HEIGHT_M[1] + 0.02):
+        return None
+    return eye, target, actual_dist, elev, actual_azim
+
+
+def measure_cam_geometry_from_eye(eye: np.ndarray, target: np.ndarray):
+    delta = eye - target
+    dist = float(np.linalg.norm(delta))
+    elev = math.degrees(math.atan2(delta[2], np.linalg.norm(delta[:2]) + 1e-9))
+    azim = math.degrees(math.atan2(delta[1], delta[0]))
+    return dist, elev, azim
 
 
 def measure_cam_geometry(base, target: np.ndarray):
@@ -204,6 +273,218 @@ def measure_cam_geometry(base, target: np.ndarray):
     elev = math.degrees(math.atan2(delta[2], np.linalg.norm(delta[:2]) + 1e-9))
     azim = math.degrees(math.atan2(delta[1], delta[0]))  # [-180, 180]
     return dist, elev, azim, eye
+
+
+def _rescan_class_counts(out: Path) -> Counter:
+    counts: Counter = Counter()
+    for lp in sorted((out / "labels").glob("*.txt")):
+        counts.update(count_instances(
+            [ln for ln in lp.read_text().splitlines() if ln.strip()]))
+    return counts
+
+
+def _merge_histogram(old_counts: list[int] | None, values: list[float],
+                     edges: list[int]) -> list[int]:
+    new_counts, _ = np.histogram(np.asarray(values, dtype=np.float64), bins=edges)
+    if old_counts is None:
+        return [int(x) for x in new_counts]
+    if len(old_counts) != len(new_counts):
+        raise ValueError(f"方位直方图桶数不一致: {len(old_counts)} vs {len(new_counts)}")
+    return [int(a) + int(b) for a, b in zip(old_counts, new_counts)]
+
+
+def finalize_merged_stats(
+    out: Path,
+    batch_distances: list[float],
+    batch_elevations: list[float],
+    batch_azimuths: list[float],
+    n_batch: int,
+    n_attempts: int,
+    *,
+    collection_mode: str,
+) -> dict:
+    """追加采集后重扫全库并合并 stats.json（方位直方图等）。"""
+    out = Path(out)
+    n_total = len(list((out / "images").glob("*.png")))
+    class_counts = _rescan_class_counts(out)
+
+    old_stats: dict = {}
+    stats_path = out / "stats.json"
+    if stats_path.exists():
+        old_stats = json.loads(stats_path.read_text())
+
+    dist = np.asarray(batch_distances, dtype=np.float64)
+    elev = np.asarray(batch_elevations, dtype=np.float64)
+    azim = np.asarray(batch_azimuths, dtype=np.float64)
+
+    old_azim = (old_stats.get("azimuth_deg") or {}).get("histogram_45deg", {})
+    merged_azim_counts = _merge_histogram(
+        old_azim.get("counts"), batch_azimuths, AZIM_HIST_EDGES)
+
+    def _hist(arr, edges):
+        if arr.size == 0:
+            return {"edges": edges, "counts": [0] * (len(edges) - 1)}
+        counts, _ = np.histogram(arr, bins=edges)
+        return {"edges": list(edges), "counts": [int(x) for x in counts]}
+
+    from lingxi.perception.dataset import CLASS_NAMES
+
+    stats = {
+        "n_frames": n_total,
+        "n_attempts": int(old_stats.get("n_attempts", 0)) + n_attempts,
+        "n_ik_ok": int(old_stats.get("n_ik_ok", 0)),
+        "ik_success_rate": old_stats.get("ik_success_rate", 0.0),
+        "instances_per_class": {
+            k: int(class_counts.get(k, 0)) for k in CLASS_NAMES
+        },
+        "distance_m": _hist(dist, [0.3, 0.45, 0.55, 0.7, 0.85, 1.0, 1.15, 1.3]),
+        "elevation_deg": _hist(elev, [20, 30, 40, 50, 60, 70, 80]),
+        "azimuth_deg": {
+            "mean": float(np.mean(azim)) if azim.size else None,
+            "histogram_45deg": {
+                "edges": AZIM_HIST_EDGES,
+                "counts": merged_azim_counts,
+            },
+        },
+        "class_names": old_stats.get("class_names") or CLASS_NAMES,
+        "last_batch": {
+            "mode": collection_mode,
+            "n_frames": n_batch,
+            "n_attempts": n_attempts,
+        },
+    }
+    if dist.size:
+        stats["distance_m"]["mean"] = float(dist.mean())
+        stats["distance_m"]["min"] = float(dist.min())
+        stats["distance_m"]["max"] = float(dist.max())
+    if elev.size:
+        stats["elevation_deg"]["mean"] = float(elev.mean())
+        stats["elevation_deg"]["min"] = float(elev.min())
+        stats["elevation_deg"]["max"] = float(elev.max())
+    if azim.size:
+        stats["azimuth_deg"]["min"] = float(azim.min())
+        stats["azimuth_deg"]["max"] = float(azim.max())
+    stats_path.write_text(json.dumps(stats, indent=2, ensure_ascii=False))
+    return stats
+
+
+def collect_free_camera(args):
+    """部署位标定采集：自由相机在 front_camera 视角域采样，不经 IK。"""
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(args.seed)
+
+    print(f"部署位标定采集 free_camera=True random_layout={args.random_layout} …")
+    _, env, session = build_scene(
+        "desk",
+        seed=args.seed,
+        spawn_noise=args.spawn_noise,
+        wrist_camera=False,
+        random_layout=args.random_layout,
+    )
+    base = env.unwrapped
+    assert "front_camera" in base.scene.sensors, "front_camera 未挂载"
+    seg_lookup = build_actor_seg_lookup(base.segmentation_id_map)
+    print(f"可标注 seg id → class: {seg_lookup}")
+
+    distances: list[float] = []
+    elevations: list[float] = []
+    azimuths: list[float] = []
+    overlay_paths: list[Path] = []
+    n_ok = 0
+    n_attempts = 0
+    layout_every = max(1, args.views_per_layout)
+
+    start_idx = 0
+    if args.append:
+        existing = sorted((out / "images").glob("*.png")) if (out / "images").exists() else []
+        start_idx = len(existing)
+        print(f"追加模式：已有 {start_idx} 帧，新帧从 {start_idx:05d} 起")
+    else:
+        for sub in ("images", "labels", "overlays"):
+            d = out / sub
+            if d.is_dir():
+                for p in d.glob("*"):
+                    p.unlink()
+
+    max_attempts = args.frames * args.max_tries_per_frame
+    while n_ok < args.frames and n_attempts < max_attempts:
+        if n_ok % layout_every == 0:
+            env.reset(seed=int(rng.integers(0, 1_000_000_000)))
+            session.sync_after_reset()
+            session.settle(16 if args.random_layout else 6)
+            seg_lookup = build_actor_seg_lookup(base.segmentation_id_map)
+
+        target = sample_free_target(rng)
+        sampled = sample_free_view(rng, target)
+        n_attempts += 1
+        if sampled is None:
+            continue
+        eye, target, dist, elev, azim = sampled
+        cam_ms = sapien_utils.look_at(eye.tolist(), target.tolist())
+        cam_world = _to_sapien_pose(cam_ms)
+        set_free_camera_pose(base, cam_world)
+
+        dist, elev, azim = measure_cam_geometry_from_eye(
+            np.asarray(cam_world.p, dtype=np.float64), target)
+        rgb, seg = capture_free(base)
+        lines = mask_to_yolo_polygons(seg, seg_lookup)
+        if len(lines) < args.min_instances:
+            continue
+
+        stem = f"{start_idx + n_ok:05d}"
+        ov = None
+        if args.pilot or (n_ok < args.overlay_limit):
+            ov = overlay_masks(rgb, seg, seg_lookup)
+        write_yolo_sample(out, stem, rgb, lines, overlay=ov)
+        if ov is not None:
+            overlay_paths.append(out / "overlays" / f"{stem}.png")
+
+        distances.append(dist)
+        elevations.append(elev)
+        azimuths.append(azim)
+        n_ok += 1
+        if n_ok % 50 == 0 or n_ok == args.frames:
+            print(f"  已采 {n_ok}/{args.frames}  尝试 {n_attempts}  "
+                  f"距 {np.mean(distances):.2f}m  方位 {np.mean(azimuths):.1f}°")
+
+    if args.append:
+        stats = finalize_merged_stats(
+            out, distances, elevations, azimuths, n_ok, n_attempts,
+            collection_mode="free_camera_deploy",
+        )
+        print(f"（追加）本批 {n_ok} 帧，目录合计 {stats['n_frames']} 帧")
+    else:
+        class_counts = Counter()
+        for lp in sorted((out / "labels").glob("*.txt")):
+            class_counts.update(count_instances(
+                [ln for ln in lp.read_text().splitlines() if ln.strip()]))
+        stats = summarize_stats(
+            out, class_counts, distances, elevations, n_ok, n_attempts, 0,
+            azimuths_deg=azimuths,
+        )
+        stats["collection_mode"] = "free_camera_deploy"
+        (out / "stats.json").write_text(json.dumps(stats, indent=2, ensure_ascii=False))
+
+    write_data_yaml(out)
+    all_overlays = sorted((out / "overlays").glob("*.png")) if (out / "overlays").exists() else []
+    if all_overlays:
+        step = max(1, len(all_overlays) // 12)
+        sheet_src = all_overlays[::step][:12]
+    else:
+        imgs = sorted((out / "images").glob("*.png"))
+        step = max(1, len(imgs) // 12)
+        sheet_src = imgs[::step][:12]
+    if sheet_src:
+        contact_sheet(sheet_src, out / "contact_sheet.jpg", cols=4)
+
+    print("\n=== 部署位标定采集完成 ===")
+    print(f"输出目录: {out.resolve()}")
+    print(f"帧数: {stats['n_frames']}")
+    print("每类实例:", stats["instances_per_class"])
+    print("方位扇区(45°):", stats["azimuth_deg"]["histogram_45deg"]["counts"])
+    env.close()
+    return stats
 
 
 def collect(args):
@@ -310,23 +591,18 @@ def collect(args):
             print(f"  已采 {n_ok}/{args.frames}  IK {n_ik}/{n_attempts}  "
                   f"距 {np.mean(distances):.2f}m  方位扇区 {azim_bin_counts}")
 
-    # append 时重扫全库统计
+    # append 时重扫全库统计并合并方位直方图
     if args.append:
-        class_counts = Counter()
-        for lp in sorted((out / "labels").glob("*.txt")):
-            class_counts.update(count_instances(
-                [ln for ln in lp.read_text().splitlines() if ln.strip()]))
-        n_total = len(list((out / "images").glob("*.png")))
-        print(f"（追加）本批 {n_ok} 帧，目录合计约 {n_total} 帧")
-        stats = summarize_stats(
-            out, class_counts, distances, elevations, n_total, n_attempts, n_ik,
-            azimuths_deg=azimuths,
+        stats = finalize_merged_stats(
+            out, distances, elevations, azimuths, n_ok, n_attempts,
+            collection_mode="wrist_ik",
         )
-        stats["note"] = "azimuth/distance 直方图仅含本批补采；instances 为全库"
-        stats["append_batch_frames"] = n_ok
+        stats["n_ik_ok"] = int(stats.get("n_ik_ok", 0)) + n_ik
+        if stats["n_attempts"]:
+            stats["ik_success_rate"] = stats["n_ik_ok"] / stats["n_attempts"]
         stats["append_azimuth_bins"] = azim_bin_counts
-        (out / "stats.json").write_text(
-            __import__("json").dumps(stats, indent=2, ensure_ascii=False))
+        (out / "stats.json").write_text(json.dumps(stats, indent=2, ensure_ascii=False))
+        print(f"（追加）本批 {n_ok} 帧，目录合计 {stats['n_frames']} 帧")
     else:
         stats = summarize_stats(
             out, class_counts, distances, elevations, n_ok, n_attempts, n_ik,
@@ -348,7 +624,9 @@ def collect(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="腕装相机 YOLO-seg 数据采集")
+    ap = argparse.ArgumentParser(description="腕装/自由相机 YOLO-seg 数据采集")
+    ap.add_argument("--free-camera", action="store_true", dest="free_camera",
+                    help="部署位标定：自由相机采样（不经 IK，补 +x 部署视角域）")
     ap.add_argument("--frames", type=int, default=20)
     ap.add_argument("--out", type=str, default="artifacts/dataset/desk_pilot")
     ap.add_argument("--seed", type=int, default=42)
@@ -375,7 +653,10 @@ def main():
         args.azim_bins = [int(x) for x in args.azim_bins.split(",")]
     else:
         args.azim_bins = None
-    collect(args)
+    if args.free_camera:
+        collect_free_camera(args)
+    else:
+        collect(args)
 
 
 if __name__ == "__main__":

@@ -510,3 +510,12 @@ UI/README/pyproject/脚本/文档统一。
 
 **验收 105/105** + 用户 UI 实测通过。下一步 P2：腕装相机采集（部署相机视角
 分布采样）→ 仿真自动分割标注 → artifacts/dataset/ 存档。
+
+## 2026-07-18 — 感知 v2 P2 完成（Cursor 执行 + Claude 审查补采，用户验收）
+
+Cursor Agent 交付：腕装 hand_camera + random_layout + 分层方位采集 1200 帧
+（仿真实例分割自动标注→YOLO-seg，overlays/contact_sheet/stats 齐全）。
+Claude 审查发现**部署视角域缺口**（方位 [-45°,45°) 仅 11 帧——腕装臂展够不到
++x 回望位），派 Cursor 补采 free-camera 部署位标定批 300 帧 → 该扇区 311 帧，
+总 1500 帧、7 类各 ~1475 实例。多 Agent 工作模式确立：Claude 统筹/方案/审查，
+cursor-agent 无头执行。backlog：random_layout 长物体穿模（正式采集前修）。
