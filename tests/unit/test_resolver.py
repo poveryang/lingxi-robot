@@ -34,7 +34,7 @@ class TestResolveObject:
     def test_no_conditions_matches_all(self):
         res = resolve_object(ObjectQuery(), _snapshot())
         assert res.status == ResolutionStatus.AMBIGUOUS
-        assert len(res.candidates) == 3
+        assert len(res.candidates) == 4
 
     def test_grasped_object_excluded(self):
         res = resolve_object(ObjectQuery(color="red"), _snapshot(grasped_id="red_cylinder_01"))
@@ -76,9 +76,10 @@ class TestOnTableFilter:
         return build_snapshot(pos)
 
     def test_on_table_true_matches_only_remaining(self):
+        # 桌面新增玻璃杯后，"桌上剩下的"= 圆柱 + 杯子（歧义 → 应询问）
         res = resolve_object(ObjectQuery(on_table=True), self._late_game_snapshot())
-        assert res.status == ResolutionStatus.RESOLVED
-        assert res.matched_id == "red_cylinder_01"
+        assert res.status == ResolutionStatus.AMBIGUOUS
+        assert {c["id"] for c in res.candidates} == {"red_cylinder_01", "cup_01"}
 
     def test_on_table_false_matches_binned(self):
         res = resolve_object(ObjectQuery(on_table=False), self._late_game_snapshot())

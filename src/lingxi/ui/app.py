@@ -94,6 +94,8 @@ class LingxiApp:
             with self._chat_lock:
                 self.chat_log = []
                 self._events.clear()
+            from lingxi.scene.catalog import clear_taught_attributes
+            clear_taught_attributes()   # 教的属性随场景重建失效
             self._build(scene_key=key)
             self._refresh_idle_frame()
         finally:
@@ -142,6 +144,11 @@ class LingxiApp:
                 mark = "（夹爪中）"
             elif e["state"].get("inside"):
                 mark = f"（在 {e['state']['inside']} 内）"
+            a = e["attributes"]
+            tags = [t for t, on in (("易碎", a.get("fragile")),
+                                    ("重", a.get("weight") == "heavy")) if on]
+            if tags:
+                mark += " ⚠" + "/".join(tags)
             obj_lines.append(f"- {e['id']} {mark}")
         blocks.append("\n".join(obj_lines))
         return "\n\n".join(blocks)
@@ -166,6 +173,8 @@ class LingxiApp:
         with self._dm_lock:
             # 当前规则集注入解析上下文（"交换/调整规则去向"需要知道现有规则）
             self.dm.standing_desc = [r.description for r in self.orch.standing_rules]
+            # 执行状态注入：modify 只在执行中有意义，空闲时"那就放旁边吧"是新任务
+            self.dm.robot_busy = self.orch.state.value in ("executing", "paused")
             turn = self.dm.handle(text, self.orch.snapshot())
             replies = [turn.reply]
             if turn.control:
@@ -182,26 +191,41 @@ class LingxiApp:
                     replies.append("（当前没有正在执行的任务）")
                 if not ok and turn.control == "stop_rule":
                     replies.append("（没有找到这一类的持续任务）")
+                if not ok and turn.control == "modify":
+                    replies.append("现在没有执行中的任务可以调整——"
+                                   "直接告诉我你想让我做什么就行。")
             for rule in turn.standing_rules:
                 if not self.orch.start_standing(rule):
                     replies.append("我正在忙，请先说'取消'再下达持续任务。")
                     break
             if turn.goals:
+                errs, ok = [], 0
                 for goal in turn.goals:
                     try:
                         plan = make_plan(goal, self.orch.snapshot())
                         self.orch.submit(plan)
+                        ok += 1
                     except PlanError as e:
-                        replies.append(str(e))
+                        errs.append(str(e))
+                if errs and ok == 0:
+                    # 全部目标被规划层拒绝（如属性冲突）：丢弃"好的，我将…"
+                    # 只播风险提示——"好的"与拒绝矛盾（用户实测反馈）
+                    replies = errs
+                else:
+                    replies.extend(errs)
                 if turn.state.value != "waiting_clarification":
                     self.dm.reset()
-        self._append("assistant", "\n".join(r for r in replies if r))
+        final = "\n".join(r for r in replies if r)
+        self._append("assistant", final)
+        if final != turn.reply:
+            self.dm.amend_last_reply(final)   # 拒绝理由/求助进对话历史，供后续指代
         return "", self.history()
 
     # ---------------- 语音输入（流式麦克风 → VAD 截句 → ASR → 对话 → TTS） ----------------
     # 能量 VAD：说过话（≥MIN_SPEECH）后连续静音 ≥SILENCE 即截句发送——
     # 用户只需第一次点开麦克风，之后说完停顿即自动执行，无需任何按键
-    VAD_RMS_THRESHOLD = 300     # int16 均方根能量门限（安静室内人声远高于此）
+    VAD_RMS_THRESHOLD = int(__import__("os").environ.get("LINGXI_VAD_RMS", 450))
+    # ↑ int16 均方根能量门限（用户实测 300 偏低：频繁截出空语音段）
     VAD_SILENCE_SEC = 1.2
     VAD_MIN_SPEECH_SEC = 0.35
 
@@ -263,10 +287,24 @@ class LingxiApp:
                 text = self.asr.transcribe(path)
                 if not text:
                     continue
+                # 回声防御：播报后短窗口内，识别结果若是最近播报的子串
+                # （外放被麦克风收回，如"继续"⊂"收到，继续执行"）→ 丢弃。
+                # 用户实测踩过：回声"继续"触发了多余的控制指令
+                import re as _re
+                import time as _t
+                clean = lambda x: _re.sub(r"[^\w]", "", x or "")
+                spoken = clean(self._last_reply) + clean(getattr(self, "_last_spoken", ""))
+                if (_t.time() - getattr(self, "_last_tts_at", 0) < 12
+                        and len(clean(text)) >= 2
+                        and clean(text) in spoken):
+                    self.logger.log("ui", "echo_dropped", text=text)
+                    continue
                 self._user_message(text)
                 tts_path = self.tts.synthesize(self._last_reply)
                 if tts_path:
+                    self._last_spoken = self._last_reply
                     self._tts_out.append(tts_path)
+                    self._last_tts_at = _t.time()
             except Exception as e:  # noqa: BLE001 - 工作线程绝不允许死
                 import traceback
                 self.logger.log("ui", "voice_worker_crash", error=repr(e),
@@ -299,6 +337,8 @@ class LingxiApp:
             self.session.sync_after_reset()  # 关键：刷新接触缓存，消除抓取误报
             self.dm.reset()
             self.dm.clear_history()  # 历史里的场景事实已随重置失效
+            from lingxi.scene.catalog import clear_taught_attributes
+            clear_taught_attributes()
             with self._chat_lock:
                 drained = len(self._events)
                 self._events.clear()         # 丢弃重置前遗留的执行事件
@@ -322,6 +362,15 @@ class LingxiApp:
         return self.history()
 
     # ---------------- 定时刷新（只读 + 事件搬运，不做重活） ----------------
+    def _speak(self, text: str):
+        """合成一段播报并送往前端（独立线程调用，不阻塞 tick）。"""
+        path = self.tts.synthesize(text)
+        if path:
+            import time as _t
+            self._last_spoken = text     # 回声防御比对基准
+            self._tts_out.append(path)
+            self._last_tts_at = _t.time()
+
     def percep_frame(self):
         """RGBD 感知面板：感知场景图的带锁可视化缓存（任意线程可读）。"""
         viz = getattr(self.session.world, "viz_frame", None)
@@ -335,6 +384,10 @@ class LingxiApp:
             ev = self._events.popleft()
             if ev.message and ev.kind != "video_saved":
                 self._append("assistant", ev.message)
+                # 需要用户介入的事件必须播报出声（用户实测：求助信息只在文字里看到）
+                if ev.kind == "plan_failed" or "协助" in ev.message:
+                    threading.Thread(target=self._speak, args=(ev.message,),
+                                     daemon=True).start()
         tts = self._tts_out.popleft() if self._tts_out else gr.skip()
         return (self.history(), self.camera_frame(), self.status_text(),
                 self.percep_frame(), tts)

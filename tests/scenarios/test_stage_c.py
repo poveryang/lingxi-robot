@@ -100,7 +100,7 @@ class TestCompoundTasks:
 
     def test_all_matching_direct(self, dm):
         turn = dm.handle("把所有东西都放进左边盒子", _snapshot())
-        assert len(turn.goals) == 3
+        assert len(turn.goals) == 4  # 含玻璃杯
         assert all(g.target_id == "left_bin_01" for g in turn.goals)
 
     def test_pick_one_after_compound(self, dm):
@@ -122,6 +122,7 @@ class TestContextualReference:
         pos.update({bid: np.array([x, y, 0.0]) for bid, (x, y) in BIN_LAYOUT.items()})
         pos["red_cube_01"] = pos["left_bin_01"] + np.array([0, 0, 0.03])
         pos["blue_cube_01"] = pos["right_bin_01"] + np.array([0, 0, 0.03])
+        pos["cup_01"] = pos["right_bin_01"] + np.array([0.03, 0, 0.03])
         return build_snapshot(pos)
 
     def test_last_object_on_table(self, dm):
@@ -178,8 +179,13 @@ class TestClarifyWithFollowupTask:
         ids = [(g.object_id, g.target_id) for g in turn2.goals]
         assert ("red_cube_01", "left_bin_01") in ids
         assert ("red_cylinder_01", "left_bin_01") in ids
+        # 桌面新增玻璃杯后，"剩下的"= 蓝方块+杯子 → 正确行为是先交付红色、再询问
+        if dm.state == DialogueState.WAITING_CLARIFICATION:
+            turn3 = dm.handle("都放过去", snap)
+            ids += [(g.object_id, g.target_id) for g in turn3.goals]
         assert ("blue_cube_01", "right_bin_01") in ids
-        assert len(ids) == 3
+        assert ("cup_01", "right_bin_01") in ids
+        assert len(ids) == 4
 
 
 class TestStandingLanguage:
@@ -241,3 +247,70 @@ class TestStandingLanguage:
         dm.handle("把流水线上的红色零件都挑到废料盒里", self._conveyor_snapshot())
         turn = dm.handle("停止分拣", self._conveyor_snapshot())
         assert turn.control == "cancel", "监控中'停止'应终止常驻任务而非暂停"
+
+
+class TestRephraseAfterRejection:
+    """用户实测流（2026-07-18）：叠杯被拒 →"那就放旁边吧"应成为新任务而非 modify。"""
+
+    def test_rephrase_becomes_new_task_when_idle(self, dm):
+        snap = _snapshot()
+        dm.robot_busy = False
+        dm.handle("把蓝色的方块放到杯子上面", snap)
+        # 模拟 UI 层：规划拒绝话术替换了"好的我将…"并回写历史
+        dm.amend_last_reply("绿色玻璃杯是易碎品，承受不了别的物体，"
+                            "我可以把蓝色方块放到它旁边，你说'放旁边'就行")
+        turn = dm.handle("那就放旁边吧", snap)
+        assert turn.goals, f"空闲时改述应产出新任务，实际 control={turn.control}"
+        g = turn.goals[0]
+        assert g.action.value == "place_next_to"
+        assert g.object_id == "blue_cube_01" and g.target_id == "cup_01"
+
+
+class TestTakeOutLanguage:
+    """用户实测原话（曾两次解析失败）："把左边盒子里的红色圆柱拿出来放到桌上"。"""
+
+    def test_take_out_parsed(self, dm):
+        pos = {oid: np.array([x, y, CUBE_HALF]) for oid, (x, y) in OBJECT_LAYOUT.items()}
+        pos.update({bid: np.array([x, y, 0.0]) for bid, (x, y) in BIN_LAYOUT.items()})
+        pos["red_cylinder_01"] = pos["left_bin_01"] + np.array([0, 0, 0.03])
+        snap = build_snapshot(pos)
+        turn = dm.handle("把左边盒子里面的红色圆柱拿出来，放到桌上", snap)
+        assert len(turn.goals) == 1
+        g = turn.goals[0]
+        assert g.action.value == "place_on_table"
+        assert g.object_id == "red_cylinder_01"
+
+
+class TestTeachAttributes:
+    """属性系统语言层（llm 实测）：教属性 → 记住 → 立即影响后续规划。"""
+
+    def _desk_snapshot(self):
+        from lingxi.simulation.desk_scene import BIN_LAYOUT, CUBE_HALF, OBJECT_LAYOUT
+        pos = {o: np.array([x, y, CUBE_HALF]) for o, (x, y) in OBJECT_LAYOUT.items()}
+        pos.update({b: np.array([x, y, 0.0]) for b, (x, y) in BIN_LAYOUT.items()})
+        return build_snapshot(pos)
+
+    def test_teach_fragile_from_utterance(self):
+        from lingxi.dialogue.manager import DialogueManager
+        from lingxi.scene.catalog import clear_taught_attributes, physical_attributes
+        from lingxi.scene.registry import SCENES
+        try:
+            dm = DialogueManager(scene=SCENES["desk"])
+            turn = dm.handle("蓝色方块里面装了鸡蛋，很脆弱", self._desk_snapshot())
+            assert "记住" in turn.reply and "轻拿轻放" in turn.reply
+            assert physical_attributes("blue_cube_01").get("fragile") is True
+            assert not turn.goals   # 教属性不是任务，不能触发机械臂动作
+        finally:
+            clear_taught_attributes()
+
+    def test_stack_on_cup_rejected_via_dialogue(self):
+        """"把红方块叠到杯子上"：预置易碎属性直接拒绝并给替代建议（无需先教）。"""
+        from lingxi.agent.planner import PlanError, make_plan
+        from lingxi.dialogue.manager import DialogueManager, TaskGoal
+        from lingxi.scene.registry import SCENES
+        dm = DialogueManager(scene=SCENES["desk"])
+        turn = dm.handle("把红色方块叠到绿色杯子上面", self._desk_snapshot())
+        assert turn.goals, "应解析出 place_on 目标"
+        g = turn.goals[0]
+        with pytest.raises(PlanError, match="易碎"):
+            make_plan(g, self._desk_snapshot())

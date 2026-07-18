@@ -31,7 +31,7 @@ class FakeParser:
         self.calls: list[tuple[str, str | None]] = []
 
     def parse(self, user_text, snapshot, awaiting_clarification=None, history=None,
-              scene_desc=None, standing_rules=None):
+              scene_desc=None, standing_rules=None, robot_busy=None):
         self.calls.append((user_text, awaiting_clarification))
         if not self._intents:
             raise AssertionError(f"FakeParser 耗尽，仍收到: {user_text!r}")
@@ -109,7 +109,7 @@ def test_all_matching_expands():
     )
     dm = DialogueManager(parser=FakeParser([intent]))
     turn = dm.handle("把所有东西都放进左边盒子", snap)
-    assert len(turn.goals) == 3
+    assert len(turn.goals) == 4  # 含新增玻璃杯
     assert all(g.target_id == "left_bin_01" for g in turn.goals)
 
 
@@ -160,7 +160,8 @@ def test_clarify_select_all_with_extra_task():
         intent=IntentType.CLARIFY_ANSWER, select_all=True,
         tasks=[TaskSpec(action=ActionType.PLACE_IN,
                         object_query=ObjectQuery(on_table=True),
-                        target_query=TargetQuery(position_hint="right"))],
+                        target_query=TargetQuery(position_hint="right"),
+                        all_matching=True)],   # "剩下的"多于一个（蓝方块+杯子）
     )
     dm = DialogueManager(parser=FakeParser([compound, answer]))
     turn1 = dm.handle("把红色的东西放进左边盒子", snap)
@@ -170,9 +171,10 @@ def test_clarify_select_all_with_extra_task():
     ids = [(g.object_id, g.target_id) for g in turn2.goals]
     assert ("red_cube_01", "left_bin_01") in ids
     assert ("red_cylinder_01", "left_bin_01") in ids
-    # "剩下的"排除已认领的两个红色 → 唯一命中蓝方块
+    # "剩下的"排除已认领的两个红色 → 蓝方块 + 玻璃杯
     assert ("blue_cube_01", "right_bin_01") in ids
-    assert len(ids) == 3
+    assert ("cup_01", "right_bin_01") in ids
+    assert len(ids) == 4
 
 
 def test_invalid_json_never_cached(tmp_path):

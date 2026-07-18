@@ -52,24 +52,46 @@ def make_plan(goal: TaskGoal, snapshot: list[dict]) -> Plan:
 
     steps: list[PlanStep] = []
     pickup_xy = tuple(obj["state"]["position"][:2])
+    attrs = obj["attributes"]
+    gentle = bool(attrs.get("fragile"))   # 易碎 → 轻放模式（技能层降速/低位释放）
 
     if goal.action.value == "pick":
         steps.append(PlanStep("pick", {"object_id": goal.object_id}))
         explanation = f"我将抓取{describe(goal.object_id)}"
+    elif goal.action.value == "place_on_table":
+        if obj["state"].get("inside") is None and not obj["state"].get("grasped"):
+            raise PlanAlreadySatisfied(f"{describe(goal.object_id)} 已经在桌面上了")
+        steps.append(PlanStep("pick", {"object_id": goal.object_id}))
+        steps.append(PlanStep("place_on_table", {"object_id": goal.object_id,
+                                                 "gentle": gentle}))
+        steps.append(PlanStep("verify", {"condition": "object_on_table",
+                                         "object_id": goal.object_id}))
+        explanation = (f"我将把{describe(goal.object_id)}拿出来放回桌面"
+                       + ("。它是易碎品，我会轻拿轻放" if gentle else ""))
     elif goal.action.value in ("place_on", "place_next_to"):
         ref = _find(snapshot, goal.target_id or "")
         if ref is None:
             raise PlanError("参照物体不存在")
         if ref["id"] == goal.object_id:
             raise PlanError("目标和参照物是同一个物体")
-        if goal.action.value == "place_on" and "stackable" not in ref["affordances"]:
-            raise PlanError(f"{describe(ref['id'])}不支持叠放")
+        if goal.action.value == "place_on":
+            # 属性冲突规则（确定性）：拒绝时说明原因并给替代方案
+            if ref["attributes"].get("fragile"):
+                raise PlanError(f"{describe(ref['id'])}是易碎品，承受不了别的物体，"
+                                f"我可以把{describe(goal.object_id)}放到它旁边，"
+                                f"你说'放旁边'就行")
+            if attrs.get("weight") == "heavy":
+                raise PlanError(f"{describe(goal.object_id)}比较重，压在"
+                                f"{describe(ref['id'])}上不安全，放进盒子或放旁边更稳妥")
+            if "stackable" not in ref["affordances"]:
+                raise PlanError(f"{describe(ref['id'])}不支持叠放")
         skill = goal.action.value
         cond = "object_on_target" if skill == "place_on" else "object_next_to_target"
         rel = "上面" if skill == "place_on" else "旁边"
         steps.append(PlanStep("pick", {"object_id": goal.object_id}))
         steps.append(PlanStep(skill, {"object_id": goal.object_id,
-                                      "target_id": goal.target_id}))
+                                      "target_id": goal.target_id,
+                                      "gentle": gentle}))
         steps.append(PlanStep("verify", {"condition": cond,
                                          "object_id": goal.object_id,
                                          "target_id": goal.target_id}))
@@ -83,11 +105,13 @@ def make_plan(goal: TaskGoal, snapshot: list[dict]) -> Plan:
                 f"{describe(goal.object_id)} 已经在{describe(goal.target_id)}里了")
         steps.append(PlanStep("pick", {"object_id": goal.object_id}))
         steps.append(PlanStep("place_in", {"object_id": goal.object_id,
-                                           "target_id": goal.target_id}))
+                                           "target_id": goal.target_id,
+                                           "gentle": gentle}))
         steps.append(PlanStep("verify", {"condition": "object_inside_target",
                                          "object_id": goal.object_id,
                                          "target_id": goal.target_id}))
-        explanation = f"我将抓取{describe(goal.object_id)}，并把它放入{describe(goal.target_id)}"
+        explanation = (f"我将抓取{describe(goal.object_id)}，并把它放入{describe(goal.target_id)}"
+                       + ("。它是易碎品，我会轻拿轻放" if gentle else ""))
     else:
         raise PlanError(f"不支持的动作 {goal.action}")
 

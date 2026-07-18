@@ -79,8 +79,12 @@ class RobotSession:
         return self.base_env.agent.robot.get_qpos()[0, :n_arm].cpu().numpy()
 
     # ---------------- 运动原语（全部可步进） ----------------
-    def move_to_pose(self, pose: sapien.Pose, refine_steps: int = 0) -> bool:
-        """规划并逐步执行到目标 TCP 位姿。返回是否规划成功。"""
+    def move_to_pose(self, pose: sapien.Pose, refine_steps: int = 0,
+                     slow: int = 1) -> bool:
+        """规划并逐步执行到目标 TCP 位姿。返回是否规划成功。
+
+        slow>1：每个轨迹点保持 slow 个仿真步——轻放模式（易碎品）用它把
+        下放段真实减速，观感与物理都更稳。"""
         result = self.planner.move_to_pose_with_screw(pose, dry_run=True)
         if result == -1:
             result = self.planner.move_to_pose_with_RRTConnect(pose, dry_run=True)
@@ -89,7 +93,8 @@ class RobotSession:
         n = result["position"].shape[0]
         for i in range(n + refine_steps):
             qpos = result["position"][min(i, n - 1)]
-            self._step(np.hstack([qpos, self.gripper_state]))
+            for _ in range(max(1, slow)):
+                self._step(np.hstack([qpos, self.gripper_state]))
         return True
 
     def set_gripper(self, state: int, t: int = 8):

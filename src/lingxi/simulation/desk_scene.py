@@ -26,6 +26,8 @@ from mani_skill.utils.structs.pose import Pose
 CUBE_HALF = 0.02
 CYL_RADIUS = 0.02
 CYL_HALF_LEN = 0.03
+CUP_RADIUS = 0.024       # 玻璃杯（立置圆柱体，属性系统演示对象）
+CUP_HALF_LEN = 0.035
 BIN_INNER_HALF = 0.065   # 容器内腔半宽
 BIN_WALL_HALF_T = 0.005  # 壁厚的一半
 BIN_FLOOR_HALF_H = 0.005
@@ -36,6 +38,7 @@ OBJECT_LAYOUT = {
     "red_cube_01": (0.00, -0.10),
     "red_cylinder_01": (0.06, 0.00),
     "blue_cube_01": (-0.06, 0.10),
+    "cup_01": (0.13, 0.10),
 }
 BIN_LAYOUT = {
     "left_bin_01": (-0.02, -0.28),
@@ -50,6 +53,7 @@ COLOR_RGBA = {
     "blue": [0.1, 0.2, 1.0, 1.0],
     "gray": [0.5, 0.5, 0.55, 1.0],
     "yellow": [0.95, 0.8, 0.1, 1.0],
+    "green": [0.1, 0.75, 0.25, 1.0],
 }
 
 
@@ -106,6 +110,12 @@ class DeskCollaborationEnv(BaseEnv):
             name="blue_cube_01",
             initial_pose=sapien.Pose(p=[*OBJECT_LAYOUT["blue_cube_01"], CUBE_HALF]),
         )
+        self.objects["cup_01"] = actors.build_cylinder(
+            self.scene, radius=CUP_RADIUS, half_length=CUP_HALF_LEN,
+            color=COLOR_RGBA["green"], name="cup_01",
+            initial_pose=sapien.Pose(
+                p=[*OBJECT_LAYOUT["cup_01"], CUP_HALF_LEN], q=standing_q),
+        )
         for bin_id, (bx, by) in BIN_LAYOUT.items():
             self.objects[bin_id] = self._build_bin(
                 bin_id, COLOR_RGBA[OBJECT_META[bin_id]["color"]], (bx, by))
@@ -142,6 +152,9 @@ class DeskCollaborationEnv(BaseEnv):
                     xyz[:, :2] += (torch.rand((b, 2)) * 2 - 1) * self.spawn_noise
                 if obj_id == "red_cylinder_01":
                     xyz[:, 2] = CYL_HALF_LEN
+                    q = torch.tensor([[0.7071068, 0, 0.7071068, 0]]).repeat(b, 1)
+                elif obj_id == "cup_01":
+                    xyz[:, 2] = CUP_HALF_LEN
                     q = torch.tensor([[0.7071068, 0, 0.7071068, 0]]).repeat(b, 1)
                 else:
                     xyz[:, 2] = CUBE_HALF

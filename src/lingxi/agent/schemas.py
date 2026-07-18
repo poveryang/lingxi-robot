@@ -16,6 +16,7 @@ class IntentType(str, Enum):
     TASK = "task"                      # 新任务：抓取/放置类
     CLARIFY_ANSWER = "clarify_answer"  # 对澄清问题的回答
     CONTROL = "control"                # 暂停/继续/取消/修改
+    TEACH = "teach"                    # 教属性（"蓝色方块里是鸡蛋，很脆弱"）
     CHITCHAT = "chitchat"              # 问候、闲聊、询问能力
     UNSUPPORTED = "unsupported"        # 超出能力范围的请求
 
@@ -25,11 +26,12 @@ class ActionType(str, Enum):
     PLACE_IN = "place_in"              # 抓起并放入容器
     PLACE_ON = "place_on"              # 抓起并叠放到另一个物体上
     PLACE_NEXT_TO = "place_next_to"    # 抓起并放到某物体旁边
+    PLACE_ON_TABLE = "place_on_table"  # 抓起并放回桌面（"从盒子里拿出来放桌上"）
 
 
 class ObjectQuery(BaseModel):
     """对可抓取物体的描述条件（全部可选，程序按交集匹配）。"""
-    color: Optional[Literal["red", "blue", "gray", "yellow"]] = None
+    color: Optional[Literal["red", "blue", "gray", "yellow", "green"]] = None
     shape: Optional[Literal["cube", "cylinder"]] = None
     object_id: Optional[str] = None  # 用户明确指名时（如"红色方块"唯一解析后追问）
     # 状态条件："桌上剩下的/最后一个"→ on_table=true；"盒子里的"→ on_table=false
@@ -63,6 +65,14 @@ class TaskSpec(BaseModel):
     standing: bool = False
 
 
+class TaughtAttributes(BaseModel):
+    """对话中教给机器人的物理属性（全部可选）。"""
+    fragile: Optional[bool] = None
+    weight: Optional[Literal["light", "heavy"]] = None
+    material: Optional[Literal["glass", "ceramic", "metal", "wood", "plastic"]] = None
+    stackable: Optional[bool] = None
+
+
 class UserIntent(BaseModel):
     """LLM 意图解析的输出 Schema。"""
     intent: IntentType
@@ -74,6 +84,8 @@ class UserIntent(BaseModel):
     reference_query: Optional[ObjectQuery] = None
     select_all: bool = False
     control: Optional[ControlType] = None
+    # intent=teach 时：object_query 指明对象，taught 给出属性补丁（None 键忽略）
+    taught: Optional[TaughtAttributes] = None
     reply_text: str = Field(default="", description="给用户的自然语言答复（chitchat/unsupported 时必填）")
 
 

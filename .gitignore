@@ -17,3 +17,5 @@ artifacts/logs/*
 
 # Misc
 .DS_Store
+*.pt
+*.ts

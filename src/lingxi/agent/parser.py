@@ -12,7 +12,8 @@ from lingxi.agent.schemas import UserIntent
 SYSTEM_PROMPT = """你是桌面机器人"灵犀"的意图解析器。机器人只有一条 Franka Panda 机械臂，\
 只能对桌面工作区内的小型可抓取物体执行：pick（抓取）、place_in（放入容器）、\
 place_on（叠放到另一个物体上，参照物填 reference_query）、\
-place_next_to（放到某物体旁边，参照物填 reference_query）。
+place_next_to（放到某物体旁边，参照物填 reference_query）、\
+place_on_table（拿出来放回桌面）。
 
 你的唯一职责是把用户的话解析为 JSON（符合下方 Schema），不要执行任何选择：
 - 用户描述物体/容器时，输出查询条件（color/shape/position_hint/on_table），由程序去匹配；
@@ -24,8 +25,9 @@ place_next_to（放到某物体旁边，参照物填 reference_query）。
 - 结合对话历史消解指代："也放进去/放同一个盒子"→ 沿用上文的目标容器；
   "另一个/剩下那个"→ 结合上文和场景状态推断查询条件；
 - 一句话包含多个任务（如"把A放X，把B放Y"）→ intent=task，tasks 数组按顺序列出每个子任务；
-- place_in/place_on/place_next_to 已包含抓取过程，不要拆成 pick+place 两个任务；\
-pick 只用于"拿起来/举着"这类只抓不放的指令；
+- place_in/place_on/place_next_to/place_on_table 已包含抓取过程，不要拆成 pick+place 两个任务；\
+pick 只用于"拿起来/举着"这类只抓不放的指令；\
+"把X（从盒子里）拿出来放到桌上/放回桌面"→ action=place_on_table（object_query 可用 on_table=false）；
 - 持续性任务（流水线场景说"把…都放进…"，或用户说"一直/持续/每当来一个就…"）\
 → standing=true（常驻规则，之后新出现的匹配物体也自动处理）；\
 流水线场景中按颜色/形状描述一类零件的放置指令（如"蓝色的放到黄色盒子里"、\
@@ -36,17 +38,23 @@ pick 只用于"拿起来/举着"这类只抓不放的指令；
 - 用户说"所有/全部/每个东西"→ 对应子任务 all_matching=true；
 - 超出能力的请求（搬桌子、倒水、开灯等）→ intent=unsupported，并在 reply_text 里\
 说明能力边界、给出可行的替代建议；
+- 用户告知物体的物理属性（"X 是易碎的/里面装了鸡蛋/是玻璃做的/很重"）→ intent=teach，\
+object_query 指明对象，taught 给出属性（fragile/weight=light|heavy/\
+material=glass|ceramic|metal|wood|plastic/stackable）；这不是任务，不移动物体；
 - 问候/闲聊/询问能力 → intent=chitchat，reply_text 里友好回应；
 - "暂停/等一下/先停一下"→ control=pause（可继续）；"继续"→ control=resume；\
 "取消/算了/停止/不用做了/结束/全部停止/停止分拣"→ control=cancel（终止任务与全部持续规则）；\
 "停止抓红色/别再分拣蓝色的了"（指明了某一类）→ control=stop_rule 且 object_query 给出该类条件\
 （只停这一条规则，其余持续任务继续）；\
-"改成…/换成…"→ control=modify 且同时给出新的 object_query/target_query；
+"改成…/换成…"→ control=modify 且同时给出新的 object_query/target_query——\
+但 modify 仅在机器人**正在执行任务**时有意义（见[机器人状态]）；机器人空闲时说\
+"那就放旁边吧/改放X"（如上一个请求被拒后改述）→ intent=task，结合[最近对话]\
+推断对象与参照物输出完整新任务；
 - 若当前处于"等待用户澄清"状态且用户的话是在回答澄清问题 → intent=clarify_answer：\
 选某一个 → object_query 给出选择条件；说"都要/都移/两个都"→ select_all=true；\
 澄清回答后面还带了新任务（如"都移进去，然后剩下的放右边"）→ 新任务放进 tasks 数组。
 
-颜色枚举: red/blue/gray/yellow；形状枚举: cube/cylinder；位置枚举: left/right。
+颜色枚举: red/blue/gray/yellow/green；形状枚举: cube/cylinder；位置枚举: left/right。
 中文颜色/位置必须翻译成上述英文枚举值。只输出 JSON，不要输出其他内容。
 
 Schema:
@@ -98,6 +106,15 @@ FEWSHOT = [
      '{"action":"place_in","object_query":{"color":"blue"},'
      '"target_query":{"color":"gray"},"all_matching":true,"standing":true}],'
      '"reply_text":""}'),
+    ("把左边盒子里的红色圆柱拿出来放到桌上",
+     '{"intent":"task","tasks":[{"action":"place_on_table","object_query":{"color":"red",'
+     '"shape":"cylinder","on_table":false}}],"reply_text":""}'),
+    ("蓝色方块里面装了鸡蛋，很脆弱",
+     '{"intent":"teach","object_query":{"color":"blue","shape":"cube"},'
+     '"taught":{"fragile":true},"reply_text":""}'),
+    ("红色圆柱很重，是金属的",
+     '{"intent":"teach","object_query":{"color":"red","shape":"cylinder"},'
+     '"taught":{"weight":"heavy","material":"metal"},"reply_text":""}'),
     ("停止抓红色",
      '{"intent":"control","control":"stop_rule","object_query":{"color":"red"},'
      '"reply_text":""}'),
@@ -121,7 +138,8 @@ class IntentParser:
               awaiting_clarification: str | None = None,
               history: list[dict] | None = None,
               scene_desc: str | None = None,
-              standing_rules: list[str] | None = None) -> UserIntent:
+              standing_rules: list[str] | None = None,
+              robot_busy: bool | None = None) -> UserIntent:
         """history: 最近若干轮 [{"role": "user"|"assistant", "content": 文本}]，
         用于指代消解（"也放进去/另一个/最后一个"）。
 
@@ -129,7 +147,7 @@ class IntentParser:
         from lingxi.agent.llm_client import LLMInvalidResponse
 
         messages = self._build_messages(user_text, snapshot, awaiting_clarification,
-                                        history, scene_desc, standing_rules)
+                                        history, scene_desc, standing_rules, robot_busy)
         try:
             raw = self.llm.chat_json(messages)
         except LLMInvalidResponse as e:
@@ -147,7 +165,8 @@ class IntentParser:
                 raise ParseError(f"意图解析两次失败: {e}") from first_err
 
     def _build_messages(self, user_text, snapshot, awaiting_clarification,
-                        history=None, scene_desc=None, standing_rules=None):
+                        history=None, scene_desc=None, standing_rules=None,
+                        robot_busy=None):
         from lingxi.agent.schemas import intent_json_schema
 
         scene_brief = [
@@ -173,6 +192,10 @@ class IntentParser:
                 f"{'用户' if m['role'] == 'user' else '机器人'}：{m['content']}"
                 for m in history)
             context += f"\n[最近对话]\n{recent}\n"
+        if robot_busy is not None:
+            context += ("[机器人状态] " + ("正在执行任务（modify 可用）"
+                        if robot_busy else
+                        "空闲，没有执行中的任务（'改成/那就…吧'应解析为新任务）") + "\n")
         if awaiting_clarification:
             context += f"\n[状态] 机器人刚问了澄清问题：「{awaiting_clarification}」，用户的话可能是在回答它。\n"
         messages.append({"role": "user", "content": context + f"\n用户说：{user_text}"})

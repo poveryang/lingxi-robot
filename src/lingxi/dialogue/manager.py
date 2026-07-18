@@ -100,6 +100,7 @@ class DialogueManager:
         # 当前生效的常驻规则描述（UI 每轮喂入）：注入解析上下文，
         # "交换/调整规则去向"这类指令必须知道现有规则才有语义
         self.standing_desc: list[str] = []
+        self.robot_busy: bool = False   # UI 每轮喂入：是否有执行中任务（modify 门限）
         from collections import deque
         self.history = deque(maxlen=self.HISTORY_TURNS)
 
@@ -124,6 +125,12 @@ class DialogueManager:
             )
         return turn
 
+    def amend_last_reply(self, final_text: str):
+        """UI 层改写了最终回复（如规划拒绝替换了"好的我将…"）时，同步进对话历史——
+        否则 LLM 看不到拒绝理由和替代建议，后续"那就放旁边吧"无从消解。"""
+        if self.history and self.history[-1]["role"] == "assistant":
+            self.history[-1]["content"] = final_text
+
     def _handle(self, user_text: str, snapshot: list[dict]) -> DialogueTurn:
         from lingxi.agent.llm_client import LLMCacheMiss
         from lingxi.agent.parser import ParseError
@@ -134,7 +141,8 @@ class DialogueManager:
             intent = self.parser.parse(user_text, snapshot, awaiting_clarification=awaiting,
                                        history=list(self.history),
                                        scene_desc=self.scene.description if self.scene else None,
-                                       standing_rules=self.standing_desc or None)
+                                       standing_rules=self.standing_desc or None,
+                                       robot_busy=self.robot_busy)
         except ParseError as e:
             if self.logger:
                 self.logger.log("dialogue", "parse_error", user_text=user_text, error=str(e))
@@ -147,6 +155,8 @@ class DialogueManager:
 
         if intent.intent == IntentType.CONTROL and intent.control:
             return self._handle_control(intent, snapshot)
+        if intent.intent == IntentType.TEACH and intent.taught:
+            return self._handle_teach(intent, snapshot)
         if intent.intent in (IntentType.CHITCHAT, IntentType.UNSUPPORTED):
             return DialogueTurn(reply=intent.reply_text or "好的。", state=self.state)
         if intent.intent == IntentType.CLARIFY_ANSWER and self._queue:
@@ -210,7 +220,39 @@ class DialogueManager:
             )
         return intent
 
-    _COLOR_CN = {"red": "红色", "blue": "蓝色", "gray": "灰色", "yellow": "黄色"}
+    _COLOR_CN = {"red": "红色", "blue": "蓝色", "gray": "灰色", "yellow": "黄色",
+                 "green": "绿色"}
+    _MATERIAL_CN = {"glass": "玻璃", "ceramic": "陶瓷", "metal": "金属",
+                    "wood": "木质", "plastic": "塑料"}
+
+    def _handle_teach(self, intent, snapshot: list[dict]) -> DialogueTurn:
+        """教属性：解析对象 → 写入运行时覆盖层 → 复述记住了什么（可播报）。"""
+        from lingxi.scene.catalog import teach_attributes
+
+        if intent.object_query is None:
+            return DialogueTurn(reply="你说的是哪个物体？", state=self.state)
+        res = resolve_object(intent.object_query, snapshot, prefer_grasped=True)
+        if res.status != ResolutionStatus.RESOLVED:
+            return DialogueTurn(reply="你说的是哪个物体？可以说颜色和形状。",
+                                state=self.state)
+        merged = teach_attributes(res.matched_id, intent.taught.model_dump())
+        notes = []
+        if merged.get("material"):
+            notes.append(f"{self._MATERIAL_CN.get(merged['material'], '')}材质")
+        if merged.get("fragile"):
+            notes.append("易碎")
+        if merged.get("weight") == "heavy":
+            notes.append("比较重")
+        consequences = []
+        if merged.get("fragile"):
+            consequences.append("我会轻拿轻放，也不会往它上面叠东西")
+        if merged.get("weight") == "heavy":
+            consequences.append("我不会把它叠到别的物体上")
+        reply = (f"记住了，{describe(res.matched_id)}是{('、'.join(notes) or '特殊物品')}。"
+                 + ("；".join(consequences) + "。" if consequences else ""))
+        if self.logger:
+            self.logger.log("dialogue", "teach", object=res.matched_id, attrs=merged)
+        return DialogueTurn(reply=reply, state=self.state)
 
     def _start_standing(self, tasks: list, snapshot: list[dict]) -> DialogueTurn:
         """常驻指令：解析目标容器后产出 StandingRule 列表（一句话可含多条，
@@ -370,6 +412,8 @@ class DialogueManager:
                     d = f"把{describe(g.object_id)}放到{describe(g.target_id)}上面"
                 elif g.action == ActionType.PLACE_NEXT_TO:
                     d = f"把{describe(g.object_id)}放到{describe(g.target_id)}旁边"
+                elif g.action == ActionType.PLACE_ON_TABLE:
+                    d = f"把{describe(g.object_id)}拿出来放回桌面"
                 elif g.target_id:
                     d = f"把{describe(g.object_id)}放入{describe(g.target_id)}"
                 else:

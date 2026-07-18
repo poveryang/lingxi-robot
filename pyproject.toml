@@ -17,6 +17,11 @@ dependencies = [
     "numpy<2",
     "faster-whisper>=1.2.1",
     "edge-tts>=7.2.8",
+    "ultralytics>=8.4.99",
+    # 显式声明以使 tool.uv.sources 的 cu126 钉源生效（对间接依赖不生效）
+    "torchvision>=0.23",
+    "openai-clip>=1.0.1",
+    "setuptools<81",
 ]
 
 [dependency-groups]
@@ -25,9 +30,10 @@ dev = [
     "ruff>=0.8",
 ]
 
-# 服务器驱动 535 (CUDA 12.2)：torch 必须用 cu126 构建（cu13x 需要 580+ 驱动）
+# 服务器驱动 535 (CUDA 12.2)：torch/torchvision 必须用 cu126 构建（cu13x 需要 580+ 驱动）
 [tool.uv.sources]
 torch = { index = "pytorch-cu126" }
+torchvision = { index = "pytorch-cu126" }
 
 [[tool.uv.index]]
 name = "pytorch-cu126"

@@ -107,3 +107,45 @@ class TestGraspedObject:
         with pytest.raises(PlanError, match="夹爪中"):
             make_plan(TaskGoal(ActionType.PICK, "blue_cube_01"),
                       _snapshot(grasped_id="blue_cube_01"))
+
+
+class TestAttributeRules:
+    """属性驱动的确定性冲突规则（2026-07-18 属性系统）。"""
+
+    def test_place_on_fragile_rejected_with_alternative(self):
+        goal = TaskGoal(ActionType.PLACE_ON, "red_cube_01", "cup_01")
+        with pytest.raises(PlanError, match="易碎"):
+            make_plan(goal, _snapshot())
+
+    def test_heavy_object_place_on_rejected(self):
+        goal = TaskGoal(ActionType.PLACE_ON, "red_cylinder_01", "red_cube_01")
+        with pytest.raises(PlanError, match="重"):
+            make_plan(goal, _snapshot())
+
+    def test_fragile_place_in_gets_gentle(self):
+        plan = make_plan(TaskGoal(ActionType.PLACE_IN, "cup_01", "left_bin_01"),
+                         _snapshot())
+        assert plan.steps[1].args["gentle"] is True
+        assert "轻拿轻放" in plan.explanation
+
+    def test_taught_fragile_takes_effect(self):
+        """对话教的属性立即影响规划（蓝方块教成易碎后拒绝叠放）。"""
+        from lingxi.scene.catalog import clear_taught_attributes, teach_attributes
+        try:
+            teach_attributes("blue_cube_01", {"fragile": True})
+            with pytest.raises(PlanError, match="易碎"):
+                make_plan(TaskGoal(ActionType.PLACE_ON, "red_cube_01", "blue_cube_01"),
+                          _snapshot())
+            plan = make_plan(TaskGoal(ActionType.PLACE_IN, "blue_cube_01", "left_bin_01"),
+                             _snapshot())
+            assert plan.steps[1].args["gentle"] is True
+        finally:
+            clear_taught_attributes()
+
+    def test_material_glass_implies_fragile(self):
+        from lingxi.scene.catalog import clear_taught_attributes, teach_attributes
+        try:
+            merged = teach_attributes("red_cube_01", {"material": "glass"})
+            assert merged["fragile"] is True
+        finally:
+            clear_taught_attributes()

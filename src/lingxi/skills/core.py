@@ -23,6 +23,7 @@ from lingxi.skills.base import SkillCancelled, SkillErrorCode, SkillResult
 LIFT_Z = 0.25       # 抓取后提升的绝对高度
 CARRY_Z = 0.20      # 携带物体移动的高度
 RELEASE_Z = 0.10    # 释放高度（壁沿 0.05 + 余量）
+GENTLE_RELEASE_Z = 0.075   # 轻放释放高度（易碎品：贴近壁沿释放，落差减半）
 FINGER_LENGTH = 0.025
 
 
@@ -156,7 +157,8 @@ def _free_spot_in_bin(session, object_id: str, target_id: str, bin_pos) -> tuple
 
 
 @_guard
-def place_in(session, object_id: str, target_id: str) -> SkillResult:
+def place_in(session, object_id: str, target_id: str,
+             gentle: bool = False) -> SkillResult:
     # ---- PRE_CHECK ----
     if target_id not in CONTAINER_IDS:
         return _fail("place_in", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
@@ -181,15 +183,16 @@ def place_in(session, object_id: str, target_id: str) -> SkillResult:
         return _fail("place_in", "move_over", SkillErrorCode.OBJECT_DROPPED,
                      f"{object_id} 在移动过程中掉落")
 
-    # ---- DESCEND + RELEASE ----
-    release_pose = sapien.Pose([rx, ry, RELEASE_Z], tcp_q)
-    if not session.move_to_pose(release_pose):
+    # ---- DESCEND + RELEASE ----（轻放：3 倍慢速下放 + 更低释放高度 + 延长稳定）
+    release_z = GENTLE_RELEASE_Z if gentle else RELEASE_Z
+    release_pose = sapien.Pose([rx, ry, release_z], tcp_q)
+    if not session.move_to_pose(release_pose, slow=3 if gentle else 1):
         return _fail("place_in", "descend", SkillErrorCode.PLAN_FAILED, "下降段规划失败")
     session.open_gripper()
 
     # ---- RETREAT + SETTLE ----
     session.move_to_pose(over_pose)
-    session.settle(15)
+    session.settle(30 if gentle else 15)
 
     # ---- POST_CHECK：真值几何判定 ----
     if session.world.containment(object_id) != target_id:
@@ -200,7 +203,8 @@ def place_in(session, object_id: str, target_id: str) -> SkillResult:
 
 
 @_guard
-def place_on(session, object_id: str, target_id: str) -> SkillResult:
+def place_on(session, object_id: str, target_id: str,
+             gentle: bool = False) -> SkillResult:
     """把夹持中的物体叠放到另一个可叠放物体上。"""
     from lingxi.scene.world_model import half_height
     from lingxi.simulation.desk_scene import OBJECT_META
@@ -229,11 +233,11 @@ def place_on(session, object_id: str, target_id: str) -> SkillResult:
 
     release_z = tgt_p[2] + half_height(target_id) + half_height(object_id) + 0.012
     release_pose = sapien.Pose([tgt_p[0], tgt_p[1], release_z], tcp_q)
-    if not session.move_to_pose(release_pose):
+    if not session.move_to_pose(release_pose, slow=3 if gentle else 1):
         return _fail("place_on", "descend", SkillErrorCode.PLAN_FAILED, "下降段规划失败")
     session.open_gripper()
     session.move_to_pose(over_pose)
-    session.settle(15)
+    session.settle(30 if gentle else 15)
 
     if not session.world.is_object_on(object_id, target_id):
         return _fail("place_on", "post_check", SkillErrorCode.VERIFY_FAILED,
@@ -248,7 +252,8 @@ _WORKSPACE = dict(x=(-0.12, 0.12), y=(-0.20, 0.20))  # 避开 ±0.28 的两个�
 
 
 @_guard
-def place_next_to(session, object_id: str, target_id: str) -> SkillResult:
+def place_next_to(session, object_id: str, target_id: str,
+                  gentle: bool = False) -> SkillResult:
     """把夹持中的物体放到参照物体旁边的空位上。"""
     from lingxi.scene.world_model import CONTAINER_IDS, half_height
 
@@ -289,11 +294,11 @@ def place_next_to(session, object_id: str, target_id: str) -> SkillResult:
                      f"{object_id} 在移动过程中掉落")
 
     release_pose = sapien.Pose([spot[0], spot[1], half_height(object_id) + 0.015], tcp_q)
-    if not session.move_to_pose(release_pose):
+    if not session.move_to_pose(release_pose, slow=3 if gentle else 1):
         return _fail("place_next_to", "descend", SkillErrorCode.PLAN_FAILED, "下降段规划失败")
     session.open_gripper()
     session.move_to_pose(over_pose)
-    session.settle(15)
+    session.settle(30 if gentle else 15)
 
     if not session.world.is_object_next_to(object_id, target_id):
         return _fail("place_next_to", "post_check", SkillErrorCode.VERIFY_FAILED,
@@ -314,6 +319,10 @@ def verify(session, condition: str, object_id: Optional[str] = None,
     elif condition == "object_on_target":
         ok = session.world.is_object_on(object_id, target_id)
         msg = f"{object_id} {'已叠放在' if ok else '不在'} {target_id} 上"
+    elif condition == "object_on_table":
+        ok = (session.world.containment(object_id) is None
+              and not session.world.is_grasped(object_id))
+        msg = f"{object_id} {'已放回桌面' if ok else '不在桌面上'}"
     elif condition == "object_next_to_target":
         ok = session.world.is_object_next_to(object_id, target_id)
         msg = f"{object_id} {'在' if ok else '不在'} {target_id} 旁边"
@@ -332,12 +341,63 @@ def verify(session, condition: str, object_id: Optional[str] = None,
         error_code=None if ok else SkillErrorCode.VERIFY_FAILED, message=msg)
 
 
+# 桌面候选放回点（工作区中前部）；避开在场对象后取第一个空位
+_TABLE_SPOTS = ((0.0, 0.0), (0.05, -0.09), (0.05, 0.09), (-0.02, -0.17),
+                (-0.02, 0.17), (0.10, 0.0))
+
+
+def _free_spot_on_table(session, object_id: str) -> tuple:
+    occupied = [p for oid, p in session.world.positions().items() if oid != object_id]
+    for dx, dy in _TABLE_SPOTS:
+        if all(np.hypot(dx - p[0], dy - p[1]) > 0.07 for p in occupied):
+            return dx, dy
+    return 0.10, 0.0
+
+
+@_guard
+def place_on_table(session, object_id: str, gentle: bool = False) -> SkillResult:
+    """把夹持中的物体放回桌面空位（"从盒子里拿出来放到桌上"）。"""
+    if not session.world.is_grasped(object_id):
+        return _fail("place_on_table", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
+                     f"夹爪当前未持有 {object_id}")
+    tx, ty = _free_spot_on_table(session, object_id)
+    tcp_q = session.base_env.agent.tcp.pose.sp.q
+
+    over_pose = sapien.Pose([tx, ty, CARRY_Z], tcp_q)
+    if not session.move_to_pose(over_pose):
+        return _fail("place_on_table", "move_over", SkillErrorCode.PLAN_FAILED,
+                     "无法规划到桌面空位上方")
+    if not session.world.is_grasped(object_id):
+        return _fail("place_on_table", "move_over", SkillErrorCode.OBJECT_DROPPED,
+                     f"{object_id} 在移动过程中掉落")
+
+    release_pose = sapien.Pose([tx, ty, 0.06 if gentle else 0.08], tcp_q)
+    if not session.move_to_pose(release_pose, slow=3 if gentle else 1):
+        return _fail("place_on_table", "descend", SkillErrorCode.PLAN_FAILED,
+                     "下降段规划失败")
+    session.open_gripper()
+    session.move_to_pose(over_pose)
+    session.settle(30 if gentle else 15)
+
+    if session.world.containment(object_id) is not None \
+            or session.world.is_grasped(object_id):
+        return _fail("place_on_table", "post_check", SkillErrorCode.VERIFY_FAILED,
+                     f"{object_id} 未稳定放回桌面")
+    return SkillResult(skill="place_on_table", success=True, phase="done",
+                       message=f"已将 {object_id} 放回桌面")
+
+
 # 技能注册表：阶段 C 由此生成 LLM 的工具 Schema
 SKILL_REGISTRY = {
     "pick": {
         "fn": pick,
         "description": "抓取一个可抓取物体",
         "params": {"object_id": "要抓取的对象 ID"},
+    },
+    "place_on_table": {
+        "fn": place_on_table,
+        "description": "把当前夹持的物体放回桌面空位",
+        "params": {"object_id": "当前夹持的对象 ID"},
     },
     "place_in": {
         "fn": place_in,

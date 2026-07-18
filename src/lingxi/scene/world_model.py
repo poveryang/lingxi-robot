@@ -47,8 +47,10 @@ def containment_of(obj_pos: np.ndarray, bin_positions: dict[str, np.ndarray]) ->
 
 def half_height(obj_id: str) -> float:
     """物体半高（放置高度计算与几何判定用）。"""
-    from lingxi.simulation.desk_scene import CUBE_HALF, CYL_HALF_LEN
+    from lingxi.simulation.desk_scene import CUBE_HALF, CUP_HALF_LEN, CYL_HALF_LEN
 
+    if OBJECT_META[obj_id]["category"] == "cup":
+        return CUP_HALF_LEN
     shape = OBJECT_META[obj_id]["shape"]
     return CYL_HALF_LEN if shape == "cylinder" else CUBE_HALF
 
@@ -78,10 +80,13 @@ def build_snapshot(positions: dict[str, np.ndarray],
         if obj_id not in positions:
             continue
         pos = positions[obj_id]
+        from lingxi.scene.catalog import physical_attributes
         entry = {
             "id": obj_id,
             "category": meta["category"],
-            "attributes": {"color": meta["color"], "shape": meta["shape"]},
+            # 物理属性 = 静态目录 + 对话教的覆盖层（fragile/weight/material/stackable）
+            "attributes": {"color": meta["color"], "shape": meta["shape"],
+                           **physical_attributes(obj_id)},
             "affordances": list(meta["affordances"]),
             "state": {
                 "visible": True,
