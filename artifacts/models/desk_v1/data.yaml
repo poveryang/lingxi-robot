@@ -1,0 +1,11 @@
+names:
+  0: red_cube
+  1: blue_cube
+  2: red_cylinder
+  3: cup
+  4: banana
+  5: soup_can
+  6: marker
+path: /data/yjunj/lingxi-robot/artifacts/dataset/desk_v1
+train: splits/train.txt
+val: splits/val.txt
