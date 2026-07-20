@@ -50,6 +50,13 @@ class LingxiApp:
         self._utt_queue: queue.Queue = queue.Queue()
         self._tts_out: deque = deque()   # 待送往前端的播报音频（tick 取走）
         threading.Thread(target=self._voice_worker, daemon=True).start()
+        # 内存看门狗：泄漏曾致 128GB OOM 打崩整机（见 memguard 模块），
+        # 演示期间超阈值即写日志并在对话里播报，早于整机受影响
+        from lingxi.memguard import MemoryGuard
+        self.memguard = MemoryGuard(
+            logger=self.logger,
+            on_alert=lambda m: self._append("assistant", f"（{m}）"),
+        ).start()
         self._build(scene_key)
 
     def _vad_reset(self):
