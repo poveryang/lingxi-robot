@@ -470,4 +470,4 @@ def build_app(seed: int = 42) -> gr.Blocks:
 
 
 if __name__ == "__main__":
-    build_app().launch(server_name="0.0.0.0", server_port=7860)
+    build_app().launch(server_name="0.0.0.0", server_port=7861)

@@ -51,7 +51,7 @@ Claude 额度周五才刷新，主力开发已移交：
 # uv 在 ~/.local/bin（登录 shell PATH 已修复；非登录注意）
 uv run pytest -q                       # 快速单元测试
 uv run pytest -q --override-ini addopts=   # 全量（含 slow 仿真 + llm 实测）
-uv run python scripts/run_ui.py --port 7860   # UI（用户经 ssh -L 7860 访问 localhost）
+uv run python scripts/run_ui.py --port 7861   # UI（用户经 ssh -L 7861 访问 localhost）
 uv run python scripts/perception_report.py    # 感知/真值误差报告
 ```
 
