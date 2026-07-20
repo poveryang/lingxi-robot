@@ -5,7 +5,7 @@
 - 夹爪状态：机器人本体感知（is_grasping）——被抓对象用真值位置，track 挂起
 - 兜底：某对象无 track（被抓/遮挡/场外）→ 该对象回退真值位置（记日志）；
   整帧取流失败 → 全部回退真值，只在首次播报
-- 后端：backend="model" 失败（权重/加载/连续 3 帧零检出）自动降级 HSV
+- 后端：backend="model" 失败（权重/加载/连续 3 帧零检出）直接真值兜底（HSV 已退役）
 
 线程约束：snapshot()/positions() 触发渲染取流，只能在机器人线程调用
 （编排器已保证：监控线程在跑时主线程读带锁缓存）。
@@ -28,7 +28,8 @@ ZERO_DETECT_FALLBACK = 3
 
 class PerceivedWorldModel(WorldModel):
     def __init__(self, env, backend: str = "hsv", classify_shape: bool = False,
-                 scene_key: str = "desk", logger=None, model_path=None):
+                 scene_key: str = "desk", logger=None, model_path=None,
+                 class_names=None):
         super().__init__(env)
         self.logger = logger
         self.scene_key = scene_key
@@ -41,15 +42,20 @@ class PerceivedWorldModel(WorldModel):
         self._last_fallback_count = 0
         self._tracker = MultiObjectTracker(allow_multi=(scene_key == "conveyor"))
         self._binding = TrackBinding(scene_key=scene_key)
-        self._hsv = RGBDPerceptor(env, classify_shape=classify_shape)
+        self._hsv = RGBDPerceptor(env, classify_shape=classify_shape)  # 仅离线/显式调试
         self._model: ModelDetector | None = None
+        self.last_low_conf: list[Detection] = []
         if backend == "model":
             self._model = ModelDetector(env, classify_shape=classify_shape,
-                                        model_path=model_path)
+                                        model_path=model_path,
+                                        class_names=class_names)
             try:
                 self._model._ensure_model()
             except ModelLoadError as e:
-                self._degrade_to_hsv("model_load_failed", error=str(e))
+                self._degrade_to_truth("model_load_failed", error=str(e))
+        elif backend == "hsv":
+            # 兼容旧配置；运行时仍可用，但不作 model 失败降级目标
+            pass
 
     def reset(self):
         """场景 reset/switch 时清空跟踪与绑定状态。"""
@@ -57,23 +63,29 @@ class PerceivedWorldModel(WorldModel):
         self._binding.reset()
         self._zero_detect_streak = 0
         self._last_fallback_count = 0
+        self.last_low_conf = []
 
-    def _degrade_to_hsv(self, reason: str, **extra):
-        if self._active_backend == "hsv":
+    def _degrade_to_truth(self, reason: str, **extra):
+        if self._active_backend == "truth":
             return
-        self._active_backend = "hsv"
+        self._active_backend = "truth"
         self._zero_detect_streak = 0
         if self.logger:
-            self.logger.log("perception", reason, backend="hsv", **extra)
+            self.logger.log("perception", reason, backend="groundtruth", **extra)
 
     def _perceptor(self):
         if self._active_backend == "model" and self._model is not None:
             return self._model
-        return self._hsv
+        if self._active_backend == "hsv":
+            return self._hsv
+        return None
 
     def _source_label(self) -> str:
-        # cv2.putText 无中文字形（中文会渲染成问号）——面板一律英文
-        return "YOLO model" if self._active_backend == "model" else "HSV"
+        if self._active_backend == "model":
+            return "YOLO model"
+        if self._active_backend == "hsv":
+            return "HSV"
+        return "groundtruth"
 
     def _viz_header(self) -> str:
         label = self._source_label()
@@ -103,34 +115,30 @@ class PerceivedWorldModel(WorldModel):
         truth = super().positions()
         grasped = self.grasped_id()
         perceptor = self._perceptor()
+        if perceptor is None:
+            self.last_low_conf = []
+            return truth
         try:
             frame = perceptor.capture()
         except Exception as e:  # noqa: BLE001 - 取流/推理失败
             if self._active_backend == "model":
-                self._degrade_to_hsv("model_capture_failed", error=repr(e))
-                try:
-                    frame = self._hsv.capture()
-                except Exception as e2:  # noqa: BLE001
-                    if not self._capture_failed_once:
-                        self._capture_failed_once = True
-                        if self.logger:
-                            self.logger.log("perception", "capture_failed", error=repr(e2))
-                    return truth
-            else:
-                if not self._capture_failed_once:
-                    self._capture_failed_once = True
-                    if self.logger:
-                        self.logger.log("perception", "capture_failed", error=repr(e))
+                self._degrade_to_truth("model_capture_failed", error=repr(e))
                 return truth
+            if not self._capture_failed_once:
+                self._capture_failed_once = True
+                if self.logger:
+                    self.logger.log("perception", "capture_failed", error=repr(e))
+            return truth
 
-        if self._active_backend == "model" and len(frame.detections) == 0:
-            self._zero_detect_streak += 1
-            if self._zero_detect_streak >= ZERO_DETECT_FALLBACK:
-                self._degrade_to_hsv("zero_detect_streak",
-                                     streak=self._zero_detect_streak)
-                frame = self._hsv.capture()
-        elif self._active_backend == "model":
-            self._zero_detect_streak = 0
+        # 注意：零检出不降级——空场景（如零件尚在入场途中、桌面已清空）是合法
+        # 状态，非模型失效。误把它当失效会在流水线启动时永久降级真值、冻结
+        # 感知面板（2026-07-19 实测踩过）。真正的失效只有加载失败（__init__ 处理）
+        # 与推理异常（上方 try/except），零检出让其正常流过：tracker 空更新 coast、
+        # viz 照常用当前帧重建。
+        if self._model is not None and self._active_backend == "model":
+            self.last_low_conf = list(getattr(self._model, "last_low_conf", []))
+        else:
+            self.last_low_conf = []
 
         pickable = [oid for oid in pickable_ids_for_scene(self.scene_key)
                     if oid in self.env.objects]

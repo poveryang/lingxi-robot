@@ -1,4 +1,4 @@
-"""YOLO-seg 检测后端（P4）：模型掩码 → 复用 rgbd 反投影/顶面质心管线。"""
+"""YOLO-seg 检测后端：模型掩码 → 复用 rgbd 反投影/顶面质心管线。"""
 
 from __future__ import annotations
 
@@ -11,36 +11,38 @@ from lingxi.perception.dataset import CLASS_NAMES
 from lingxi.perception.rgbd import (
     HALF_HEIGHT_M,
     MIN_PIXELS,
+    Detection,
     PerceptionFrame,
     capture_rgbd,
     detection_from_mask,
 )
 
-# 类名 → (color, shape)，与 catalog OBJECT_META 一致（associate 按 color+shape 匹配）
 CLASS_NAME_TO_ATTR: dict[str, tuple[str | None, str]] = {
-    "red_cube": ("red", "cube"),
-    "blue_cube": ("blue", "cube"),
-    "red_cylinder": ("red", "cylinder"),
-    "cup": ("green", "cylinder"),
+    "gelatin_box": ("red", "box"),
     "banana": ("yellow", "banana"),
-    "soup_can": (None, "can"),
-    "marker": (None, "marker"),
+    "apple": ("red", "apple"),
+    "cup": ("green", "cup"),
+    "baseball": (None, "ball"),
+    "padlock": (None, "padlock"),
+    "foam_brick": (None, "foam_brick"),
 }
 
-# z 半高（米）；red_cylinder 由立/躺判别动态决定
 CLASS_HALF_HEIGHT: dict[str, float] = {
-    "red_cube": 0.02,
-    "blue_cube": 0.02,
-    "cup": 0.0325,
+    "gelatin_box": 0.016,
     "banana": 0.019,
-    "soup_can": 0.0515,
-    "marker": 0.010,
+    "apple": 0.036,
+    "cup": 0.0325,
+    "baseball": 0.037,
+    "padlock": 0.025,
+    "foam_brick": 0.022,
 }
 
 DEFAULT_MODEL_PATH = (
-    Path(__file__).resolve().parents[3] / "artifacts/models/desk_v1/best.pt"
+    Path(__file__).resolve().parents[3] / "artifacts/models/desk_v3/best.pt"
 )
-CONF_THRESH = 0.4
+# 执行用高置信；问询用低置信带
+CONF_EXEC = 0.4
+CONF_LOW_MIN = 0.12
 
 
 class ModelLoadError(Exception):
@@ -48,19 +50,20 @@ class ModelLoadError(Exception):
 
 
 class ModelDetector:
-    """YOLO11s-seg 检测器；懒加载，仅在机器人线程 capture/detect 时调用。"""
-
     def __init__(self, env, camera_name: str = "front_camera",
                  classify_shape: bool = False,
                  model_path: Path | str | None = None,
-                 conf: float = CONF_THRESH):
+                 conf: float = CONF_EXEC,
+                 class_names: list[str] | None = None):
         self.env = env
         self.camera_name = camera_name
         self.classify_shape = classify_shape
         self.model_path = Path(model_path) if model_path else DEFAULT_MODEL_PATH
         self.conf = conf
+        self.class_names = class_names or list(CLASS_NAMES)
         self._model = None
         self._load_error: str | None = None
+        self.last_low_conf: list[Detection] = []
 
     @property
     def load_failed(self) -> bool:
@@ -79,32 +82,35 @@ class ModelDetector:
         try:
             from ultralytics import YOLO
             self._model = YOLO(str(self.model_path))
-        except Exception as e:  # noqa: BLE001 - 加载失败由上层降级
+        except Exception as e:  # noqa: BLE001
             self._load_error = repr(e)
             raise ModelLoadError(self._load_error) from e
 
     def capture(self) -> PerceptionFrame:
         rgb, depth_m, E, K = capture_rgbd(self.env, self.camera_name)
         frame = PerceptionFrame(rgb=rgb, depth_m=depth_m)
-        frame.detections = self.detect(rgb, depth_m, E, K)
+        high, low = self.detect_split(rgb, depth_m, E, K)
+        frame.detections = high
+        self.last_low_conf = low
         return frame
 
-    def detect(self, rgb: np.ndarray, depth_m: np.ndarray,
-               E: np.ndarray, K: np.ndarray) -> list:
+    def detect_split(self, rgb, depth_m, E, K) -> tuple[list[Detection], list[Detection]]:
+        """返回 (高置信执行用, 低置信问询用)。"""
         self._ensure_model()
-        # ultralytics predict 须 BGR（handoff 已知问题）
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        results = self._model.predict(bgr, conf=self.conf, verbose=False, device=0)
+        results = self._model.predict(bgr, conf=CONF_LOW_MIN, verbose=False, device=0)
         if not results or results[0].boxes is None or len(results[0].boxes) == 0:
-            return []
+            return [], []
         r = results[0]
         h, w = rgb.shape[:2]
-        out = []
+        high, low = [], []
         for i in range(len(r.boxes)):
+            conf = float(r.boxes.conf[i].cpu().numpy())
             cls_id = int(r.boxes.cls[i].cpu().numpy())
-            if cls_id < 0 or cls_id >= len(CLASS_NAMES):
+            names = self.class_names
+            if cls_id < 0 or cls_id >= len(names):
                 continue
-            cname = CLASS_NAMES[cls_id]
+            cname = names[cls_id]
             if cname not in CLASS_NAME_TO_ATTR:
                 continue
             color, shape = CLASS_NAME_TO_ATTR[cname]
@@ -117,8 +123,18 @@ class ModelDetector:
             det = detection_from_mask(
                 mask_u8, depth_m, K, E, color,
                 shape=shape, half=half,
-                classify_shape=self.classify_shape and cname == "red_cylinder",
+                classify_shape=False,
                 min_pixels=MIN_PIXELS)
-            if det is not None:
-                out.append(det)
-        return out
+            if det is None:
+                continue
+            det.confidence = conf
+            if conf >= self.conf:
+                high.append(det)
+            elif conf >= CONF_LOW_MIN:
+                low.append(det)
+        return high, low
+
+    def detect(self, rgb, depth_m, E, K) -> list:
+        high, low = self.detect_split(rgb, depth_m, E, K)
+        self.last_low_conf = low
+        return high

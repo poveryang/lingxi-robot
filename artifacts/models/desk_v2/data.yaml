@@ -1,0 +1,9 @@
+names:
+  0: gelatin_box
+  1: banana
+  2: apple
+  3: rubiks
+  4: cup
+path: /data/yjunj/lingxi-robot/artifacts/dataset/desk_v2
+train: splits/train.txt
+val: splits/val.txt

@@ -137,19 +137,32 @@ def _pick_once(session, object_id: str, attempt: int) -> SkillResult:
                        message=f"已抓取 {object_id}")
 
 
-# 盒内候选释放点（相对盒中心）：中心优先，其后四个象限偏移（内腔半宽 0.065）
-_BIN_SPOTS = ((0.0, 0.0), (0.035, 0.035), (-0.035, -0.035), (0.035, -0.035), (-0.035, 0.035))
+# 盒内候选释放点（相对盒中心）：中心优先，其后象限/网格偏移
+_BIN_SPOTS_DESK = (
+    (0.0, 0.0), (0.035, 0.035), (-0.035, -0.035), (0.035, -0.035), (-0.035, 0.035),
+)
+_BIN_SPOTS_LARGE = (
+    (0.0, 0.0),
+    (0.05, 0.05), (-0.05, -0.05), (0.05, -0.05), (-0.05, 0.05),
+    (0.07, 0.0), (-0.07, 0.0), (0.0, 0.07), (0.0, -0.07),
+)
 
 
 def _free_spot_in_bin(session, object_id: str, target_id: str, bin_pos) -> tuple:
     """在容器内腔找一个未被占用的释放点；全占则退回中心。"""
+    from lingxi.scene.world_model import bin_geom
+
+    inner, top_z = bin_geom(target_id)
+    spots = _BIN_SPOTS_LARGE if inner >= 0.10 else _BIN_SPOTS_DESK
     occupied = []
     for oid, p in session.world.positions().items():
         if oid == object_id or oid == target_id:
             continue
-        if abs(p[0] - bin_pos[0]) < 0.09 and abs(p[1] - bin_pos[1]) < 0.09 and p[2] < 0.12:
+        if (abs(p[0] - bin_pos[0]) < inner + 0.02
+                and abs(p[1] - bin_pos[1]) < inner + 0.02
+                and p[2] < top_z + 0.08):
             occupied.append(p)
-    for dx, dy in _BIN_SPOTS:
+    for dx, dy in spots:
         x, y = bin_pos[0] + dx, bin_pos[1] + dy
         if all(np.hypot(x - p[0], y - p[1]) > 0.045 for p in occupied):
             return x, y

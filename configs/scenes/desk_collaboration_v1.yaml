@@ -1,4 +1,4 @@
-# 主演示场景：桌面协作 v1（规划书第 3 节）
+# 主演示场景：桌面协作（生活向 YCB，无纯色几何体）
 scene:
   id: desk_collaboration_v1
   type: tabletop_manipulation
@@ -10,18 +10,34 @@ camera:
   height: 480
 
 objects:
-  - id: red_cube_01
-    category: cube
-    attributes: { color: red, shape: cube }
+  - id: apple_01
+    category: apple
+    attributes: { color: red, shape: apple }
     affordances: [pickable, stackable]
-  - id: red_cylinder_01
-    category: cylinder
-    attributes: { color: red, shape: cylinder }
+  - id: lemon_01
+    category: lemon
+    attributes: { color: yellow, shape: lemon }
     affordances: [pickable]
-  - id: blue_cube_01
+  - id: rubiks_01
     category: cube
-    attributes: { color: blue, shape: cube }
+    attributes: { shape: rubiks }
     affordances: [pickable, stackable]
+  - id: cup_01
+    category: cup
+    attributes: { color: green, shape: cup }
+    affordances: [pickable]
+  - id: banana_01
+    category: banana
+    attributes: { color: yellow, shape: banana }
+    affordances: [pickable]
+  - id: soup_can_01
+    category: can
+    attributes: { shape: can }
+    affordances: [pickable]
+  - id: marker_01
+    category: marker
+    attributes: { shape: marker }
+    affordances: [pickable]
   - id: left_bin_01
     category: bin
     attributes: { color: gray, position_hint: left }

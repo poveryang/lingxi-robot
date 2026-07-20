@@ -20,3 +20,4 @@ artifacts/dataset/*
 .DS_Store
 *.pt
 *.ts
+assets/textures/

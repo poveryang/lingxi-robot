@@ -9,49 +9,51 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-# 桌面 7 类（流水线零件另批）
+# 桌面闭集 5 类（不含客座魔方）
 CLASS_NAMES = [
-    "red_cube",
-    "blue_cube",
-    "red_cylinder",
-    "cup",
+    "gelatin_box",
     "banana",
-    "soup_can",
-    "marker",
+    "apple",
+    "cup",
+    "baseball",
 ]
 
 ACTOR_TO_CLASS = {
-    "red_cube_01": 0,
-    "blue_cube_01": 1,
-    "red_cylinder_01": 2,
+    "gelatin_box_01": 0,
+    "banana_01": 1,
+    "apple_01": 2,
     "cup_01": 3,
-    "banana_01": 4,
-    "soup_can_01": 5,
-    "marker_01": 6,
+    "baseball_01": 4,
 }
 
-# 叠加可视化调色板（BGR）
+# 流水线闭集（不含客座扳手）
+CONVEYOR_CLASS_NAMES = ["padlock", "foam_brick"]
+CONVEYOR_ACTOR_TO_CLASS = {
+    **{f"part_padlock_{i:02d}": 0 for i in (1, 2, 3)},
+    **{f"part_foam_brick_{i:02d}": 1 for i in (1, 2, 3)},
+}
+
 _CLASS_BGR = [
-    (40, 40, 220),    # red_cube
-    (220, 120, 40),   # blue_cube
-    (40, 80, 200),    # red_cylinder
-    (60, 180, 60),    # cup
-    (40, 200, 220),   # banana
-    (180, 80, 180),   # soup_can
-    (200, 160, 40),   # marker
+    (40, 40, 220),
+    (40, 200, 220),
+    (80, 180, 80),
+    (60, 180, 60),
+    (180, 80, 180),
+    (200, 160, 40),
 ]
 
 MIN_MASK_PIXELS = 30
 MIN_POLYGON_POINTS = 3
 
 
-def build_actor_seg_lookup(segmentation_id_map: dict) -> dict[int, int]:
-    """segmentation_id → YOLO class_id（仅 7 个可抓物；其余忽略）。"""
+def build_actor_seg_lookup(segmentation_id_map: dict,
+                           actor_to_class: dict | None = None) -> dict[int, int]:
+    mapping = actor_to_class if actor_to_class is not None else ACTOR_TO_CLASS
     out: dict[int, int] = {}
     for seg_id, obj in segmentation_id_map.items():
         name = getattr(obj, "name", None)
-        if name in ACTOR_TO_CLASS:
-            out[int(seg_id)] = ACTOR_TO_CLASS[name]
+        if name in mapping:
+            out[int(seg_id)] = mapping[name]
     return out
 
 
@@ -60,10 +62,6 @@ def mask_to_yolo_polygons(
     seg_to_class: dict[int, int],
     min_pixels: int = MIN_MASK_PIXELS,
 ) -> list[str]:
-    """实例分割图 → YOLO-seg 文本行（归一化多边形）。
-
-    seg: (H, W) 或 (H, W, 1) int，像素值为 SAPIEN segmentation id。
-    """
     if seg.ndim == 3:
         seg = seg[..., 0]
     h, w = seg.shape
@@ -76,7 +74,6 @@ def mask_to_yolo_polygons(
         for cnt in contours:
             if cv2.contourArea(cnt) < min_pixels:
                 continue
-            # 适度简化，避免超长多边形
             eps = 0.002 * cv2.arcLength(cnt, True)
             approx = cv2.approxPolyDP(cnt, eps, True)
             if len(approx) < MIN_POLYGON_POINTS:
@@ -90,11 +87,13 @@ def mask_to_yolo_polygons(
     return lines
 
 
-def count_instances(lines: list[str]) -> Counter:
+def count_instances(lines: list[str], class_names: list[str] | None = None) -> Counter:
+    names = class_names or CLASS_NAMES
     c: Counter = Counter()
     for line in lines:
         cid = int(line.split()[0])
-        c[CLASS_NAMES[cid]] += 1
+        if 0 <= cid < len(names):
+            c[names[cid]] += 1
     return c
 
 
@@ -102,9 +101,10 @@ def overlay_masks(
     rgb: np.ndarray,
     seg: np.ndarray,
     seg_to_class: dict[int, int],
+    class_names: list[str] | None = None,
     alpha: float = 0.45,
 ) -> np.ndarray:
-    """RGB + 半透明类色掩码 + 轮廓。"""
+    names = class_names or CLASS_NAMES
     if seg.ndim == 3:
         seg = seg[..., 0]
     out = rgb.copy()
@@ -114,21 +114,18 @@ def overlay_masks(
         if not mask.any():
             continue
         bgr = _CLASS_BGR[class_id % len(_CLASS_BGR)]
-        # rgb 图用 RGB 序
         color_layer[mask] = (bgr[2], bgr[1], bgr[0])
         ys, xs = np.nonzero(mask)
-        # 轮廓：形态学边界
         m8 = mask.astype(np.uint8) * 255
         contours, _ = cv2.findContours(m8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(out, contours, -1, (bgr[2], bgr[1], bgr[0]), 2)
-        # 类名标签（掩码质心）
         cx, cy = int(xs.mean()), int(ys.mean())
+        label = names[class_id] if class_id < len(names) else str(class_id)
         cv2.putText(
-            out, CLASS_NAMES[class_id], (cx - 20, max(12, cy - 6)),
+            out, label, (cx - 20, max(12, cy - 6)),
             cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA,
         )
-    blended = cv2.addWeighted(color_layer, alpha, out, 1 - alpha, 0)
-    return blended
+    return cv2.addWeighted(color_layer, alpha, out, 1 - alpha, 0)
 
 
 def write_yolo_sample(
@@ -138,7 +135,6 @@ def write_yolo_sample(
     lines: list[str],
     overlay: np.ndarray | None = None,
 ) -> None:
-    """写入 images/{stem}.png、labels/{stem}.txt，可选 overlays/。"""
     out_dir = Path(out_dir)
     img_dir = out_dir / "images"
     lbl_dir = out_dir / "labels"
@@ -159,7 +155,6 @@ def contact_sheet(
     cols: int = 5,
     thumb: tuple[int, int] = (160, 120),
 ) -> None:
-    """拼图快览。"""
     import imageio.v2 as iio
     if not image_paths:
         return
@@ -180,9 +175,10 @@ def contact_sheet(
     iio.imwrite(out_path, canvas)
 
 
-def write_data_yaml(out_dir: Path) -> None:
+def write_data_yaml(out_dir: Path, class_names: list[str] | None = None) -> None:
     out_dir = Path(out_dir)
-    names = "\n".join(f"  {i}: {n}" for i, n in enumerate(CLASS_NAMES))
+    names_list = class_names or CLASS_NAMES
+    names = "\n".join(f"  {i}: {n}" for i, n in enumerate(names_list))
     text = (
         f"path: {out_dir.resolve()}\n"
         f"train: images\n"
@@ -201,8 +197,9 @@ def summarize_stats(
     n_attempts: int,
     n_ik_ok: int,
     azimuths_deg: list[float] | None = None,
+    class_names: list[str] | None = None,
 ) -> dict:
-    """写 stats.json 并返回字典。"""
+    names = class_names or CLASS_NAMES
     dist = np.asarray(distances, dtype=np.float64) if distances else np.array([])
     elev = np.asarray(elevations_deg, dtype=np.float64) if elevations_deg else np.array([])
     azim = np.asarray(azimuths_deg, dtype=np.float64) if azimuths_deg else np.array([])
@@ -213,35 +210,28 @@ def summarize_stats(
         counts, _ = np.histogram(arr, bins=edges)
         return {"edges": list(edges), "counts": [int(x) for x in counts]}
 
-    # 方位：[-180,180) → 8 个 45° 扇区
-    azim_edges = list(range(-180, 181, 45))
     stats = {
         "n_frames": n_frames,
         "n_attempts": n_attempts,
         "n_ik_ok": n_ik_ok,
         "ik_success_rate": (n_ik_ok / n_attempts) if n_attempts else 0.0,
-        "instances_per_class": {k: int(class_counts.get(k, 0)) for k in CLASS_NAMES},
-        "distance_m": {
-            "mean": float(dist.mean()) if dist.size else None,
-            "min": float(dist.min()) if dist.size else None,
-            "max": float(dist.max()) if dist.size else None,
-            "histogram": _hist(dist, [0.3, 0.45, 0.55, 0.7, 0.85, 1.0, 1.15, 1.3]),
-        },
-        "elevation_deg": {
-            "mean": float(elev.mean()) if elev.size else None,
-            "min": float(elev.min()) if elev.size else None,
-            "max": float(elev.max()) if elev.size else None,
-            "histogram": _hist(elev, [20, 30, 40, 50, 60, 70, 80]),
-        },
+        "instances_per_class": {k: int(class_counts.get(k, 0)) for k in names},
+        "class_names": names,
+        "distance_m": _hist(dist, [0.3, 0.45, 0.55, 0.7, 0.85, 1.0, 1.15, 1.3]),
+        "elevation_deg": _hist(elev, [20, 30, 40, 50, 60, 70, 80]),
         "azimuth_deg": {
-            "mean": float(azim.mean()) if azim.size else None,
-            "min": float(azim.min()) if azim.size else None,
-            "max": float(azim.max()) if azim.size else None,
-            "histogram_45deg": _hist(azim, azim_edges),
+            "histogram_45deg": _hist(azim, list(range(-180, 181, 45))),
         },
-        "class_names": CLASS_NAMES,
     }
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "stats.json").write_text(json.dumps(stats, indent=2, ensure_ascii=False))
+    if dist.size:
+        stats["distance_m"].update(
+            mean=float(dist.mean()), min=float(dist.min()), max=float(dist.max()))
+    if elev.size:
+        stats["elevation_deg"].update(
+            mean=float(elev.mean()), min=float(elev.min()), max=float(elev.max()))
+    if azim.size:
+        stats["azimuth_deg"].update(
+            mean=float(azim.mean()), min=float(azim.min()), max=float(azim.max()))
+    (Path(out_dir) / "stats.json").write_text(
+        json.dumps(stats, indent=2, ensure_ascii=False))
     return stats

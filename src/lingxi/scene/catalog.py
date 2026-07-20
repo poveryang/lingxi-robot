@@ -6,39 +6,42 @@
 
 from __future__ import annotations
 
-# ---------------- 桌面协作场景 ----------------
+# ---------------- 桌面：果冻盒/香蕉/苹果/棒球/杯子；魔方 O1 客座（在线学习） ----------------
 DESK_OBJECTS = {
-    "red_cube_01": dict(category="cube", color="red", shape="cube",
-                        affordances=["pickable", "stackable"],
-                        material="wood", weight="light"),
-    "red_cylinder_01": dict(category="cylinder", color="red", shape="cylinder",
-                            affordances=["pickable"],
-                            material="metal", weight="heavy"),
-    "blue_cube_01": dict(category="cube", color="blue", shape="cube",
-                         affordances=["pickable", "stackable"],
-                         material="plastic", weight="light"),
-    "cup_01": dict(category="cup", color="green", shape="cylinder",
-                   affordances=["pickable"],
-                   material="ceramic", fragile=True, weight="light"),
+    "gelatin_box_01": dict(category="box", color="red", shape="box",
+                           affordances=["pickable", "stackable"], weight="light"),
     "banana_01": dict(category="banana", color="yellow", shape="banana",
                       affordances=["pickable"], weight="light"),
-    "soup_can_01": dict(category="can", color=None, shape="can",
-                        affordances=["pickable"], material="metal"),
-    "marker_01": dict(category="marker", color=None, shape="marker",
-                      affordances=["pickable"], weight="light"),
+    "apple_01": dict(category="apple", color="red", shape="apple",
+                     affordances=["pickable", "stackable"], weight="light"),
+    "baseball_01": dict(category="ball", color=None, shape="ball",
+                        affordances=["pickable"], weight="light"),
+    "cup_01": dict(category="cup", color="green", shape="cup",
+                   affordances=["pickable"],
+                   material="ceramic", fragile=True, weight="light"),
+    # O1 客座：六面不同，在线学习理想对象；guest_object=True 时 spawn
+    "rubiks_01": dict(category="cube", color=None, shape="rubiks",
+                      affordances=["pickable", "stackable"],
+                      material="plastic", weight="light", guest=True),
     "left_bin_01": dict(category="bin", color="gray", shape="box",
                         affordances=["container"], position_hint="left"),
     "right_bin_01": dict(category="bin", color="yellow", shape="box",
                          affordances=["container"], position_hint="right"),
 }
 
-# ---------------- 工业流水线场景 ----------------
-# 红色零件 = 缺陷件（demo 叙事），蓝色零件 = 合格件
+# ---------------- 流水线：挂锁=缺陷、泡棉块=合格（spike 定稿）；扳手为识别客座 ----------------
 CONVEYOR_OBJECTS = {
-    **{f"part_red_{i:02d}": dict(category="part", color="red", shape="cube",
-                                 affordances=["pickable"]) for i in (1, 2, 3)},
-    **{f"part_blue_{i:02d}": dict(category="part", color="blue", shape="cube",
-                                  affordances=["pickable"]) for i in (1, 2, 3)},
+    **{f"part_padlock_{i:02d}": dict(
+        category="padlock", color=None, shape="padlock",
+        affordances=["pickable"], defect=True)
+       for i in (1, 2, 3)},
+    **{f"part_foam_brick_{i:02d}": dict(
+        category="foam_brick", color=None, shape="foam_brick",
+        affordances=["pickable"], defect=False)
+       for i in (1, 2, 3)},
+    # O1：未入闭集，guest_object=True 时加入产线队列（扳手 spike 未过，改夹钳）
+    "part_clamp_01": dict(category="clamp", color=None, shape="clamp",
+                          affordances=["pickable"], guest=True),
     "defect_bin_01": dict(category="bin", color="gray", shape="box",
                           affordances=["container"], position_hint="left"),
     "good_bin_01": dict(category="bin", color="yellow", shape="box",
@@ -48,20 +51,21 @@ CONVEYOR_OBJECTS = {
 OBJECT_META = {**DESK_OBJECTS, **CONVEYOR_OBJECTS}
 
 CN_NAMES = {
-    "red_cube_01": "红色方块", "red_cylinder_01": "红色圆柱体", "blue_cube_01": "蓝色方块", "cup_01": "绿色杯子", "banana_01": "香蕉", "soup_can_01": "番茄汤罐", "marker_01": "记号笔",
+    "gelatin_box_01": "果冻盒", "banana_01": "香蕉", "apple_01": "苹果",
+    "baseball_01": "棒球", "cup_01": "绿色杯子", "rubiks_01": "魔方",
     "left_bin_01": "左边的灰色盒子", "right_bin_01": "右边的黄色盒子",
-    "part_red_01": "红色零件1号", "part_red_02": "红色零件2号", "part_red_03": "红色零件3号",
-    "part_blue_01": "蓝色零件1号", "part_blue_02": "蓝色零件2号", "part_blue_03": "蓝色零件3号",
+    "part_padlock_01": "挂锁1号", "part_padlock_02": "挂锁2号",
+    "part_padlock_03": "挂锁3号",
+    "part_foam_brick_01": "泡棉块1号", "part_foam_brick_02": "泡棉块2号",
+    "part_foam_brick_03": "泡棉块3号",
+    "part_clamp_01": "夹钳",
     "defect_bin_01": "左边的废料盒", "good_bin_01": "右边的成品盒",
 }
 
 
 # ---------------- 运行时属性覆盖层（对话教属性） ----------------
-# 用户在对话中教的属性（"蓝色方块里是鸡蛋，很脆弱"→ fragile=True）存这里，
-# 快照构建时与静态目录合并（覆盖层优先）。场景切换/重置时清空。
 _ATTRIBUTE_OVERLAY: dict[str, dict] = {}
 
-# 材质 → 默认属性推断（教了材质就不用再教易碎）
 MATERIAL_DEFAULTS = {"glass": {"fragile": True}, "ceramic": {"fragile": True}}
 
 PHYSICAL_ATTR_KEYS = ("material", "fragile", "weight", "stackable")

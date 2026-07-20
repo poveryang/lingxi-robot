@@ -13,10 +13,11 @@ from lingxi.perception.dataset import (
 )
 from lingxi.simulation.desk_scene import (
     SPAWN_MIN_SEP,
+    SPAWN_XY_RANGE,
     _quat_mul_wxyz,
     _yaw_quat,
-    sample_non_overlapping_xy,
 )
+from lingxi.simulation.layout_sampling import obb_corners_xy, obbs_separated, sample_non_overlapping_xy
 
 
 class _FakeActor:
@@ -26,13 +27,13 @@ class _FakeActor:
 
 def test_build_actor_seg_lookup_filters_bins_and_links():
     id_map = {
-        1: _FakeActor("red_cube_01"),
+        1: _FakeActor("gelatin_box_01"),
         2: _FakeActor("left_bin_01"),
         3: _FakeActor("banana_01"),
         4: _FakeActor("panda_link7"),
     }
     lookup = build_actor_seg_lookup(id_map)
-    assert lookup == {1: 0, 3: 4}
+    assert lookup == {1: 0, 3: 1}
 
 
 def test_mask_to_yolo_polygons_square():
@@ -60,25 +61,32 @@ def test_mask_to_yolo_skips_tiny():
 
 
 def test_count_instances_and_overlay():
-    lines = ["0 0.1 0.1 0.2 0.1 0.2 0.2", "4 0.5 0.5 0.6 0.5 0.6 0.6"]
+    lines = ["0 0.1 0.1 0.2 0.1 0.2 0.2", "1 0.5 0.5 0.6 0.5 0.6 0.6"]
     c = count_instances(lines)
-    assert c["red_cube"] == 1 and c["banana"] == 1
+    assert c["gelatin_box"] == 1 and c["banana"] == 1
     rgb = np.zeros((40, 40, 3), dtype=np.uint8)
     seg = np.zeros((40, 40), dtype=np.int32)
     seg[5:15, 5:15] = 1
     out = overlay_masks(rgb, seg, {1: 0})
     assert out.shape == rgb.shape
     assert out.sum() > 0
-    assert len(CLASS_NAMES) == 7
+    assert len(CLASS_NAMES) == 5
 
 
 def test_sample_non_overlapping_xy():
     rng = np.random.default_rng(0)
-    pts = sample_non_overlapping_xy(7, rng)
-    assert pts.shape == (7, 2)
-    for i in range(7):
-        for j in range(i + 1, 7):
-            assert np.linalg.norm(pts[i] - pts[j]) >= SPAWN_MIN_SEP - 1e-9
+    half_ext = [(0.04, 0.04)] * 3
+    pts, yaws = sample_non_overlapping_xy(
+        3, rng, SPAWN_XY_RANGE, half_ext, min_sep=0.03)
+    assert pts.shape == (3, 2)
+    assert yaws.shape == (3,)
+    corners = [
+        obb_corners_xy(pts[i], half_ext[i][0], half_ext[i][1], float(yaws[i]))
+        for i in range(3)
+    ]
+    for i in range(3):
+        for j in range(i + 1, 3):
+            assert obbs_separated(corners[i], corners[j], 0.03)
 
 
 def test_yaw_quat_unit():

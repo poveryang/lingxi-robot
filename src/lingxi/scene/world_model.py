@@ -24,7 +24,18 @@ PICKABLE_IDS = [oid for oid, m in OBJECT_META.items() if "pickable" in m["afford
 CONTAINER_IDS = [oid for oid, m in OBJECT_META.items() if "container" in m["affordances"]]
 
 # 物体中心落入此高度以下且 xy 在内腔中，判定为"在容器内"
-BIN_TOP_Z = 2 * BIN_FLOOR_HALF_H + 2 * BIN_WALL_HALF_H  # 壁沿高度
+BIN_TOP_Z = 2 * BIN_FLOOR_HALF_H + 2 * BIN_WALL_HALF_H  # 壁沿高度（桌面）
+# 流水线大料盒（与 conveyor_scene.BIN_* 一致）
+CONVEYOR_BIN_INNER_HALF = 0.12
+CONVEYOR_BIN_TOP_Z = 2 * BIN_FLOOR_HALF_H + 2 * 0.045
+CONVEYOR_BIN_IDS = frozenset({"defect_bin_01", "good_bin_01"})
+
+
+def bin_geom(bin_id: str) -> tuple[float, float]:
+    """返回 (inner_half, top_z)。"""
+    if bin_id in CONVEYOR_BIN_IDS:
+        return CONVEYOR_BIN_INNER_HALF, CONVEYOR_BIN_TOP_Z
+    return BIN_INNER_HALF, BIN_TOP_Z
 
 
 def is_point_in_bin(point: np.ndarray, bin_pos: np.ndarray,
@@ -40,21 +51,27 @@ def is_point_in_bin(point: np.ndarray, bin_pos: np.ndarray,
 
 def containment_of(obj_pos: np.ndarray, bin_positions: dict[str, np.ndarray]) -> Optional[str]:
     for bin_id, bpos in bin_positions.items():
-        if is_point_in_bin(obj_pos, bpos):
+        inner, top_z = bin_geom(bin_id)
+        if is_point_in_bin(obj_pos, bpos, inner_half=inner, top_z=top_z):
             return bin_id
     return None
 
 
 def half_height(obj_id: str) -> float:
     """物体半高（放置高度计算与几何判定用）。"""
-    from lingxi.simulation.desk_scene import CUBE_HALF, CUP_HALF_LEN, CYL_HALF_LEN
+    from lingxi.simulation.desk_scene import CUBE_HALF
 
-    _YCB_HALF = {"cup_01": 0.0325, "banana_01": 0.019,
-                 "soup_can_01": 0.0515, "marker_01": 0.010}
+    _YCB_HALF = {
+        "gelatin_box_01": 0.016, "banana_01": 0.019, "apple_01": 0.036,
+        "baseball_01": 0.037, "cup_01": 0.0325, "rubiks_01": 0.030,
+        "part_padlock_01": 0.025, "part_padlock_02": 0.025, "part_padlock_03": 0.025,
+        "part_foam_brick_01": 0.022, "part_foam_brick_02": 0.022,
+        "part_foam_brick_03": 0.022,
+        "part_clamp_01": 0.015,
+    }
     if obj_id in _YCB_HALF:
         return _YCB_HALF[obj_id]
-    shape = OBJECT_META[obj_id]["shape"]
-    return CYL_HALF_LEN if shape == "cylinder" else CUBE_HALF
+    return CUBE_HALF
 
 
 def is_on_top(obj_pos: np.ndarray, tgt_pos: np.ndarray, obj_half: float, tgt_half: float,

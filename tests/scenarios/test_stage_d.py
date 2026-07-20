@@ -30,10 +30,11 @@ def wait_until(pred, timeout=60.0, interval=0.05):
     return False
 
 
-@pytest.fixture()
-def rig(tmp_path):
+@pytest.fixture(scope="module")
+def rig(tmp_path_factory):
     from lingxi.obs import JsonlLogger
 
+    tmp_path = tmp_path_factory.mktemp("stage_d")
     env = gym.make("DeskCollaboration-v1", obs_mode="none", control_mode="pd_joint_pos",
                    render_mode="rgb_array", reward_mode="none", sim_backend="physx_cpu")
     env.reset(seed=42)
@@ -48,6 +49,18 @@ def rig(tmp_path):
     env.close()
 
 
+@pytest.fixture(autouse=True)
+def _reset_desk_between(rig):
+    env, session, orch, events = rig
+    orch.cancel()
+    orch.wait(60)
+    env.reset(seed=42)
+    session.sync_after_reset()
+    session.fault_queue.clear()
+    events.clear()
+    yield
+
+
 def _grasped(orch):
     return any(e["state"]["grasped"] for e in orch.snapshot())
 
@@ -60,16 +73,16 @@ class TestMainDemoE2E:
         env, session, orch, events = rig
         dm = DialogueManager()
         snap = orch.snapshot()
-        turn1 = dm.handle("把红色的东西放进左边盒子。", snap)
+        turn1 = dm.handle("把东西放进左边盒子。", snap)
         assert turn1.goal is None and "哪一个" in turn1.reply
-        turn2 = dm.handle("红色方块。", snap)
+        turn2 = dm.handle("苹果。", snap)
         assert turn2.goal is not None
 
         plan = make_plan(turn2.goal, snap)
-        assert "红色方块" in plan.explanation
+        assert "苹果" in plan.explanation
         assert orch.submit(plan)
         orch.wait(120)
-        assert session.world.containment("red_cube_01") == "left_bin_01"
+        assert session.world.containment("apple_01") == "left_bin_01"
         kinds = [e.kind for e in events]
         assert "plan_started" in kinds and "plan_done" in kinds
         assert kinds.count("step_started") >= 3  # pick / place_in / verify 各有播报
@@ -78,7 +91,7 @@ class TestMainDemoE2E:
 class TestCancelMidExecution:
     def test_cancel_places_object_back(self, rig):
         env, session, orch, events = rig
-        plan = make_plan(TaskGoal(ActionType.PLACE_IN, "blue_cube_01", "right_bin_01"),
+        plan = make_plan(TaskGoal(ActionType.PLACE_IN, "banana_01", "right_bin_01"),
                          orch.snapshot())
         assert orch.submit(plan)
         assert wait_until(lambda: _grasped(orch)), "等待抓起超时"
@@ -86,12 +99,12 @@ class TestCancelMidExecution:
         assert wait_until(lambda: orch.state == RobotState.IDLE, timeout=90)
 
         snap = orch.snapshot()
-        blue = next(e for e in snap if e["id"] == "blue_cube_01")
-        assert not blue["state"]["grasped"], "取消后不应仍夹着物体"
-        assert blue["state"]["inside"] is None, "取消后不应已放入容器"
+        obj = next(e for e in snap if e["id"] == "banana_01")
+        assert not obj["state"]["grasped"], "取消后不应仍夹着物体"
+        assert obj["state"]["inside"] is None, "取消后不应已放入容器"
         # 放回拾取位置附近（±4cm）
-        assert abs(blue["state"]["position"][0] - plan.pickup_xy[0]) < 0.04
-        assert abs(blue["state"]["position"][1] - plan.pickup_xy[1]) < 0.04
+        assert abs(obj["state"]["position"][0] - plan.pickup_xy[0]) < 0.04
+        assert abs(obj["state"]["position"][1] - plan.pickup_xy[1]) < 0.04
         assert any(e.kind == "plan_cancelled" for e in events)
 
 
@@ -99,11 +112,11 @@ class TestFailureRecovery:
     def test_grasp_miss_retry_narrated(self, rig):
         env, session, orch, events = rig
         session.inject_fault("grasp_miss")
-        plan = make_plan(TaskGoal(ActionType.PLACE_IN, "red_cube_01", "left_bin_01"),
+        plan = make_plan(TaskGoal(ActionType.PLACE_IN, "apple_01", "left_bin_01"),
                          orch.snapshot())
         assert orch.submit(plan)
         orch.wait(180)
-        assert session.world.containment("red_cube_01") == "left_bin_01", "重试后应最终成功"
+        assert session.world.containment("apple_01") == "left_bin_01", "重试后应最终成功"
         retry_events = [e for e in events if e.kind == "retry"]
         assert len(retry_events) == 1
         assert "没有成功" in retry_events[0].message  # 失败恢复演示台词
@@ -112,13 +125,13 @@ class TestFailureRecovery:
 class TestPatchMidExecution:
     def test_change_target_while_carrying(self, rig):
         env, session, orch, events = rig
-        plan = make_plan(TaskGoal(ActionType.PLACE_IN, "red_cube_01", "left_bin_01"),
+        plan = make_plan(TaskGoal(ActionType.PLACE_IN, "apple_01", "left_bin_01"),
                          orch.snapshot())
         assert orch.submit(plan)
         assert wait_until(lambda: _grasped(orch)), "等待抓起超时"
         assert orch.patch_target("right_bin_01")
         orch.wait(180)
-        assert session.world.containment("red_cube_01") == "right_bin_01", \
+        assert session.world.containment("apple_01") == "right_bin_01", \
             "改目标后应放入右边盒子"
         assert any(e.kind == "patched" for e in events)
 
@@ -126,7 +139,7 @@ class TestPatchMidExecution:
 class TestPauseResume:
     def test_pause_then_resume_completes(self, rig):
         env, session, orch, events = rig
-        plan = make_plan(TaskGoal(ActionType.PLACE_IN, "blue_cube_01", "left_bin_01"),
+        plan = make_plan(TaskGoal(ActionType.PLACE_IN, "banana_01", "left_bin_01"),
                          orch.snapshot())
         assert orch.submit(plan)
         assert wait_until(lambda: _grasped(orch)), "等待抓起超时"
@@ -137,20 +150,20 @@ class TestPauseResume:
         assert session.total_steps - steps_at_pause <= 2, "暂停后不应继续步进"
         assert orch.resume()
         orch.wait(180)
-        assert session.world.containment("blue_cube_01") == "left_bin_01"
+        assert session.world.containment("banana_01") == "left_bin_01"
 
 
 class TestPlanQueue:
     def test_two_plans_execute_sequentially(self, rig):
         env, session, orch, events = rig
         snap = orch.snapshot()
-        p1 = make_plan(TaskGoal(ActionType.PLACE_IN, "red_cube_01", "right_bin_01"), snap)
-        p2 = make_plan(TaskGoal(ActionType.PLACE_IN, "blue_cube_01", "left_bin_01"), snap)
+        p1 = make_plan(TaskGoal(ActionType.PLACE_IN, "apple_01", "right_bin_01"), snap)
+        p2 = make_plan(TaskGoal(ActionType.PLACE_IN, "banana_01", "left_bin_01"), snap)
         assert orch.submit(p1)
         assert orch.submit(p2)  # 忙碌 → 排队
         orch.wait(300)
-        assert session.world.containment("red_cube_01") == "right_bin_01"
-        assert session.world.containment("blue_cube_01") == "left_bin_01"
+        assert session.world.containment("apple_01") == "right_bin_01"
+        assert session.world.containment("banana_01") == "left_bin_01"
         kinds = [e.kind for e in events]
         assert kinds.count("plan_done") == 2
         assert "queued" in kinds
@@ -158,15 +171,15 @@ class TestPlanQueue:
     def test_cancel_clears_queue(self, rig):
         env, session, orch, events = rig
         snap = orch.snapshot()
-        p1 = make_plan(TaskGoal(ActionType.PLACE_IN, "red_cube_01", "right_bin_01"), snap)
-        p2 = make_plan(TaskGoal(ActionType.PLACE_IN, "blue_cube_01", "left_bin_01"), snap)
+        p1 = make_plan(TaskGoal(ActionType.PLACE_IN, "apple_01", "right_bin_01"), snap)
+        p2 = make_plan(TaskGoal(ActionType.PLACE_IN, "banana_01", "left_bin_01"), snap)
         orch.submit(p1)
         orch.submit(p2)
         assert wait_until(lambda: _grasped(orch)), "等待抓起超时"
         orch.cancel()
         assert wait_until(lambda: orch.state == RobotState.IDLE, timeout=90)
         # 第二个任务不应执行
-        assert session.world.containment("blue_cube_01") is None
+        assert session.world.containment("banana_01") is None
         assert not any(e.kind == "plan_done" for e in events)
 
 
@@ -175,7 +188,7 @@ class TestResetWhileGrasping:
 
     def test_reset_clears_grasp_state(self, rig):
         env, session, orch, events = rig
-        plan = make_plan(TaskGoal(ActionType.PLACE_IN, "red_cube_01", "left_bin_01"),
+        plan = make_plan(TaskGoal(ActionType.PLACE_IN, "apple_01", "left_bin_01"),
                          orch.snapshot())
         assert orch.submit(plan)
         assert wait_until(lambda: _grasped(orch)), "等待抓起超时"
@@ -197,22 +210,22 @@ class TestResetWhileGrasping:
 class TestPlaceOnNextToExecution:
     def test_place_on_executes(self, rig):
         env, session, orch, events = rig
-        plan = make_plan(TaskGoal(ActionType.PLACE_ON, "blue_cube_01", "red_cube_01"),
+        plan = make_plan(TaskGoal(ActionType.PLACE_ON, "banana_01", "apple_01"),
                          orch.snapshot())
         assert orch.submit(plan)
         orch.wait(180)
-        assert session.world.is_object_on("blue_cube_01", "red_cube_01"), \
-            "蓝方块应叠放在红方块上"
+        assert session.world.is_object_on("banana_01", "apple_01"), \
+            "香蕉应叠放在苹果上"
         assert any(e.kind == "plan_done" for e in events)
 
     def test_place_next_to_executes(self, rig):
         env, session, orch, events = rig
-        plan = make_plan(TaskGoal(ActionType.PLACE_NEXT_TO, "red_cylinder_01", "blue_cube_01"),
+        plan = make_plan(TaskGoal(ActionType.PLACE_NEXT_TO, "gelatin_box_01", "banana_01"),
                          orch.snapshot())
         assert orch.submit(plan)
         orch.wait(180)
-        assert session.world.is_object_next_to("red_cylinder_01", "blue_cube_01"), \
-            "圆柱应在蓝方块旁边"
+        assert session.world.is_object_next_to("gelatin_box_01", "banana_01"), \
+            "果冻盒应在香蕉旁边"
         assert not session.world.grasped_id()
         assert any(e.kind == "plan_done" for e in events)
 
@@ -223,13 +236,13 @@ class TestSameBinTwice:
     def test_two_objects_same_bin(self, rig):
         env, session, orch, events = rig
         snap = orch.snapshot()
-        p1 = make_plan(TaskGoal(ActionType.PLACE_IN, "red_cube_01", "left_bin_01"), snap)
-        p2 = make_plan(TaskGoal(ActionType.PLACE_IN, "red_cylinder_01", "left_bin_01"), snap)
+        p1 = make_plan(TaskGoal(ActionType.PLACE_IN, "apple_01", "left_bin_01"), snap)
+        p2 = make_plan(TaskGoal(ActionType.PLACE_IN, "baseball_01", "left_bin_01"), snap)
         orch.submit(p1)
         orch.submit(p2)
         orch.wait(300)
-        assert session.world.containment("red_cube_01") == "left_bin_01"
-        assert session.world.containment("red_cylinder_01") == "left_bin_01", \
+        assert session.world.containment("apple_01") == "left_bin_01"
+        assert session.world.containment("baseball_01") == "left_bin_01", \
             "第二个物体也应判定为在盒内"
         assert [e.kind for e in events].count("plan_done") == 2
 
@@ -241,13 +254,13 @@ class TestQueueSurvivesFailure:
         session.inject_fault("grasp_miss")
         session.inject_fault("grasp_miss")
         snap = orch.snapshot()
-        p1 = make_plan(TaskGoal(ActionType.PLACE_IN, "red_cube_01", "left_bin_01"), snap)
-        p2 = make_plan(TaskGoal(ActionType.PLACE_IN, "blue_cube_01", "right_bin_01"), snap)
+        p1 = make_plan(TaskGoal(ActionType.PLACE_IN, "apple_01", "left_bin_01"), snap)
+        p2 = make_plan(TaskGoal(ActionType.PLACE_IN, "banana_01", "right_bin_01"), snap)
         orch.submit(p1)
         orch.submit(p2)
         orch.wait(300)
         kinds = [e.kind for e in events]
         assert "plan_failed" in kinds, "任务1应失败"
-        assert session.world.containment("blue_cube_01") == "right_bin_01", \
+        assert session.world.containment("banana_01") == "right_bin_01", \
             "任务1失败不应丢弃任务2"
         assert any("继续执行后面的任务" in e.message for e in events if e.kind == "say")

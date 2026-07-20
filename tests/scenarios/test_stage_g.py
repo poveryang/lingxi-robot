@@ -15,9 +15,8 @@ from lingxi.scene.world_model import WorldModel
 
 pytestmark = pytest.mark.slow
 
-DESK_PICKABLES = (
-    "red_cube_01", "red_cylinder_01", "blue_cube_01",
-    "cup_01", "banana_01", "soup_can_01", "marker_01",
+DESK_PICKABLES = (   # desk_v3 闭集五类（rubiks 为 O1 客座，不入闭集）
+    "gelatin_box_01", "banana_01", "apple_01", "cup_01", "baseball_01",
 )
 # 15mm：模型掩码边缘 vs HSV 阈值边缘，定位误差略大于纯色阈值法
 DESK_ERR_MM = 15
@@ -52,23 +51,24 @@ def test_desk_perception_accuracy_and_shape():
         env.close()
 
 
+
 def test_conveyor_sorting_driven_by_perception():
     """流水线：常驻分拣完全由感知场景图驱动（tracker+入料绑定，无真值关联）。"""
     spec, env, session = build_scene("conveyor", seed=42)
     session.capture_every = 10**9
     orch = Orchestrator(session, continuous=True)
     try:
-        assert spec.perception == "rgbd"
+        assert spec.perception == "rgbd_model"
         assert isinstance(session.world, PerceivedWorldModel)
         rule = StandingRule(action=ActionType.PLACE_IN,
-                            object_query=ObjectQuery(color="red"),
+                            object_query=ObjectQuery(category="padlock"),
                             target_id="defect_bin_01",
-                            description="红色零件 → 废料盒",
+                            description="挂锁 → 废料盒",
                             zone=SCENES["conveyor"].pickup_zone)
         assert orch.start_standing(rule)
         ok = wait_until(
-            lambda: session.world.containment("part_red_01") == "defect_bin_01")
-        assert ok, "感知驱动的分拣应把红件放入废料盒"
+            lambda: session.world.containment("part_padlock_01") == "defect_bin_01")
+        assert ok, "感知驱动的分拣应把挂锁放入废料盒"
     finally:
         orch.cancel()
         orch.wait(90)
@@ -83,7 +83,7 @@ def test_conveyor_occlusion_identity_stable():
     base = env.unwrapped
     truth_wm = WorldModel(env)
     orch = Orchestrator(session, continuous=True)
-    red_parts = ("part_red_01", "part_red_02", "part_red_03")
+    red_parts = ("part_padlock_01", "part_padlock_02", "part_padlock_03")
     try:
         assert wait_until(lambda: base.parts_spawned() >= 2, timeout=120)
         for _ in range(5):
@@ -111,9 +111,9 @@ def test_conveyor_occlusion_identity_stable():
             return True
 
         rule = StandingRule(action=ActionType.PLACE_IN,
-                            object_query=ObjectQuery(color="red"),
+                            object_query=ObjectQuery(category="padlock"),
                             target_id="defect_bin_01",
-                            description="红色零件 → 废料盒",
+                            description="挂锁 → 废料盒",
                             zone=SCENES["conveyor"].pickup_zone)
         assert orch.start_standing(rule)
         ok_count = 0
@@ -124,7 +124,7 @@ def test_conveyor_occlusion_identity_stable():
                 ok_count += 1
             return ok_count >= 12
 
-        assert wait_until(repeated_ok, timeout=300), "遮挡期间发生红件 identity 互换"
+        assert wait_until(repeated_ok, timeout=300), "遮挡期间发生挂锁 identity 互换"
     finally:
         orch.cancel()
         orch.wait(90)
@@ -141,7 +141,7 @@ def test_perceived_world_model_logger_path():
         session.world.logger = NullLogger()
         session.settle(30)
         pos = session.world.positions()
-        assert "red_cube_01" in pos
+        assert "apple_01" in pos
         assert session.world.viz_frame() is not None
     finally:
         env.close()

@@ -157,6 +157,8 @@ class DialogueManager:
             return self._handle_control(intent, snapshot)
         if intent.intent == IntentType.TEACH and intent.taught:
             return self._handle_teach(intent, snapshot)
+        if intent.intent == IntentType.CORRECT:
+            return self._handle_correct(intent, snapshot)
         if intent.intent in (IntentType.CHITCHAT, IntentType.UNSUPPORTED):
             return DialogueTurn(reply=intent.reply_text or "好的。", state=self.state)
         if intent.intent == IntentType.CLARIFY_ANSWER and self._queue:
@@ -178,8 +180,38 @@ class DialogueManager:
                 for t in tasks
             ]
             return self._resolve_queue(snapshot)
-        return DialogueTurn(reply="我没太理解，你可以说：把红色方块放进左边盒子。",
+        return DialogueTurn(reply="我没太理解，你可以说：把苹果放进左边盒子。",
                             state=self.state)
+
+    def ask_low_conf(self, position, snapshot: list[dict],
+                     guessed_label: str | None = None) -> DialogueTurn:
+        """感知层检出低置信时主动问询（相对空间锚定）。"""
+        from lingxi.dialogue.spatial import low_conf_question
+
+        reply = low_conf_question(position, snapshot, guessed_label=guessed_label)
+        self.state = DialogueState.WAITING_CLARIFICATION
+        self._last_question = reply
+        return DialogueTurn(reply=reply, state=self.state)
+
+    def _handle_correct(self, intent, snapshot: list[dict]) -> DialogueTurn:
+        """用户纠错：记下对象与正确标签，提示可进入教学采集（O3 另接）。"""
+        from lingxi.dialogue.spatial import correction_ack
+
+        desc = "那个物体"
+        if intent.object_query is not None:
+            res = resolve_object(intent.object_query, snapshot)
+            if res.status == ResolutionStatus.RESOLVED:
+                desc = describe(res.matched_id)
+            elif res.status == ResolutionStatus.AMBIGUOUS:
+                names = "、".join(describe(c) for c in res.candidates[:3])
+                return DialogueTurn(
+                    reply=f"你说的是哪一个？我看到：{names}。",
+                    state=self.state)
+            elif res.status == ResolutionStatus.NOT_FOUND:
+                return DialogueTurn(reply="我没找到你说的那个物体。", state=self.state)
+        return DialogueTurn(
+            reply=correction_ack(desc, intent.correct_label),
+            state=self.state)
 
     @staticmethod
     def _coerce_action_words(user_text: str, tasks: list) -> list:

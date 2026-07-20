@@ -42,6 +42,7 @@ class Detection:
     shape: str = "cube"
     pixels: int = 0
     bbox: tuple = (0, 0, 0, 0)      # 像素 (x, y, w, h)，标注/UI 用
+    confidence: float = 1.0         # 模型置信度；HSV 默认为 1
 
 
 @dataclass
@@ -65,9 +66,16 @@ def world_points_from_mask(depth_m: np.ndarray, K: np.ndarray, E: np.ndarray,
     return (pc - t) @ R
 
 
+MAX_OBJ_TOP_M = 0.12   # 场景内物体最高点上限；掩码蹭到机械臂时截断异物像素
+                        # （实测：苹果在悬停夹爪下方，掩码含臂像素致 z 虚高 167mm）
+
+
 def center_from_world_points(pw: np.ndarray, half: float,
                              classify_shape: bool = False) -> tuple[np.ndarray, str, float]:
     """顶面带质心定位。返回 (center, shape, half_used)。"""
+    below = pw[pw[:, 2] <= MAX_OBJ_TOP_M]
+    if len(below) >= 8:
+        pw = below
     z_max = pw[:, 2].max()
     top = pw[pw[:, 2] >= z_max - TOP_BAND_M]
     shape, used_half = "cube", half

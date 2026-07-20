@@ -12,7 +12,7 @@ base = env.unwrapped
 steps = int((STATION_Y - SPAWN_Y) / base.belt_step) + base.spawn_every * 4
 session.settle(steps)
 print(f"settled {steps} steps, spawned: {base.parts_spawned()}")
-for pid in ("part_red_01", "part_blue_01", "part_red_02"):
+for pid in ("part_screwdriver_01", "part_hammer_01", "part_screwdriver_02"):
     print(pid, [round(float(v), 3) for v in base.objects[pid].pose.sp.p])
 session.capture_frame()
 iio.imwrite("artifacts/images/conveyor_preview.png", session.last_frame)

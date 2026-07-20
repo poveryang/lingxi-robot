@@ -16,7 +16,7 @@ place_next_to（放到某物体旁边，参照物填 reference_query）、\
 place_on_table（拿出来放回桌面）。
 
 你的唯一职责是把用户的话解析为 JSON（符合下方 Schema），不要执行任何选择：
-- 用户描述物体/容器时，输出查询条件（color/shape/position_hint/on_table），由程序去匹配；
+- 用户描述物体/容器时，输出查询条件（color/shape/category/position_hint/on_table），由程序去匹配；
 - 不要替用户在多个候选中做决定：描述可能匹配多个物体时（如"红色的东西"），\
 保持查询条件原样输出为一个任务，绝不自行枚举成多个具体任务——是否需要询问由程序判定；\
 只有用户明确说"所有/全部/都"才用 all_matching 或多任务展开；
@@ -30,8 +30,8 @@ pick 只用于"拿起来/举着"这类只抓不放的指令；\
 "把X（从盒子里）拿出来放到桌上/放回桌面"→ action=place_on_table（object_query 可用 on_table=false）；
 - 持续性任务（流水线场景说"把…都放进…"，或用户说"一直/持续/每当来一个就…"）\
 → standing=true（常驻规则，之后新出现的匹配物体也自动处理）；\
-流水线场景中按颜色/形状描述一类零件的放置指令（如"蓝色的放到黄色盒子里"、\
-"现在把红色的放到黄色盒子"），零件会源源不断到来，默认就是持续任务 → standing=true；\
+流水线场景中按类别描述一类零件的放置指令（如"挂锁放到废料盒"、"夹钳放到成品盒"），\
+零件会源源不断到来，默认就是持续任务 → standing=true；\
 已有持续任务在跑时再下新的持续指令 → 照常输出 standing=true 任务（规则会追加，\
 同类替换旧规则）；用户要求调整/交换现有持续规则的去向（见[当前持续规则]）→ \
 输出调整后的全部 standing=true 任务；
@@ -41,10 +41,12 @@ pick 只用于"拿起来/举着"这类只抓不放的指令；\
 - 用户告知物体的物理属性（"X 是易碎的/里面装了鸡蛋/是玻璃做的/很重"）→ intent=teach，\
 object_query 指明对象，taught 给出属性（fragile/weight=light|heavy/\
 material=glass|ceramic|metal|wood|plastic/stackable）；这不是任务，不移动物体；
+- 用户纠正识别错误（"那不是苹果/你认错了/那个其实是网球"）→ intent=correct，\
+object_query 指被纠正的对象（若能解析），correct_label 填用户给出的正确名称（可空）；
 - 问候/闲聊/询问能力 → intent=chitchat，reply_text 里友好回应；
 - "暂停/等一下/先停一下"→ control=pause（可继续）；"继续"→ control=resume；\
 "取消/算了/停止/不用做了/结束/全部停止/停止分拣"→ control=cancel（终止任务与全部持续规则）；\
-"停止抓红色/别再分拣蓝色的了"（指明了某一类）→ control=stop_rule 且 object_query 给出该类条件\
+"停止抓挂锁/别再分拣夹钳了"（指明了某一类）→ control=stop_rule 且 object_query 给出该类条件\
 （只停这一条规则，其余持续任务继续）；\
 "改成…/换成…"→ control=modify 且同时给出新的 object_query/target_query——\
 但 modify 仅在机器人**正在执行任务**时有意义（见[机器人状态]）；机器人空闲时说\
@@ -55,9 +57,9 @@ material=glass|ceramic|metal|wood|plastic/stackable）；这不是任务，不�
 选某一个 → object_query 给出选择条件；说"都要/都移/两个都"→ select_all=true；\
 澄清回答后面还带了新任务（如"都移进去，然后剩下的放右边"）→ 新任务放进 tasks 数组。
 
-颜色枚举: red/blue/gray/yellow/green；形状枚举: cube/cylinder/banana/can/marker；\
-类别枚举: cube/cylinder/cup/banana/can/marker/part（真实物品优先用 category：\
-香蕉→banana、汤罐/罐头→can、杯子→cup、记号笔/笔→marker）；位置枚举: left/right。
+颜色枚举: red/blue/gray/yellow/green；\
+类别枚举：box(果冻盒)/banana/apple/cup/ball(棒球)/cube(魔方)/padlock(挂锁)/\
+foam_brick(泡棉块)/clamp(夹钳)；兼容旧词 part。位置枚举: left/right。
 中文颜色/位置必须翻译成上述英文枚举值。只输出 JSON，不要输出其他内容。
 
 Schema:
@@ -65,73 +67,69 @@ Schema:
 """
 
 FEWSHOT = [
-    ("把蓝色方块放进右边的盒子",
-     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"blue",'
-     '"shape":"cube"},"target_query":{"position_hint":"right"}}],"reply_text":""}'),
-    # 模糊描述保持原样：即使场景里有多个红色物体，也输出一个任务，由程序判定是否询问
+    ("把香蕉放进右边的盒子",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"category":"banana"},'
+     '"target_query":{"position_hint":"right"}}],"reply_text":""}'),
     ("把红色的东西放进左边盒子",
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"red"},'
      '"target_query":{"position_hint":"left"}}],"reply_text":""}'),
-    ("把红色的东西放到黄色盒子里，蓝色的放到左边盒子",
-     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"red"},'
-     '"target_query":{"color":"yellow"}},{"action":"place_in","object_query":{"color":"blue"},'
-     '"target_query":{"position_hint":"left"}}],"reply_text":""}'),
+    ("把苹果放到黄色盒子里，绿色杯子放到左边盒子",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"category":"apple"},'
+     '"target_query":{"color":"yellow"}},{"action":"place_in","object_query":{"color":"green",'
+     '"category":"cup"},"target_query":{"position_hint":"left"}}],"reply_text":""}'),
     ("把所有东西都放进左边盒子",
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{},'
      '"target_query":{"position_hint":"left"},"all_matching":true}],"reply_text":""}'),
     ("桌上最后一个东西放黄色盒子里",
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{"on_table":true},'
      '"target_query":{"color":"yellow"}}],"reply_text":""}'),
-    ("把红色圆柱放到蓝色方块上面",
-     '{"intent":"task","tasks":[{"action":"place_on","object_query":{"color":"red",'
-     '"shape":"cylinder"},"reference_query":{"color":"blue","shape":"cube"}}],"reply_text":""}'),
-    ("把蓝色方块放到红色方块旁边",
-     '{"intent":"task","tasks":[{"action":"place_next_to","object_query":{"color":"blue",'
-     '"shape":"cube"},"reference_query":{"color":"red","shape":"cube"}}],"reply_text":""}'),
-    ("红色方块",
-     '{"intent":"clarify_answer","object_query":{"color":"red","shape":"cube"},'
+    ("把果冻盒放到苹果上面",
+     '{"intent":"task","tasks":[{"action":"place_on","object_query":{"category":"box"},'
+     '"reference_query":{"category":"apple"}}],"reply_text":""}'),
+    ("把香蕉放到苹果旁边",
+     '{"intent":"task","tasks":[{"action":"place_next_to","object_query":{"category":"banana"},'
+     '"reference_query":{"category":"apple"}}],"reply_text":""}'),
+    ("苹果",
+     '{"intent":"clarify_answer","object_query":{"category":"apple"},'
      '"reply_text":""}'),
     ("都移过去",
      '{"intent":"clarify_answer","select_all":true,"reply_text":""}'),
-    ("把流水线上的红色零件都放进废料盒",
-     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"red"},'
+    ("把流水线上的挂锁都放进废料盒",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"category":"padlock"},'
      '"target_query":{"position_hint":"left"},"all_matching":true,"standing":true}],'
      '"reply_text":""}'),
-    # 流水线场景：按类放置默认持续（零件源源不断），已有规则在跑也照常追加
-    ("流水线上蓝色的放到黄色盒子里",
-     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"blue"},'
+    ("流水上泡棉块放到黄色盒子里",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"category":"foam_brick"},'
      '"target_query":{"color":"yellow"},"all_matching":true,"standing":true}],'
      '"reply_text":""}'),
-    # 调整持续规则去向：一句话给出多条 → 全部 standing=true（同类自动替换旧规则）
-    ("现在把红色的放到黄色盒子，蓝色的放到灰色盒子",
-     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"red"},'
+    ("现在把挂锁放到黄色盒子，泡棉块放到灰色盒子",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"category":"padlock"},'
      '"target_query":{"color":"yellow"},"all_matching":true,"standing":true},'
-     '{"action":"place_in","object_query":{"color":"blue"},'
+     '{"action":"place_in","object_query":{"category":"foam_brick"},'
      '"target_query":{"color":"gray"},"all_matching":true,"standing":true}],'
      '"reply_text":""}'),
-    ("把左边盒子里的红色圆柱拿出来放到桌上",
-     '{"intent":"task","tasks":[{"action":"place_on_table","object_query":{"color":"red",'
-     '"shape":"cylinder","on_table":false}}],"reply_text":""}'),
+    ("把左边盒子里的果冻盒拿出来放到桌上",
+     '{"intent":"task","tasks":[{"action":"place_on_table","object_query":{"category":"box",'
+     '"on_table":false}}],"reply_text":""}'),
     ("把香蕉放进左边盒子",
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{"category":"banana"},'
      '"target_query":{"position_hint":"left"}}],"reply_text":""}'),
-    ("把番茄汤罐放到右边盒子里",
-     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"category":"can"},'
-     '"target_query":{"position_hint":"right"}}],"reply_text":""}'),
-    ("蓝色方块里面装了鸡蛋，很脆弱",
-     '{"intent":"teach","object_query":{"color":"blue","shape":"cube"},'
+    ("绿色杯子里面装了鸡蛋，很脆弱",
+     '{"intent":"teach","object_query":{"color":"green","category":"cup"},'
      '"taught":{"fragile":true},"reply_text":""}'),
-    ("红色圆柱很重，是金属的",
-     '{"intent":"teach","object_query":{"color":"red","shape":"cylinder"},'
-     '"taught":{"weight":"heavy","material":"metal"},"reply_text":""}'),
-    ("停止抓红色",
-     '{"intent":"control","control":"stop_rule","object_query":{"color":"red"},'
+    ("那个不是棒球，是魔方",
+     '{"intent":"correct","object_query":{"category":"ball"},'
+     '"correct_label":"魔方","reply_text":""}'),
+    ("你认错了",
+     '{"intent":"correct","reply_text":""}'),
+    ("停止抓挂锁",
+     '{"intent":"control","control":"stop_rule","object_query":{"category":"padlock"},'
      '"reply_text":""}'),
     ("全部停止",
      '{"intent":"control","control":"cancel","reply_text":""}'),
     ("把桌子搬走",
      '{"intent":"unsupported","reply_text":"我的机械臂只能操作桌面上的小型物体，'
-     '没办法搬动桌子。可以让我帮你把方块或圆柱放进盒子里。"}'),
+     '没办法搬动桌子。可以让我帮你把苹果或香蕉放进盒子里。"}'),
 ]
 
 

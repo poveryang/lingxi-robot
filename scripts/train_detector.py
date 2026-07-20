@@ -25,22 +25,22 @@ from lingxi.perception.dataset import CLASS_NAMES
 from lingxi.perception.rgbd import HSV_RANGES, MIN_PIXELS
 
 REPO = Path(__file__).resolve().parents[1]
-DATASET = REPO / "artifacts/dataset/desk_v1"
-HOLDOUT = REPO / "artifacts/dataset/desk_holdout"
-OUT_DIR = REPO / "artifacts/models/desk_v1"
+DATASET = REPO / "artifacts/dataset/desk_v3"
+HOLDOUT = REPO / "artifacts/dataset/desk_holdout_v3"
+OUT_DIR = REPO / "artifacts/models/desk_v3"
 SPLIT_SEED = 42
 TRAIN_RATIO = 0.9
 CONF_THRESH = 0.4
 
-# HSV 基线：纯色件有颜色映射；纹理/金属件无可靠映射
+# HSV 基线仅作离线对照（纹理件无可靠映射；运行时已退役 HSV）
 CLASS_TO_HSV: dict[str, str | None] = {
-    "red_cube": "red",
-    "blue_cube": "blue",
-    "red_cylinder": "red",
-    "cup": "green",
+    "gelatin_box": None,
     "banana": "yellow",
-    "soup_can": None,
-    "marker": None,
+    "apple": "red",
+    "cup": "green",
+    "baseball": None,
+    "padlock": None,
+    "foam_brick": None,
 }
 
 
@@ -85,9 +85,21 @@ def make_split(dataset_dir: Path, seed: int = SPLIT_SEED, ratio: float = TRAIN_R
     return train_txt, val_txt
 
 
+def _class_names_for(dataset_dir: Path) -> list[str]:
+    dy = dataset_dir / "data.yaml"
+    if dy.is_file():
+        data = yaml.safe_load(dy.read_text())
+        names = data.get("names")
+        if isinstance(names, dict):
+            return [names[k] for k in sorted(names, key=lambda x: int(x))]
+        if isinstance(names, list):
+            return list(names)
+    return list(CLASS_NAMES)
+
+
 def _write_train_yaml(dataset_dir: Path, out_dir: Path) -> Path:
     """训练用 data.yaml（指向 split 文件）。"""
-    names = {i: n for i, n in enumerate(CLASS_NAMES)}
+    names = {i: n for i, n in enumerate(_class_names_for(dataset_dir))}
     cfg = {
         "path": str(dataset_dir.resolve()),
         "train": "splits/train.txt",
@@ -127,14 +139,23 @@ def train_model(
         seed=SPLIT_SEED,
     )
 
-    run_dir = out_dir / "train_run"
-    src_best = run_dir / "weights" / "best.pt"
-    if not src_best.exists():
-        raise FileNotFoundError(f"训练未产出 best.pt: {src_best}")
+    # ultralytics 有时把 project 嵌进 runs/segment/<project>/…
+    candidates = [
+        out_dir / "train_run" / "weights" / "best.pt",
+        Path("runs/segment") / out_dir / "train_run" / "weights" / "best.pt",
+        Path("runs/segment") / str(out_dir) / "train_run" / "weights" / "best.pt",
+    ]
+    src_best = next((p for p in candidates if p.exists()), None)
+    if src_best is None:
+        # 兜底：全局搜本次 out 相关 best.pt
+        hits = sorted(Path("runs").glob(f"**/{out_dir.name}/**/best.pt"))
+        src_best = hits[-1] if hits else None
+    if src_best is None or not src_best.exists():
+        raise FileNotFoundError(f"训练未产出 best.pt（已查 {candidates}）")
 
     dst_best = out_dir / "best.pt"
     shutil.copy2(src_best, dst_best)
-    print(f"best.pt → {dst_best}")
+    print(f"best.pt → {dst_best} (from {src_best})")
     return dst_best
 
 
@@ -196,10 +217,15 @@ def _hsv_detect_colors(rgb: np.ndarray) -> set[str]:
     return found
 
 
-def evaluate_holdout(model_path: Path, holdout_dir: Path) -> dict:
+def evaluate_holdout(
+    model_path: Path,
+    holdout_dir: Path,
+    class_names: list[str] | None = None,
+) -> dict:
     """留出集逐类检出率（conf≥0.4）+ HSV 基线。"""
     from ultralytics import YOLO
 
+    names = class_names or _class_names_for(holdout_dir)
     model = YOLO(str(model_path))
     images = list_images(holdout_dir)
     if not images:
@@ -217,7 +243,7 @@ def evaluate_holdout(model_path: Path, holdout_dir: Path) -> dict:
         hsv_colors = _hsv_detect_colors(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
 
         for cid in gt:
-            cname = CLASS_NAMES[cid]
+            cname = names[cid]
             yolo_hits[cname].append(cid in yolo_cls)
             hsv_color = CLASS_TO_HSV.get(cname)
             if hsv_color is None:
@@ -227,7 +253,7 @@ def evaluate_holdout(model_path: Path, holdout_dir: Path) -> dict:
 
     def _rates(hits: dict[str, list[bool]]) -> dict[str, float | None]:
         out: dict[str, float | None] = {}
-        for cname in CLASS_NAMES:
+        for cname in names:
             if cname in hits and hits[cname]:
                 out[cname] = sum(hits[cname]) / len(hits[cname])
             else:
@@ -236,6 +262,7 @@ def evaluate_holdout(model_path: Path, holdout_dir: Path) -> dict:
 
     return {
         "n_frames": len(images),
+        "class_names": names,
         "yolo_rates": _rates(yolo_hits),
         "hsv_rates": _rates(hsv_hits),
         "yolo_hits": {k: (sum(v), len(v)) for k, v in yolo_hits.items()},
@@ -325,16 +352,18 @@ def write_eval_md(
     dataset_dir: Path,
     holdout_dir: Path,
     out_dir: Path,
+    class_names: list[str],
     acceptance: dict,
 ) -> Path:
     """写 eval.md 评估报告。"""
     overall = val_metrics["overall"]
     per_class = val_metrics["per_class"]
-    yolo_rates = holdout_metrics["yolo_rates"]
-    hsv_rates = holdout_metrics["hsv_rates"]
+    yolo_rates = holdout_metrics.get("yolo_rates", {})
+    hsv_rates = holdout_metrics.get("hsv_rates", {})
+    model_tag = out_dir.name
 
     lines = [
-        "# desk_v1 YOLO11s-seg 评估报告",
+        f"# {model_tag} YOLO11s-seg 评估报告",
         "",
         f"模型: `{out_dir / 'best.pt'}`",
         f"训练集: `{dataset_dir}`（9:1 划分，seed={SPLIT_SEED}）",
@@ -345,7 +374,7 @@ def write_eval_md(
         "| 类别 | mAP50 | mAP50-95 |",
         "|------|-------|----------|",
     ]
-    for cname in CLASS_NAMES:
+    for cname in class_names:
         m = per_class.get(cname, {})
         lines.append(f"| {cname} | {_f3(m.get('mAP50', 0))} | {_f3(m.get('mAP50-95', 0))} |")
     lines += [
@@ -353,14 +382,14 @@ def write_eval_md(
         "",
         "## 2. 留出集检出率（conf≥0.4）",
         "",
-        f"共 {holdout_metrics['n_frames']} 帧部署视角。",
+        f"共 {holdout_metrics.get('n_frames', 0)} 帧部署视角。",
         "检出率 = 含该类的帧中被检出的比例。",
         "",
         "| 类别 | YOLO | HSV 基线 | GT 帧数 |",
         "|------|------|----------|---------|",
     ]
-    for cname in CLASS_NAMES:
-        hits = holdout_metrics["yolo_hits"].get(cname, (0, 0))
+    for cname in class_names:
+        hits = holdout_metrics.get("yolo_hits", {}).get(cname, (0, 0))
         lines.append(
             f"| {cname} | {_pct(yolo_rates.get(cname))} | {_pct(hsv_rates.get(cname))} | {hits[1]} |"
         )
@@ -381,7 +410,7 @@ def write_eval_md(
         "",
         "## 4. 可视化",
         "",
-        "预览图: `artifacts/models/desk_v1/preview/`（6 张留出集预测）",
+        f"预览图: `{out_dir / 'preview'}/`（6 张留出集预测）",
         "",
         "## 5. 验收结论",
         "",
@@ -389,23 +418,17 @@ def write_eval_md(
 
     val_ok = overall["mAP50"] >= 0.90
     holdout_ok = all(
-        (yolo_rates.get(c) or 0) >= 0.90
-        for c in CLASS_NAMES
-        if c != "marker"
+        (yolo_rates.get(c) or 0) >= 0.90 for c in class_names
     )
     latency_ok = latency["mean_ms"] < 30.0
 
     lines.append(f"- Val mAP50 ≥ 0.90: {'**通过**' if val_ok else '**未通过**'} "
                  f"（实际 {_f3(overall['mAP50'])}）")
-    lines.append(f"- 留出集（除 marker）检出率 ≥ 90%: "
+    lines.append(f"- 留出集检出率 ≥ 90%: "
                  f"{'**通过**' if holdout_ok else '**未通过**'}")
     if not holdout_ok:
-        fails = [c for c in CLASS_NAMES if c != "marker"
-                 and (yolo_rates.get(c) or 0) < 0.90]
+        fails = [c for c in class_names if (yolo_rates.get(c) or 0) < 0.90]
         lines.append(f"  - 未达标类: {', '.join(fails)}")
-    marker_rate = yolo_rates.get("marker")
-    if marker_rate is not None:
-        lines.append(f"- marker（挑战件）检出率: {_pct(marker_rate)}（如实报告）")
     lines.append(f"- 延迟 < 30 ms/帧: {'**通过**' if latency_ok else '**未通过**'} "
                  f"（实际 {latency['mean_ms']:.2f} ms）")
 
@@ -444,6 +467,7 @@ def main():
     dataset_dir = Path(args.dataset)
     holdout_dir = Path(args.holdout)
     out_dir = Path(args.out)
+    class_names = _class_names_for(dataset_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     make_split(dataset_dir)
@@ -459,18 +483,22 @@ def main():
     print("评估 val mAP …")
     val_metrics = evaluate_val(best_pt, data_yaml)
 
-    print("评估留出集 …")
-    holdout_metrics = evaluate_holdout(best_pt, holdout_dir)
-
-    print("测延迟 …")
-    latency = benchmark_latency(best_pt, holdout_dir)
-
-    print("生成预览 …")
-    generate_previews(best_pt, holdout_dir, out_dir)
+    holdout_metrics = {}
+    latency = {"mean_ms": 0.0}
+    if holdout_dir.is_dir() and list((holdout_dir / "images").glob("*.png")):
+        print("评估留出集 …")
+        holdout_metrics = evaluate_holdout(best_pt, holdout_dir, class_names=class_names)
+        print("测延迟 …")
+        latency = benchmark_latency(best_pt, holdout_dir)
+        print("生成预览 …")
+        generate_previews(best_pt, holdout_dir, out_dir)
+    else:
+        print(f"跳过留出集（缺失或空目录）: {holdout_dir}")
 
     write_eval_md(
         val_metrics, holdout_metrics, latency,
         dataset_dir=dataset_dir, holdout_dir=holdout_dir, out_dir=out_dir,
+        class_names=class_names,
         acceptance={},
     )
 

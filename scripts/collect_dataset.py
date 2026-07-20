@@ -21,6 +21,10 @@ import sapien
 import torch
 
 from lingxi.perception.dataset import (
+    ACTOR_TO_CLASS,
+    CLASS_NAMES,
+    CONVEYOR_ACTOR_TO_CLASS,
+    CONVEYOR_CLASS_NAMES,
     build_actor_seg_lookup,
     contact_sheet,
     count_instances,
@@ -33,6 +37,12 @@ from lingxi.perception.dataset import (
 from lingxi.scene.registry import build_scene
 from lingxi.simulation.desk_scene import OBJECT_LAYOUT
 from mani_skill.utils import sapien_utils
+
+
+def _class_maps(scene: str):
+    if scene == "conveyor":
+        return CONVEYOR_CLASS_NAMES, CONVEYOR_ACTOR_TO_CLASS
+    return CLASS_NAMES, ACTOR_TO_CLASS
 
 # 与 desk_scene hand_camera 局部位姿一致
 CAM_LOCAL = sapien.Pose(
@@ -54,7 +64,95 @@ WORKSPACE_CENTER = np.array([-0.05, 0.0, 0.05], dtype=np.float64)
 FREE_AZIM_DEG = (-40.0, 40.0)
 FREE_DIST_M = (0.75, 1.10)
 FREE_HEIGHT_M = (0.45, 0.70)
+# 流水线 front_camera 部署位（与 conveyor_scene 一致）
+CONVEYOR_DEPLOY_EYE = np.array([0.85, -0.60, 0.90], dtype=np.float64)
+CONVEYOR_DEPLOY_TARGET = np.array([0.0, 0.0, 0.05], dtype=np.float64)
+CONVEYOR_AZIM_DEG = (-35.0, 35.0)
+CONVEYOR_DIST_FRAC = (0.8, 1.2)
+CONVEYOR_HEIGHT_DELTA_M = (-0.15, 0.15)
+CONVEYOR_TARGET_Y = (-0.55, 0.55)
+CONVEYOR_MIN_MASK_PX = 300
+CONVEYOR_MIN_CLASS_INSTANCES = 400
+BORDER_MARGIN_PX = 3
 AZIM_HIST_EDGES = list(range(-180, 181, 45))
+
+
+def _conveyor_deploy_geometry() -> tuple[float, float, float]:
+    delta = CONVEYOR_DEPLOY_EYE - CONVEYOR_DEPLOY_TARGET
+    dist = float(np.linalg.norm(delta))
+    azim = math.degrees(math.atan2(delta[1], delta[0]))
+    return dist, azim, float(CONVEYOR_DEPLOY_EYE[2])
+
+
+def sample_conveyor_target(rng: np.random.Generator) -> np.ndarray:
+    c = CONVEYOR_DEPLOY_TARGET.copy()
+    c[0] += float(rng.uniform(-0.04, 0.04))
+    c[1] = float(rng.uniform(*CONVEYOR_TARGET_Y))
+    c[2] = float(rng.uniform(0.03, 0.06))
+    return c
+
+
+def sample_conveyor_view(rng: np.random.Generator, target: np.ndarray):
+    """以部署 front_camera 为中心：方位 ±35°、距离 0.8~1.2×、高度 ±0.15m。"""
+    deploy_dist, deploy_azim, deploy_eye_z = _conveyor_deploy_geometry()
+    azim_deg = deploy_azim + float(rng.uniform(*CONVEYOR_AZIM_DEG))
+    dist = deploy_dist * float(rng.uniform(*CONVEYOR_DIST_FRAC))
+    eye_z = deploy_eye_z + float(rng.uniform(*CONVEYOR_HEIGHT_DELTA_M))
+    azim = math.radians(azim_deg)
+    dz = eye_z - target[2]
+    horiz_sq = dist * dist - dz * dz
+    if horiz_sq < 0.01:
+        return None
+    horiz = math.sqrt(horiz_sq)
+    eye = np.array([
+        target[0] + horiz * math.cos(azim),
+        target[1] + horiz * math.sin(azim),
+        eye_z,
+    ], dtype=np.float64)
+    actual_dist = float(np.linalg.norm(eye - target))
+    elev = math.degrees(math.atan2(dz, horiz + 1e-9))
+    actual_azim = math.degrees(math.atan2(eye[1] - target[1], eye[0] - target[0]))
+    return eye, target, actual_dist, elev, actual_azim
+
+
+def _mask_area(seg: np.ndarray, seg_id: int) -> int:
+    return int((seg == seg_id).sum())
+
+
+def _mask_touches_border(seg: np.ndarray, seg_id: int, margin: int = BORDER_MARGIN_PX) -> bool:
+    mask = seg == seg_id
+    if not mask.any():
+        return False
+    ys, xs = np.nonzero(mask)
+    h, w = seg.shape[:2]
+    return (int(xs.min()) <= margin or int(xs.max()) >= w - 1 - margin
+            or int(ys.min()) <= margin or int(ys.max()) >= h - 1 - margin)
+
+
+def validate_conveyor_frame(
+    seg: np.ndarray,
+    seg_lookup: dict[int, int],
+    *,
+    min_mask_px: int = CONVEYOR_MIN_MASK_PX,
+) -> tuple[bool, list[int]]:
+    """质量门：≥1 件且掩码≥min_mask_px，且合格件不贴边裁切。"""
+    if seg.ndim == 3:
+        seg = seg[..., 0]
+    areas: list[int] = []
+    has_valid = False
+    for seg_id in seg_lookup:
+        area = _mask_area(seg, seg_id)
+        if area == 0:
+            continue
+        areas.append(area)
+        if area < min_mask_px:
+            continue
+        if _mask_touches_border(seg, seg_id):
+            return False, areas
+        has_valid = True
+    if not has_valid:
+        return False, areas
+    return True, areas
 
 
 def _to_sapien_pose(ms_pose) -> sapien.Pose:
@@ -327,7 +425,7 @@ def finalize_merged_stats(
         counts, _ = np.histogram(arr, bins=edges)
         return {"edges": list(edges), "counts": [int(x) for x in counts]}
 
-    from lingxi.perception.dataset import CLASS_NAMES
+    names = old_stats.get("class_names") or CLASS_NAMES
 
     stats = {
         "n_frames": n_total,
@@ -335,7 +433,7 @@ def finalize_merged_stats(
         "n_ik_ok": int(old_stats.get("n_ik_ok", 0)),
         "ik_success_rate": old_stats.get("ik_success_rate", 0.0),
         "instances_per_class": {
-            k: int(class_counts.get(k, 0)) for k in CLASS_NAMES
+            k: int(class_counts.get(k, 0)) for k in names
         },
         "distance_m": _hist(dist, [0.3, 0.45, 0.55, 0.7, 0.85, 1.0, 1.15, 1.3]),
         "elevation_deg": _hist(elev, [20, 30, 40, 50, 60, 70, 80]),
@@ -346,7 +444,7 @@ def finalize_merged_stats(
                 "counts": merged_azim_counts,
             },
         },
-        "class_names": old_stats.get("class_names") or CLASS_NAMES,
+        "class_names": names,
         "last_batch": {
             "mode": collection_mode,
             "n_frames": n_batch,
@@ -370,30 +468,45 @@ def finalize_merged_stats(
 
 def collect_free_camera(args):
     """部署位标定采集：自由相机在 front_camera 视角域采样，不经 IK。"""
+    import os
+    os.environ.setdefault("LINGXI_PERCEPTION", "groundtruth")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(args.seed)
+    scene = getattr(args, "scene", "desk")
+    class_names, actor_map = _class_maps(scene)
 
-    print(f"部署位标定采集 free_camera=True random_layout={args.random_layout} …")
-    _, env, session = build_scene(
-        "desk",
-        seed=args.seed,
-        spawn_noise=args.spawn_noise,
-        wrist_camera=False,
-        random_layout=args.random_layout,
-    )
+    print(f"部署位标定采集 scene={scene} free_camera=True "
+          f"random_layout={args.random_layout} …")
+    kw = dict(seed=args.seed)
+    if scene == "desk":
+        kw.update(spawn_noise=args.spawn_noise, wrist_camera=False,
+                  random_layout=args.random_layout)
+    elif scene == "conveyor":
+        kw.update(collect_layout=True)
+    _, env, session = build_scene(scene, **kw)
     base = env.unwrapped
     assert "front_camera" in base.scene.sensors, "front_camera 未挂载"
-    seg_lookup = build_actor_seg_lookup(base.segmentation_id_map)
+    seg_lookup = build_actor_seg_lookup(base.segmentation_id_map, actor_map)
     print(f"可标注 seg id → class: {seg_lookup}")
 
     distances: list[float] = []
     elevations: list[float] = []
     azimuths: list[float] = []
     overlay_paths: list[Path] = []
+    class_counts: Counter = Counter()
+    mask_pixel_areas: list[int] = []
     n_ok = 0
     n_attempts = 0
     layout_every = max(1, args.views_per_layout)
+    min_mask_px = getattr(args, "min_mask_pixels", CONVEYOR_MIN_MASK_PX)
+    min_class_inst = getattr(args, "min_class_instances", CONVEYOR_MIN_CLASS_INSTANCES)
+    enforce_class_quota = scene == "conveyor" and min_class_inst > 0
+
+    def _class_targets_met() -> bool:
+        if not enforce_class_quota:
+            return True
+        return all(class_counts.get(c, 0) >= min_class_inst for c in class_names)
 
     start_idx = 0
     if args.append:
@@ -407,46 +520,77 @@ def collect_free_camera(args):
                 for p in d.glob("*"):
                     p.unlink()
 
-    max_attempts = args.frames * args.max_tries_per_frame
-    while n_ok < args.frames and n_attempts < max_attempts:
+    max_attempts = max(args.frames, 1) * args.max_tries_per_frame
+    if scene == "conveyor":
+        max_attempts = max(max_attempts, args.frames * args.max_tries_per_frame * 3)
+    while ((n_ok < args.frames or not _class_targets_met()) and n_attempts < max_attempts):
         if n_ok % layout_every == 0:
             env.reset(seed=int(rng.integers(0, 1_000_000_000)))
             session.sync_after_reset()
-            session.settle(16 if args.random_layout else 6)
-            seg_lookup = build_actor_seg_lookup(base.segmentation_id_map)
+            if scene == "conveyor":
+                session.settle(24)
+                if hasattr(base, "collect_layout_overlap") and base.collect_layout_overlap():
+                    n_attempts += 1
+                    continue
+            else:
+                session.settle(16 if args.random_layout else 6)
+            seg_lookup = build_actor_seg_lookup(base.segmentation_id_map, actor_map)
 
-        target = sample_free_target(rng)
-        sampled = sample_free_view(rng, target)
-        n_attempts += 1
-        if sampled is None:
-            continue
-        eye, target, dist, elev, azim = sampled
-        cam_ms = sapien_utils.look_at(eye.tolist(), target.tolist())
-        cam_world = _to_sapien_pose(cam_ms)
-        set_free_camera_pose(base, cam_world)
+        if scene == "conveyor":
+            target = sample_conveyor_target(rng)
+            sampled = sample_conveyor_view(rng, target)
+            n_attempts += 1
+            if sampled is None:
+                continue
+            eye, target, dist, elev, azim = sampled
+            cam_ms = sapien_utils.look_at(eye.tolist(), target.tolist())
+            cam_world = _to_sapien_pose(cam_ms)
+            set_free_camera_pose(base, cam_world)
+        else:
+            target = sample_free_target(rng)
+            sampled = sample_free_view(rng, target)
+            n_attempts += 1
+            if sampled is None:
+                continue
+            eye, target, dist, elev, azim = sampled
+            cam_ms = sapien_utils.look_at(eye.tolist(), target.tolist())
+            cam_world = _to_sapien_pose(cam_ms)
+            set_free_camera_pose(base, cam_world)
+            dist, elev, azim = measure_cam_geometry_from_eye(
+                np.asarray(cam_world.p, dtype=np.float64), target)
 
-        dist, elev, azim = measure_cam_geometry_from_eye(
-            np.asarray(cam_world.p, dtype=np.float64), target)
         rgb, seg = capture_free(base)
-        lines = mask_to_yolo_polygons(seg, seg_lookup)
+        if scene == "conveyor":
+            ok_frame, areas = validate_conveyor_frame(
+                seg, seg_lookup, min_mask_px=min_mask_px)
+            if not ok_frame:
+                continue
+            mask_pixel_areas.extend(areas)
+        lines = mask_to_yolo_polygons(
+            seg, seg_lookup,
+            min_pixels=min_mask_px if scene == "conveyor" else 30)
         if len(lines) < args.min_instances:
             continue
 
         stem = f"{start_idx + n_ok:05d}"
         ov = None
         if args.pilot or (n_ok < args.overlay_limit):
-            ov = overlay_masks(rgb, seg, seg_lookup)
+            ov = overlay_masks(rgb, seg, seg_lookup, class_names=class_names)
         write_yolo_sample(out, stem, rgb, lines, overlay=ov)
         if ov is not None:
             overlay_paths.append(out / "overlays" / f"{stem}.png")
 
+        class_counts.update(count_instances(lines, class_names=class_names))
         distances.append(dist)
         elevations.append(elev)
         azimuths.append(azim)
         n_ok += 1
-        if n_ok % 50 == 0 or n_ok == args.frames:
+        if n_ok % 50 == 0 or n_ok == args.frames or _class_targets_met():
+            extra = ""
+            if scene == "conveyor":
+                extra = f"  实例 {dict(class_counts)}"
             print(f"  已采 {n_ok}/{args.frames}  尝试 {n_attempts}  "
-                  f"距 {np.mean(distances):.2f}m  方位 {np.mean(azimuths):.1f}°")
+                  f"距 {np.mean(distances):.2f}m  方位 {np.mean(azimuths):.1f}°{extra}")
 
     if args.append:
         stats = finalize_merged_stats(
@@ -455,18 +599,30 @@ def collect_free_camera(args):
         )
         print(f"（追加）本批 {n_ok} 帧，目录合计 {stats['n_frames']} 帧")
     else:
-        class_counts = Counter()
+        final_counts = Counter()
         for lp in sorted((out / "labels").glob("*.txt")):
-            class_counts.update(count_instances(
-                [ln for ln in lp.read_text().splitlines() if ln.strip()]))
+            final_counts.update(count_instances(
+                [ln for ln in lp.read_text().splitlines() if ln.strip()],
+                class_names=class_names))
         stats = summarize_stats(
-            out, class_counts, distances, elevations, n_ok, n_attempts, 0,
-            azimuths_deg=azimuths,
+            out, final_counts, distances, elevations, n_ok, n_attempts, 0,
+            azimuths_deg=azimuths, class_names=class_names,
         )
         stats["collection_mode"] = "free_camera_deploy"
+        if scene == "conveyor" and mask_pixel_areas:
+            arr = np.asarray(mask_pixel_areas, dtype=np.float64)
+            edges = [0, 300, 500, 800, 1200, 2000, 5000, 100000]
+            counts, _ = np.histogram(arr, bins=edges)
+            stats["mask_pixels"] = {
+                "count": int(arr.size),
+                "mean": float(arr.mean()),
+                "min": float(arr.min()),
+                "max": float(arr.max()),
+                "histogram": {"edges": edges, "counts": [int(x) for x in counts]},
+            }
         (out / "stats.json").write_text(json.dumps(stats, indent=2, ensure_ascii=False))
 
-    write_data_yaml(out)
+    write_data_yaml(out, class_names=class_names)
     all_overlays = sorted((out / "overlays").glob("*.png")) if (out / "overlays").exists() else []
     if all_overlays:
         step = max(1, len(all_overlays) // 12)
@@ -488,9 +644,15 @@ def collect_free_camera(args):
 
 
 def collect(args):
+    import os
+    os.environ.setdefault("LINGXI_PERCEPTION", "groundtruth")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(args.seed)
+    scene = getattr(args, "scene", "desk")
+    if scene != "desk":
+        raise SystemExit("腕装 IK 采集仅支持 --scene desk；流水线请用 --free-camera")
+    class_names, actor_map = _class_maps(scene)
 
     print(f"构建桌面场景 wrist_camera=True random_layout={args.random_layout} "
           f"spawn_noise={args.spawn_noise} …")
@@ -504,7 +666,7 @@ def collect(args):
     base = env.unwrapped
     assert "hand_camera" in base.scene.sensors, "hand_camera 未挂载"
     t_hand_tcp = _hand_to_tcp(base)
-    seg_lookup = build_actor_seg_lookup(base.segmentation_id_map)
+    seg_lookup = build_actor_seg_lookup(base.segmentation_id_map, actor_map)
     print(f"可标注 seg id → class: {seg_lookup}")
 
     class_counts: Counter = Counter()
@@ -540,7 +702,7 @@ def collect(args):
             session.sync_after_reset()
             session.settle(16 if args.random_layout else 6)
             t_hand_tcp = _hand_to_tcp(base)
-            seg_lookup = build_actor_seg_lookup(base.segmentation_id_map)
+            seg_lookup = build_actor_seg_lookup(base.segmentation_id_map, actor_map)
 
         azim_bin = pick_azim_bin(
             rng, azim_bin_counts, azim_cooldown, allowed_bins=args.azim_bins)
@@ -575,12 +737,12 @@ def collect(args):
         stem = f"{start_idx + n_ok:05d}"
         ov = None
         if args.pilot or (n_ok < args.overlay_limit):
-            ov = overlay_masks(rgb, seg, seg_lookup)
+            ov = overlay_masks(rgb, seg, seg_lookup, class_names=class_names)
         write_yolo_sample(out, stem, rgb, lines, overlay=ov)
         if ov is not None:
             overlay_paths.append(out / "overlays" / f"{stem}.png")
 
-        class_counts.update(count_instances(lines))
+        class_counts.update(count_instances(lines, class_names=class_names))
         distances.append(dist)
         elevations.append(elev)
         azimuths.append(azim)
@@ -606,9 +768,9 @@ def collect(args):
     else:
         stats = summarize_stats(
             out, class_counts, distances, elevations, n_ok, n_attempts, n_ik,
-            azimuths_deg=azimuths,
+            azimuths_deg=azimuths, class_names=class_names,
         )
-    write_data_yaml(out)
+    write_data_yaml(out, class_names=class_names)
     sheet_src = overlay_paths[:30] if overlay_paths else sorted(
         (out / "images").glob("*.png"))[:30]
     if sheet_src:
@@ -627,8 +789,9 @@ def main():
     ap = argparse.ArgumentParser(description="腕装/自由相机 YOLO-seg 数据采集")
     ap.add_argument("--free-camera", action="store_true", dest="free_camera",
                     help="部署位标定：自由相机采样（不经 IK，补 +x 部署视角域）")
+    ap.add_argument("--scene", type=str, default="desk", choices=("desk", "conveyor"))
     ap.add_argument("--frames", type=int, default=20)
-    ap.add_argument("--out", type=str, default="artifacts/dataset/desk_pilot")
+    ap.add_argument("--out", type=str, default="artifacts/dataset/desk_v3")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--spawn-noise", type=float, default=0.0, dest="spawn_noise",
                     help="固定布局上的 xy 微扰；与 --random-layout 互斥时优先 random")
@@ -641,6 +804,12 @@ def main():
     ap.add_argument("--overlay-limit", type=int, default=24,
                     help="非 pilot 时最多写多少张 overlay")
     ap.add_argument("--min-instances", type=int, default=2, dest="min_instances")
+    ap.add_argument("--min-mask-pixels", type=int, default=CONVEYOR_MIN_MASK_PX,
+                    dest="min_mask_pixels",
+                    help="流水线质量门：单件掩码最小像素（默认 300）")
+    ap.add_argument("--min-class-instances", type=int, default=CONVEYOR_MIN_CLASS_INSTANCES,
+                    dest="min_class_instances",
+                    help="流水线每类实例总数下限（默认 400）")
     ap.add_argument("--max-tries-per-frame", type=int, default=60,
                     dest="max_tries_per_frame",
                     help="每帧最大尝试次数（全方位采样 IK 失败更多，默认 60）")
@@ -653,6 +822,8 @@ def main():
         args.azim_bins = [int(x) for x in args.azim_bins.split(",")]
     else:
         args.azim_bins = None
+    if args.scene == "conveyor":
+        args.min_instances = 1
     if args.free_camera:
         collect_free_camera(args)
     else:

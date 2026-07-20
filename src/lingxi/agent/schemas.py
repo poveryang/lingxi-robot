@@ -16,7 +16,8 @@ class IntentType(str, Enum):
     TASK = "task"                      # 新任务：抓取/放置类
     CLARIFY_ANSWER = "clarify_answer"  # 对澄清问题的回答
     CONTROL = "control"                # 暂停/继续/取消/修改
-    TEACH = "teach"                    # 教属性（"蓝色方块里是鸡蛋，很脆弱"）
+    TEACH = "teach"                    # 教属性（"绿色杯子很脆弱"）
+    CORRECT = "correct"                # 纠错（"那个不是苹果/你认错了"）
     CHITCHAT = "chitchat"              # 问候、闲聊、询问能力
     UNSUPPORTED = "unsupported"        # 超出能力范围的请求
 
@@ -32,11 +33,17 @@ class ActionType(str, Enum):
 class ObjectQuery(BaseModel):
     """对可抓取物体的描述条件（全部可选，程序按交集匹配）。"""
     color: Optional[Literal["red", "blue", "gray", "yellow", "green"]] = None
-    shape: Optional[Literal["cube", "cylinder", "banana", "can", "marker"]] = None
-    # 真实物品优先用类别描述（"香蕉/汤罐/杯子/记号笔"）
-    category: Optional[Literal["cube", "cylinder", "cup", "banana",
-                               "can", "marker", "part"]] = None
-    object_id: Optional[str] = None  # 用户明确指名时（如"红色方块"唯一解析后追问）
+    shape: Optional[Literal[
+        "box", "banana", "apple", "rubiks", "cup", "ball",
+        "padlock", "foam_brick", "wrench",
+        "cube", "cylinder", "can", "marker", "clamp",
+    ]] = None
+    # 真实物品优先用类别描述
+    category: Optional[Literal[
+        "box", "banana", "apple", "cube", "cup", "ball",
+        "padlock", "foam_brick", "clamp", "part",
+    ]] = None
+    object_id: Optional[str] = None
     # 状态条件："桌上剩下的/最后一个"→ on_table=true；"盒子里的"→ on_table=false
     on_table: Optional[bool] = None
 
@@ -89,6 +96,8 @@ class UserIntent(BaseModel):
     control: Optional[ControlType] = None
     # intent=teach 时：object_query 指明对象，taught 给出属性补丁（None 键忽略）
     taught: Optional[TaughtAttributes] = None
+    # intent=correct：object_query=被指认的对象；correct_label=用户给出的正确名称（可空）
+    correct_label: Optional[str] = None
     reply_text: str = Field(default="", description="给用户的自然语言答复（chitchat/unsupported 时必填）")
 
 

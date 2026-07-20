@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """阶段 B 验收：不接 LLM 的确定性技能闭环。
 
-pick(red_cube_01) → place_in(red_cube_01, left_bin_01) → verify(inside)
+pick(apple_01) → place_in(apple_01, left_bin_01) → verify(inside)
 
 用法：
   uv run python scripts/run_scripted_demo.py            # 单次 + 存视频
@@ -59,7 +59,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("-n", "--runs", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--object", default="red_cube_01")
+    parser.add_argument("--object", default="apple_01")
     parser.add_argument("--target", default="left_bin_01")
     parser.add_argument("--vary-seed", action="store_true",
                         help="每次运行使用不同种子（seed+i）")

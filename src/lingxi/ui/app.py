@@ -390,9 +390,34 @@ class LingxiApp:
                 if ev.kind == "plan_failed" or "协助" in ev.message:
                     threading.Thread(target=self._speak, args=(ev.message,),
                                      daemon=True).start()
+        self._maybe_ask_low_conf()
         tts = self._tts_out.popleft() if self._tts_out else gr.skip()
         return (self.history(), self.camera_frame(), self.status_text(),
                 self.percep_frame(), tts)
+
+    def _maybe_ask_low_conf(self):
+        """O1：空闲且感知有低置信检测时，用相对空间话术主动问询（每会话最多一次）。"""
+        from lingxi.dialogue.manager import DialogueState
+        from lingxi.execution.orchestrator import RobotState
+
+        if getattr(self, "_low_conf_asked", False):
+            return
+        if self.orch.state != RobotState.IDLE:
+            return
+        if self.dm.state == DialogueState.WAITING_CLARIFICATION:
+            return
+        world = self.session.world
+        lows = getattr(world, "last_low_conf", None) or []
+        if not lows:
+            return
+        det = lows[0]
+        label = getattr(det, "shape", None)
+        with self._dm_lock:
+            turn = self.dm.ask_low_conf(det.position, self.orch.snapshot(),
+                                        guessed_label=label)
+        self._low_conf_asked = True
+        self._append("assistant", turn.reply)
+        threading.Thread(target=self._speak, args=(turn.reply,), daemon=True).start()
 
 
 def build_app(seed: int = 42) -> gr.Blocks:

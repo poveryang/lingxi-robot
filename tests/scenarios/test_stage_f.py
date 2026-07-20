@@ -25,10 +25,11 @@ def wait_until(pred, timeout=120.0, interval=0.2):
     return False
 
 
-@pytest.fixture()
-def conveyor(tmp_path):
+@pytest.fixture(scope="module")
+def conveyor(tmp_path_factory):
     from lingxi.obs import JsonlLogger
 
+    tmp_path = tmp_path_factory.mktemp("stage_f")
     spec, env, session = build_scene("conveyor", seed=42)
     session.capture_every = 10**9  # 测试不录像
     events = []
@@ -42,6 +43,17 @@ def conveyor(tmp_path):
     env.close()
 
 
+@pytest.fixture(autouse=True)
+def _reset_conveyor_between(conveyor):
+    env, session, orch, events = conveyor
+    orch.cancel()
+    orch.wait(90)
+    env.reset(seed=42)
+    session.sync_after_reset()
+    events.clear()
+    yield
+
+
 class TestConveyorScene:
     def test_belt_runs_before_any_rule(self, conveyor):
         """产线常开：没有任何对话/规则，常开监控线程也应推动皮带送料。"""
@@ -50,9 +62,9 @@ class TestConveyorScene:
         assert orch.state == RobotState.IDLE and not orch.standing_rules
         assert wait_until(lambda: base.parts_spawned() >= 2, timeout=120), \
             "空闲状态下零件应自动入场（常开线程步进世界）"
-        y0 = float(base.objects["part_red_01"].pose.sp.p[1])
+        y0 = float(base.objects["part_padlock_01"].pose.sp.p[1])
         assert wait_until(
-            lambda: float(base.objects["part_red_01"].pose.sp.p[1]) > y0 + 0.03,
+            lambda: float(base.objects["part_padlock_01"].pose.sp.p[1]) > y0 + 0.03,
             timeout=60), "皮带应持续输送零件前进"
 
     def test_parts_spawn_and_queue(self, conveyor):
@@ -61,13 +73,13 @@ class TestConveyorScene:
         # 常开线程自行步进世界（主线程严禁 settle，避免并发 env.step），等队首到工位
         ok = wait_until(
             lambda: base.parts_spawned() >= 4
-            and abs(float(base.objects["part_red_01"].pose.sp.p[1]) - STATION_Y) < 0.02,
+            and abs(float(base.objects["part_padlock_01"].pose.sp.p[1]) - STATION_Y) < 0.02,
             timeout=180)
         assert ok, "队首零件应抵达检测工位且后续零件持续入场"
-        p1 = base.objects["part_red_01"].pose.sp.p
+        p1 = base.objects["part_padlock_01"].pose.sp.p
         assert abs(p1[0] - BELT_X_CENTER) <= LATERAL_SCATTER + 0.02, \
             "零件应落在带宽内（x 向允许散布）"
-        p2 = base.objects["part_blue_01"].pose.sp.p
+        p2 = base.objects["part_foam_brick_01"].pose.sp.p
         assert p2[1] < p1[1] - QUEUE_GAP / 2, "后车应与前车保持间距"
 
 
@@ -75,61 +87,57 @@ class TestStandingRule:
     def test_continuous_sorting(self, conveyor):
         env, session, orch, events = conveyor
         rule = StandingRule(action=ActionType.PLACE_IN,
-                            object_query=ObjectQuery(color="red"),
+                            object_query=ObjectQuery(category="padlock"),
                             target_id="defect_bin_01",
-                            description="红色零件 → 废料盒",
+                            description="挂锁 → 废料盒",
                             zone=SCENES["conveyor"].pickup_zone)
         assert orch.start_standing(rule)
         assert orch.state in (RobotState.MONITORING, RobotState.EXECUTING)
 
         ok = wait_until(
-            lambda: session.world.containment("part_red_01") == "defect_bin_01"
-            and session.world.containment("part_red_02") == "defect_bin_01",
+            lambda: session.world.containment("part_padlock_01") == "defect_bin_01"
+            and session.world.containment("part_padlock_02") == "defect_bin_01",
             timeout=180)
-        assert ok, "两个红色零件应被自动分拣进废料盒"
-        # 蓝色零件不应被动过
-        assert session.world.containment("part_blue_01") is None
-        # 停止监控
+        assert ok, "两个挂锁应被自动分拣进废料盒"
+        assert session.world.containment("part_foam_brick_01") is None
         assert orch.cancel()
         assert wait_until(lambda: orch.state == RobotState.IDLE, timeout=60)
         assert any(e.kind == "standing_stopped" for e in events)
         assert any("发现" in e.message for e in events if e.kind == "say")
 
     def test_multi_rule_add_and_stop_single(self, conveyor):
-        """多规则常驻：红蓝两条规则并行分拣；停掉红色后蓝色继续、红件放行。"""
+        """多规则常驻：挂锁/泡棉块并行；停掉挂锁后泡棉块继续、挂锁放行。"""
         env, session, orch, events = conveyor
         zone = SCENES["conveyor"].pickup_zone
         red = StandingRule(action=ActionType.PLACE_IN,
-                           object_query=ObjectQuery(color="red"),
+                           object_query=ObjectQuery(category="padlock"),
                            target_id="defect_bin_01",
-                           description="红色零件 → 废料盒", zone=zone)
+                           description="挂锁 → 废料盒", zone=zone)
         blue = StandingRule(action=ActionType.PLACE_IN,
-                            object_query=ObjectQuery(color="blue"),
+                            object_query=ObjectQuery(category="foam_brick"),
                             target_id="good_bin_01",
-                            description="蓝色零件 → 成品盒", zone=zone)
+                            description="泡棉块 → 成品盒", zone=zone)
         assert orch.start_standing(red)
-        assert orch.start_standing(blue)   # 监控中热追加第二条规则
+        assert orch.start_standing(blue)
         assert len(orch.standing_rules) == 2
 
         ok = wait_until(
-            lambda: session.world.containment("part_red_01") == "defect_bin_01"
-            and session.world.containment("part_blue_01") == "good_bin_01",
+            lambda: session.world.containment("part_padlock_01") == "defect_bin_01"
+            and session.world.containment("part_foam_brick_01") == "good_bin_01",
             timeout=240)
-        assert ok, "两条规则应并行工作：红入废料盒、蓝入成品盒"
+        assert ok, "两条规则应并行工作：挂锁入废料盒、泡棉块入成品盒"
 
-        # 停掉红色这一条，蓝色规则继续
-        assert orch.stop_rule(ObjectQuery(color="red")) is not None
+        assert orch.stop_rule(ObjectQuery(category="padlock")) is not None
         assert len(orch.standing_rules) == 1
         n_events = len(events)
         ok = wait_until(
-            lambda: session.world.containment("part_blue_02") == "good_bin_01",
+            lambda: session.world.containment("part_foam_brick_02") == "good_bin_01",
             timeout=240)
-        assert ok, "停掉红色规则后蓝色分拣应继续"
-        # 停止红色规则之后，红件应被放行而不是入盒
+        assert ok, "停掉挂锁规则后泡棉块分拣应继续"
         assert wait_until(
-            lambda: any("红色" in e.message and "放行" in e.message
+            lambda: any("挂锁" in e.message and "放行" in e.message
                         for e in events[n_events:] if e.kind == "say"),
-            timeout=240), "无规则认领的红件应在工位被放行"
+            timeout=240), "无规则认领的挂锁应在工位被放行"
 
         assert orch.cancel()
         assert wait_until(lambda: orch.state == RobotState.IDLE, timeout=60)

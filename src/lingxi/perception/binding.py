@@ -15,7 +15,7 @@ from lingxi.perception.tracker import TrackOutput
 from lingxi.scene.catalog import OBJECT_META
 from lingxi.scene.world_model import PICKABLE_IDS
 
-SPAWN_ZONE_Y = -1.15 + 0.15   # SPAWN_Y + 0.15，与 conveyor_scene 入场区一致
+SPAWN_ZONE_Y = -1.35 + 0.15   # SPAWN_Y + 0.15，与 conveyor_scene 入场区一致
 
 
 def class_key(color: str | None, shape: str) -> tuple[str | None, str]:
@@ -83,7 +83,7 @@ class ConveyorBindingState:
         spawn_events: list[tuple[int, str]],
         meta: dict[str, dict] | None = None,
     ) -> dict[str, TrackOutput]:
-        """流水线：已绑定 track 保持；入场区新 track 按同色最早未绑定入料 pid 绑定。"""
+        """流水线：已绑定 track 保持；入场区新 track 按同类最早未绑定入料 pid 绑定。"""
         meta = meta or OBJECT_META
         out: dict[str, TrackOutput] = {}
 
@@ -94,11 +94,12 @@ class ConveyorBindingState:
                 continue
             if tr.position[1] >= SPAWN_ZONE_Y:
                 continue
-            color = tr.color
+            key = class_key(tr.color, tr.shape)
             for _tick, pid in spawn_events:
                 if pid in self._obj_to_track:
                     continue
-                if meta.get(pid, {}).get("color") != color:
+                m = meta.get(pid, {})
+                if class_key(m.get("color"), m.get("shape", "")) != key:
                     continue
                 self._track_to_obj[tr.track_id] = pid
                 self._obj_to_track[pid] = tr.track_id

@@ -225,7 +225,8 @@ class Orchestrator:
             for r in self._standing_rules:
                 q = r.object_query
                 if ((query.color is None or q.color == query.color)
-                        and (query.shape is None or q.shape == query.shape)):
+                        and (query.shape is None or q.shape == query.shape)
+                        and (query.category is None or q.category == query.category)):
                     self._standing_rules = [x for x in self._standing_rules if x is not r]
                     remaining = [x.description for x in self._standing_rules]
                     if (not self._standing_rules and not self._in_plan
@@ -341,7 +342,8 @@ class Orchestrator:
                 for r in rules:
                     q = r.object_query
                     if ((not q.color or e["attributes"].get("color") == q.color)
-                            and (not q.shape or e["attributes"].get("shape") == q.shape)):
+                            and (not q.shape or e["attributes"].get("shape") == q.shape)
+                            and (not q.category or e.get("category") == q.category)):
                         rule = r
                         break
             if rule is None:

@@ -10,7 +10,7 @@ from lingxi.perception.tracker import MultiObjectTracker
 from lingxi.scene.catalog import DESK_OBJECTS, OBJECT_META
 
 
-def _det(x, y, z=0.03, color="red", shape="cube") -> Detection:
+def _det(x, y, z=0.03, color="red", shape="apple") -> Detection:
     return Detection(color=color, position=np.array([x, y, z]), shape=shape)
 
 
@@ -29,7 +29,6 @@ class TestMultiObjectTracker:
 
     def test_two_same_class_cross_no_swap(self):
         trk = MultiObjectTracker()
-        # 两条平行线：track A 在 y=0.05，B 在 y=-0.05
         id_a = id_b = None
         for t in range(15):
             d_a = _det(0.05 + 0.02 * t, 0.05, color="red")
@@ -39,7 +38,7 @@ class TestMultiObjectTracker:
             by_y = sorted(outs, key=lambda o: o.position[1])
             low, high = by_y[0].track_id, by_y[1].track_id
             if t == 0:
-                id_a, id_b = high, low   # A 在上方
+                id_a, id_b = high, low
             else:
                 assert high == id_a and low == id_b
 
@@ -69,40 +68,40 @@ class TestBinding:
         from lingxi.perception.tracker import TrackOutput
 
         tracks = [
-            TrackOutput(1, "red", "cube", np.array([0.1, 0.2, 0.03]), np.zeros(2),
+            TrackOutput(1, "red", "apple", np.array([0.1, 0.2, 0.03]), np.zeros(2),
                         detection=_det(0.1, 0.2)),
-            TrackOutput(2, "blue", "cube", np.array([-0.1, 0.2, 0.03]), np.zeros(2),
-                        detection=_det(-0.1, 0.2, color="blue")),
+            TrackOutput(2, "yellow", "banana", np.array([-0.1, 0.2, 0.03]), np.zeros(2),
+                        detection=_det(-0.1, 0.2, color="yellow", shape="banana")),
         ]
         bound = bind_desk_tracks(tracks, DESK_OBJECTS)
-        assert set(bound) == {"red_cube_01", "blue_cube_01"}
+        assert set(bound) == {"apple_01", "banana_01"}
 
     def test_conveyor_spawn_order_binding(self):
         from lingxi.perception.tracker import TrackOutput
 
         state = ConveyorBindingState()
-        spawn = [(100, "part_red_01"), (240, "part_red_02")]
+        spawn = [(100, "part_padlock_01"), (240, "part_padlock_02")]
         tr_new = TrackOutput(
-            7, "red", "cube", np.array([0.1, -1.10, 0.03]), np.array([0, 0.0015]),
-            detection=_det(0.1, -1.10),
+            7, None, "padlock", np.array([0.05, -1.30, 0.03]), np.array([0, 0.0009]),
+            detection=_det(0.05, -1.30, color=None, shape="padlock"),
         )
         bound = state.bind_conveyor_tracks([tr_new], spawn, OBJECT_META)
-        assert "part_red_01" in bound
-        assert bound["part_red_01"].track_id == 7
+        assert "part_padlock_01" in bound
+        assert bound["part_padlock_01"].track_id == 7
 
         tr2 = TrackOutput(
-            8, "red", "cube", np.array([0.12, -1.08, 0.03]), np.array([0, 0.0015]),
-            detection=_det(0.12, -1.08),
+            8, None, "padlock", np.array([0.06, -1.28, 0.03]), np.array([0, 0.0009]),
+            detection=_det(0.06, -1.28, color=None, shape="padlock"),
         )
         bound2 = state.bind_conveyor_tracks([tr_new, tr2], spawn, OBJECT_META)
-        assert bound2["part_red_02"].track_id == 8
+        assert bound2["part_padlock_02"].track_id == 8
 
     def test_conveyor_unbind_recycled(self):
         from lingxi.perception.tracker import TrackOutput
 
         state = ConveyorBindingState()
-        spawn = [(100, "part_red_01")]
-        tr = TrackOutput(1, "red", "cube", np.array([0.1, -1.10, 0.03]), np.zeros(2))
+        spawn = [(100, "part_padlock_01")]
+        tr = TrackOutput(1, None, "padlock", np.array([0.05, -1.30, 0.03]), np.zeros(2))
         state.bind_conveyor_tracks([tr], spawn, OBJECT_META)
-        state.unbind_recycled({"part_red_01"})
-        assert "part_red_01" not in state._obj_to_track
+        state.unbind_recycled({"part_padlock_01"})
+        assert "part_padlock_01" not in state._obj_to_track

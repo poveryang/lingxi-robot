@@ -89,9 +89,13 @@ class LLMClient:
 
         content = None
         for attempt in range(2):  # 空/非 JSON 响应内部重试一次
+            send = messages if attempt == 0 else messages + [
+                # 原样重发会确定性复现空响应；注入纠偏消息打破空输出吸引子
+                {"role": "user",
+                 "content": "上一次输出为空。必须输出符合 Schema 的非空 JSON 对象。"}]
             resp = self.client.chat.completions.create(
                 model=self.model,
-                messages=messages,
+                messages=send,
                 response_format={"type": "json_object"},
                 temperature=self.temperature,
                 max_tokens=max_tokens,
