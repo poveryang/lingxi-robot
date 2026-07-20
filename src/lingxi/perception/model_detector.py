@@ -43,6 +43,10 @@ DEFAULT_MODEL_PATH = (
 # 执行用高置信；问询用低置信带
 CONF_EXEC = 0.4
 CONF_LOW_MIN = 0.12
+# 低阈值（为低置信问询保留低分框）会让大量候选涌入 NMS，实测触发
+# "NMS time limit 2.05s exceeded"。场景至多 7 个对象，30 已远超所需，
+# 用 max_det 封顶把 NMS 规模钉死。
+MAX_DET = 30
 
 
 class ModelLoadError(Exception):
@@ -98,7 +102,8 @@ class ModelDetector:
         """返回 (高置信执行用, 低置信问询用)。"""
         self._ensure_model()
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        results = self._model.predict(bgr, conf=CONF_LOW_MIN, verbose=False, device=0)
+        results = self._model.predict(bgr, conf=CONF_LOW_MIN, verbose=False,
+                                      device=0, max_det=MAX_DET)
         if not results or results[0].boxes is None or len(results[0].boxes) == 0:
             return [], []
         r = results[0]

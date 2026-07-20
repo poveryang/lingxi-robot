@@ -414,6 +414,8 @@ class Orchestrator:
 
     def _execute_plan(self, plan: Plan) -> str:
         self._task_count += 1
+        self.session.frames.clear()      # 上一任务残留不进本任务视频
+        self.session.recording = True    # 仅任务期间累积帧
         self._emit("plan_started", plan.explanation,
                    {"steps": [s.skill for s in plan.steps]})
         steps = deque(plan.steps)
@@ -529,8 +531,11 @@ class Orchestrator:
         return f"我已经拿起了{obj}。"
 
     def _flush_video(self):
+        """任务结束：落盘视频并停止录制（常开监控期间不得继续累积帧——
+        无界增长曾致 128GB OOM，见 session.capture_frame 注释）。"""
+        self.session.recording = False
         if not self.video_dir:
-            self.session.frames = []
+            self.session.frames.clear()
             return
         path = self.video_dir / f"task_{self._task_count:02d}.mp4"
         saved = self.session.flush_video(path)

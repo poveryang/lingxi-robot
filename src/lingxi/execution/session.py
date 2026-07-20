@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
 from typing import Optional
 
@@ -22,6 +23,7 @@ from lingxi.scene.world_model import WorldModel
 from lingxi.skills.base import ControlHandle
 
 OPEN, CLOSED = 1, -1
+FRAME_BUFFER_MAX = 1500   # 帧缓冲硬上限（防无界增长；见 capture_frame 注释）
 
 
 class RobotSession:
@@ -40,7 +42,12 @@ class RobotSession:
         self.control = ControlHandle()
         self.gripper_state = OPEN
         self.capture_every = capture_every
-        self.frames: list[np.ndarray] = []
+        # 任务视频帧缓冲。**只在 recording 期间累积**：帧仅供任务视频使用，
+        # UI 实时画面读的是单帧 last_frame。常开监控（流水线）会不停步进，
+        # 若无差别累积则无人清理 → 实测 128GB OOM 打崩整机（2026-07-19/20 各一次）。
+        # maxlen 是第二道防线：单任务约 200 步≈100 帧，1500 帧（~1.3GB）足够且封顶。
+        self.recording = False
+        self.frames: deque[np.ndarray] = deque(maxlen=FRAME_BUFFER_MAX)
         self.total_steps = 0
         # 步间监听器（编排器挂载快照刷新等；在机器人线程内调用，可安全读 env）
         self.step_listeners: list = []
@@ -71,7 +78,8 @@ class RobotSession:
         if hasattr(frame, "cpu"):
             frame = frame.cpu().numpy()
         frame = frame[0] if frame.ndim == 4 else frame
-        self.frames.append(frame)
+        if self.recording:
+            self.frames.append(frame)
         self.last_frame = frame  # UI 实时画面用（避免跨线程调用 render）
 
     def _arm_qpos(self) -> np.ndarray:
@@ -125,7 +133,8 @@ class RobotSession:
             self.world.reset()
         self.settle(4)          # 刷新接触缓存，消除 is_grasping 误报
         self.capture_frame()    # 刷新 UI 画面
-        self.frames = []        # 重置动作不进任务视频
+        self.frames.clear()     # 重置动作不进任务视频
+        self.recording = False
 
     # ---------------- 视频 ----------------
     def flush_video(self, path: str | Path, fps: int = 30) -> Optional[Path]:
@@ -135,6 +144,6 @@ class RobotSession:
             return None
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        iio.mimwrite(path, self.frames, fps=fps, macro_block_size=1)
-        self.frames = []
+        iio.mimwrite(path, list(self.frames), fps=fps, macro_block_size=1)
+        self.frames.clear()
         return path

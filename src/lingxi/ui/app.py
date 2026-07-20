@@ -119,7 +119,7 @@ class LingxiApp:
         if self.orch.state == RobotState.IDLE:
             try:
                 self.session.capture_frame()
-                self.session.frames = []
+                self.session.frames.clear()
             except Exception:  # noqa: BLE001
                 pass
 
