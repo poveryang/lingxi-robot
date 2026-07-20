@@ -217,6 +217,15 @@ uv run python scripts/run_ui.py --port 7861   # 用户经 ssh -L 7861 访问 loc
 pgrep -af 'codex exec resume|cursor-agent'
 ```
 
+### 两个已知的坑
+
+- **`codex exec resume` 必须在仓库目录下执行**，否则报
+  `Not inside a trusted directory and --skip-git-repo-check was not specified.`
+  永远先 `cd /data/yjunj/lingxi-robot`。（好消息：它失败得很快，不消耗 token，会话也不受影响。）
+- **`-s` 只能放在 `resume` 前面**。`codex exec resume <id> -s danger-full-access` 会报
+  `unexpected argument '-s' found`；子命令后面只能用 `-c sandbox_mode="danger-full-access"`。
+  交互式 `codex resume <id> -s danger-full-access` 则没有这个限制。
+
 ---
 
 ## 7. 时间约束
