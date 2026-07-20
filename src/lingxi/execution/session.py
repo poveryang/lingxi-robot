@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections import deque
 from pathlib import Path
 from typing import Optional
@@ -53,6 +54,11 @@ class RobotSession:
         self.step_listeners: list = []
         # 故障注入队列（失败恢复演示用，如 "grasp_miss"）
         self.fault_queue: list[str] = []
+        # UI 只读 latest-frame：短锁交换引用，永不在 UI 线程 render。
+        # scene_generation 在切场景/重置时递增，防止旧帧串场。
+        self._frame_lock = threading.Lock()
+        self.last_frame: Optional[np.ndarray] = None
+        self.scene_generation: int = 0
 
     def inject_fault(self, name: str):
         self.fault_queue.append(name)
@@ -73,14 +79,38 @@ class RobotSession:
         for fn in self.step_listeners:
             fn()
 
+    def bump_scene_generation(self) -> int:
+        """切场景/重置时调用：作废旧帧，返回新 generation。仅所有者线程。"""
+        with self._frame_lock:
+            self.scene_generation += 1
+            self.last_frame = None
+            return self.scene_generation
+
     def capture_frame(self):
+        """渲染并发布 latest-frame。仅机器人所有者线程调用（锁外 render）。"""
         frame = self.env.render()
         if hasattr(frame, "cpu"):
             frame = frame.cpu().numpy()
         frame = frame[0] if frame.ndim == 4 else frame
         if self.recording:
             self.frames.append(frame)
-        self.last_frame = frame  # UI 实时画面用（避免跨线程调用 render）
+        with self._frame_lock:
+            self.last_frame = frame
+            # generation 与 frame 同锁发布，避免 TOCTOU
+
+    def get_frame_view(self) -> tuple[Optional[np.ndarray], int]:
+        """任意线程只读：原子返回 (frame, scene_generation)，不触发 render。"""
+        with self._frame_lock:
+            return self.last_frame, self.scene_generation
+
+    def get_last_frame(self) -> Optional[np.ndarray]:
+        """任意线程只读：短锁取最新帧引用（不触发 render）。"""
+        frame, _ = self.get_frame_view()
+        return frame
+
+    def get_frame_generation(self) -> int:
+        _, gen = self.get_frame_view()
+        return gen
 
     def _arm_qpos(self) -> np.ndarray:
         n_arm = len(self.planner.planner.joint_vel_limits)

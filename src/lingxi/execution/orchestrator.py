@@ -1,9 +1,13 @@
 """执行编排器：把计划变成动作，处理反馈、失败恢复与中断。
 
-线程模型（阶段 D 审查结论 #2）：
-- 机器人线程独占 env.step（执行技能、安全取消动作、视频落盘）；
-- 对话/主线程只调用 pause/resume/cancel/patch_target 和读缓存快照；
-- 快照由机器人线程通过 step_listener 周期性刷入带锁缓存。
+线程模型（阶段 D 审查结论 #2；UI-SAFE-01）：
+- 每个场景有单一机器人所有者线程独占 env.step / env.render /
+  会触发 RGBD/YOLO 的 world.snapshot；
+- UI / Timer / LLM / 主线程只调用 pause/resume/cancel/patch_target 等控制接口，
+  或读带锁 latest-frame / _snapshot / viz_frame；
+- 快照由所有者线程 publish_view 或 step_listener 刷入带锁缓存；
+- 构造期若 auto_start=True，允许构造线程作为临时所有者完成首帧发布，
+  之后 continuous monitor / 执行线程接管，构造线程不得再触碰 env。
 
 失败恢复（审查结论 #3）：技能单次尝试，编排器按错误码恢复并输出叙事：
   GRASP_MISSED  → 原步骤重试一次（播报"第一次抓取没有成功…"）
@@ -71,7 +75,8 @@ class Orchestrator:
 
     def __init__(self, session, on_event: Optional[Callable[[ExecEvent], None]] = None,
                  video_dir: Optional[Path] = None, log_path: Optional[Path] = None,
-                 logger=None, continuous: bool = False, narration: str = "detailed"):
+                 logger=None, continuous: bool = False, narration: str = "detailed",
+                 auto_start: bool = True):
         from lingxi.obs import JsonlLogger
 
         self.session = session
@@ -94,11 +99,14 @@ class Orchestrator:
         self._standing_done: set = set()
         self._in_plan = False
         self._task_count = 0
-        self._snapshot: list[dict] = session.world.snapshot()
+        # 空缓存直至 publish_view / start：任意线程只读，禁止直调 world.snapshot
+        self._snapshot: list[dict] = []
         self._snap_counter = 0
+        self._owner_tid: Optional[int] = None
+        self._started = False
         session.step_listeners.append(self._refresh_snapshot)
-        if continuous:
-            self._start_monitor()
+        if auto_start:
+            self.start()
 
     # ---------------- 快照（跨线程安全读） ----------------
     def _refresh_snapshot(self):
@@ -107,20 +115,43 @@ class Orchestrator:
             snap = self.session.world.snapshot()
             with self._lock:
                 self._snapshot = snap
+                self._owner_tid = threading.get_ident()
 
-    def snapshot(self) -> list[dict]:
-        # 监控线程在跑（常开模式）时必须读带锁缓存——感知型 world.snapshot()
-        # 会触发渲染取流，主线程直读与机器人线程冲突
-        if self.state == RobotState.IDLE and not self._monitor_alive:
-            return self.session.world.snapshot()  # 真空闲时主线程直读安全
-        with self._lock:
-            return self._snapshot
-
-    def force_snapshot_refresh(self):
-        """场景重置后调用：丢弃执行期间的陈旧缓存。仅限空闲时使用。"""
+    def publish_view(self):
+        """所有者线程：渲染一帧 + 感知/真值快照，原子发布。UI 不得调用。"""
+        self._owner_tid = threading.get_ident()
+        self.session.capture_frame()
+        if not self.session.recording:
+            self.session.frames.clear()
         snap = self.session.world.snapshot()
         with self._lock:
             self._snapshot = snap
+
+    def start(self):
+        """所有者线程：发布首帧/快照；continuous 时再启动唯一 monitor。"""
+        if self._started:
+            return
+        self.publish_view()
+        self._started = True
+        if self._continuous:
+            self._start_monitor()
+
+    def snapshot(self) -> list[dict]:
+        """任意线程只读带锁缓存——永不触发 world.snapshot / RGBD / YOLO。"""
+        with self._lock:
+            return list(self._snapshot)
+
+    def force_snapshot_refresh(self):
+        """丢弃陈旧缓存并重采。仅限所有者线程（或已停监控的生命周期窗口）。"""
+        self.publish_view()
+
+    @property
+    def owner_thread_id(self) -> Optional[int]:
+        return self._owner_tid
+
+    @property
+    def scene_generation(self) -> int:
+        return self.session.get_frame_generation()
 
     @property
     def busy(self) -> bool:
@@ -240,6 +271,7 @@ class Orchestrator:
     def _standing_loop(self):
         from lingxi.skills.base import SkillCancelled
 
+        self._owner_tid = threading.get_ident()
         try:
             while self._continuous or self._standing_rules:
                 plan = None
@@ -384,6 +416,7 @@ class Orchestrator:
         兜底 try/except：机器人线程内任何未捕获异常都不允许让状态卡死在
         EXECUTING（否则 UI 永久冻结）——记日志、播报失败、回到 IDLE。
         """
+        self._owner_tid = threading.get_ident()
         plan: Optional[Plan] = first_plan
         try:
             while plan is not None:
