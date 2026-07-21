@@ -36,6 +36,7 @@ from lingxi.simulation.layout_sampling import (
     sample_non_overlapping_xy,
     ycb_xy_half_extents,
 )
+from lingxi.video import RENDER_SIZE
 
 # ---------------- 兼容旧导入的默认几何（= v1） ----------------
 _DEFAULT = LAYOUT_V1
@@ -126,7 +127,7 @@ class ConveyorLineEnv(BaseEnv):
     def _default_human_render_camera_configs(self):
         pose = sapien_utils.look_at(
             eye=[1.12, -0.88, 0.98], target=[0.0, 0.1, 0.08])
-        return CameraConfig("render_camera", pose, 960, 720, 1.2217, 0.01, 100)
+        return CameraConfig("render_camera", pose, *RENDER_SIZE, 1.2217, 0.01, 100)
 
     def _load_agent(self, options: dict):
         super()._load_agent(options, sapien.Pose(p=[-0.615, 0, 0]))

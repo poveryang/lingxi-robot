@@ -23,6 +23,8 @@ from mani_skill.utils.registration import register_env
 from mani_skill.utils.scene_builder.table import TableSceneBuilder
 from mani_skill.utils.structs.pose import Pose
 
+from lingxi.video import RENDER_SIZE
+
 # 兼容旧常量名（技能/测试半高兜底）
 CUBE_HALF = 0.02
 CYL_RADIUS = 0.02
@@ -66,7 +68,7 @@ FRONT_CAMERA_SIZE = (640, 480)
 RENDER_CAMERA_EYE = (0.95, -0.70, 0.78)
 RENDER_CAMERA_TARGET = (-0.05, 0.0, 0.06)
 RENDER_CAMERA_FOV = 1.2083
-RENDER_CAMERA_SIZE = (960, 720)
+RENDER_CAMERA_SIZE = RENDER_SIZE
 
 SPAWN_XY_RANGE = ((-0.18, 0.20), (-0.20, 0.20))
 SPAWN_MIN_SEP = 0.0   # 五件闭集+旋转 OBB 下 0.08 无可行解；0 仍禁止 OBB 交叠

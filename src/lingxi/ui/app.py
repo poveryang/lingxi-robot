@@ -27,6 +27,7 @@ from lingxi.dialogue.manager import DialogueManager
 from lingxi.execution.orchestrator import Orchestrator, RobotState
 from lingxi.scene.registry import SCENES, build_scene
 from lingxi.obs import new_session_logger
+from lingxi.video import UI_IMAGE_FORMAT, UI_TIMER_INTERVAL_S
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
@@ -35,7 +36,7 @@ STATE_CN = {"idle": "空闲", "executing": "执行中", "monitoring": "监控中
 
 # Gradio 临时媒体缓存：(frequency, age) 秒；只清本 Blocks 登记文件，不动 artifacts/videos
 DELETE_CACHE = (60, 120)
-TIMER_INTERVAL_S = 0.15  # VIDEO-01 前勿改；本卡只保证只读 + queue=False
+TIMER_INTERVAL_S = UI_TIMER_INTERVAL_S
 
 # ---------------------------------------------------------------------------
 # Gradio 6.20.0 缺陷兼容（UI-SAFE-01 / diag75_20260720_200823）：
@@ -906,8 +907,9 @@ def build_app(seed: int = 42) -> gr.Blocks:
         # ---- 画面优先：全局视角 + RGBD 感知并排，状态侧栏 ----
         with gr.Row(equal_height=True):
             camera = gr.Image(value=app.camera_frame(), label="全局视角",
-                              interactive=False, scale=2)
-            percep = gr.Image(value=app.percep_frame(), interactive=False, scale=4,
+                              format=UI_IMAGE_FORMAT, interactive=False, scale=2)
+            percep = gr.Image(value=app.percep_frame(), format=UI_IMAGE_FORMAT,
+                              interactive=False, scale=4,
                               label="RGBD 感知（左：检测叠加｜右：深度）")
             with gr.Column(scale=1, min_width=180):
                 status = gr.Markdown(app.status_text())
@@ -931,7 +933,7 @@ def build_app(seed: int = 42) -> gr.Blocks:
         scene_dd.change(app.switch_scene, scene_dd, [chat, camera, status])
         scene_dd.change(lambda cn: next(sp.ui_hint for sp in SCENES.values()
                                         if sp.cn_name == cn), scene_dd, hint_md)
-        timer = gr.Timer(TIMER_INTERVAL_S)  # 只读搬运；VIDEO-01 前不改频率
+        timer = gr.Timer(TIMER_INTERVAL_S)  # 只读 latest-frame，不排队补旧帧
         timer.tick(app.tick, None, [chat, camera, status, percep, reply_audio],
                    queue=False)
     return demo

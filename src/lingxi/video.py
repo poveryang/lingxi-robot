@@ -1,0 +1,19 @@
+"""VIDEO-01 交付档的单一配置源。
+
+只集中画面尺寸、UI 刷新/编码和任务录像参数；感知相机的训练域不在这里。
+"""
+
+from __future__ import annotations
+
+RENDER_SIZE = (960, 720)
+DELIVERY_FPS = 25
+UI_IMAGE_FORMAT = "jpeg"
+UI_TIMER_INTERVAL_S = 1 / DELIVERY_FPS
+
+RECORDING_FORMAT = "jpeg"
+RECORDING_JPEG_QUALITY = 80
+# 最长成片任务按 120 秒留量；5 分钟 soak 超出部分覆盖最旧帧，不增长内存。
+RECORDING_MAX_SECONDS = 120
+RECORDING_MAX_FRAMES = DELIVERY_FPS * RECORDING_MAX_SECONDS
+RECORDING_MAX_BYTES = 512 * 1024 * 1024
+RECORDING_ENCODE_QUEUE_MAX = 8

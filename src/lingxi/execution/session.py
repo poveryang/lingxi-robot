@@ -9,10 +9,14 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections import deque
 from pathlib import Path
+from queue import Empty, Full, Queue
 from typing import Optional
+from uuid import uuid4
 
+import cv2
 import numpy as np
 import sapien
 
@@ -22,9 +26,110 @@ from mani_skill.examples.motionplanning.panda.motionplanner import (
 
 from lingxi.scene.world_model import WorldModel
 from lingxi.skills.base import ControlHandle
+from lingxi.video import (
+    DELIVERY_FPS,
+    RECORDING_ENCODE_QUEUE_MAX,
+    RECORDING_JPEG_QUALITY,
+    RECORDING_MAX_BYTES,
+    RECORDING_MAX_FRAMES,
+)
 
 OPEN, CLOSED = 1, -1
-FRAME_BUFFER_MAX = 1500   # 帧缓冲硬上限（防无界增长；见 capture_frame 注释）
+
+
+class JpegFrameBuffer:
+    """异步 JPEG 环形缓冲；机器人线程只做有界、非阻塞入队。"""
+
+    def __init__(self, *, max_frames: int = RECORDING_MAX_FRAMES,
+                 max_bytes: int = RECORDING_MAX_BYTES,
+                 quality: int = RECORDING_JPEG_QUALITY,
+                 queue_max: int = RECORDING_ENCODE_QUEUE_MAX):
+        if max_frames <= 0 or max_bytes <= 0:
+            raise ValueError("recording buffer limits must be positive")
+        self.max_frames = max_frames
+        self.max_bytes = max_bytes
+        self.quality = quality
+        self._frames: deque[bytes] = deque()
+        self._lock = threading.Lock()
+        self._pending: Queue[np.ndarray] = Queue(maxsize=queue_max)
+        self._encode_error: Exception | None = None
+        self.total_bytes = 0
+        self.dropped_frames = 0
+        self.evicted_frames = 0
+        self._worker = threading.Thread(
+            target=self._encode_loop, name="lingxi-video-jpeg", daemon=True)
+        self._worker.start()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._frames)
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
+
+    def append(self, frame: np.ndarray) -> None:
+        if self._encode_error is not None:
+            raise RuntimeError("JPEG recording worker failed") from self._encode_error
+        try:
+            self._pending.put_nowait(frame)
+        except Full:
+            with self._lock:
+                self.dropped_frames += 1
+
+    def _encode_loop(self) -> None:
+        while True:
+            try:
+                frame = self._pending.get(timeout=1.0)
+            except Empty:
+                continue
+            try:
+                ok, encoded = cv2.imencode(
+                    ".jpg", frame,
+                    [cv2.IMWRITE_JPEG_QUALITY, self.quality],
+                )
+                if not ok:
+                    raise RuntimeError("JPEG recording frame encode failed")
+                payload = encoded.tobytes()
+                with self._lock:
+                    if len(payload) > self.max_bytes:
+                        self.dropped_frames += 1
+                        continue
+                    while self._frames and (
+                        len(self._frames) >= self.max_frames
+                        or self.total_bytes + len(payload) > self.max_bytes
+                    ):
+                        self.total_bytes -= len(self._frames.popleft())
+                        self.evicted_frames += 1
+                    self._frames.append(payload)
+                    self.total_bytes += len(payload)
+            except Exception as exc:  # noqa: BLE001 - 转交所有者线程显式失败
+                self._encode_error = exc
+            finally:
+                self._pending.task_done()
+
+    def wait_pending(self) -> None:
+        self._pending.join()
+        if self._encode_error is not None:
+            raise RuntimeError("JPEG recording worker failed") from self._encode_error
+
+    def clear(self) -> None:
+        self.wait_pending()
+        with self._lock:
+            self._frames.clear()
+            self.total_bytes = 0
+            self.dropped_frames = 0
+            self.evicted_frames = 0
+
+    def decoded_frames(self):
+        """逐帧解码，flush 时不会重新形成 raw 帧列表。"""
+        self.wait_pending()
+        with self._lock:
+            payloads = list(self._frames)
+        for payload in payloads:
+            frame = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if frame is None:
+                raise RuntimeError("JPEG recording frame decode failed")
+            yield frame
 
 
 class RobotSession:
@@ -46,9 +151,15 @@ class RobotSession:
         # 任务视频帧缓冲。**只在 recording 期间累积**：帧仅供任务视频使用，
         # UI 实时画面读的是单帧 last_frame。常开监控（流水线）会不停步进，
         # 若无差别累积则无人清理 → 实测 128GB OOM 打崩整机（2026-07-19/20 各一次）。
-        # maxlen 是第二道防线：单任务约 200 步≈100 帧，1500 帧（~1.3GB）足够且封顶。
+        # JPEG 压缩缓冲以帧数和总字节双重封顶；不保留 raw 历史帧。
         self.recording = False
-        self.frames: deque[np.ndarray] = deque(maxlen=FRAME_BUFFER_MAX)
+        # external_recording=True 时，由交付录制器跨多个真实任务统一收口；
+        # 编排器不得在每个子任务边界清空或 flush。
+        self.external_recording = False
+        self._recording_lock = threading.Lock()
+        self._recording_next_capture_at = 0.0
+        self._recording_interval_s = 1 / DELIVERY_FPS
+        self.frames = JpegFrameBuffer()
         self.total_steps = 0
         # 步间监听器（编排器挂载快照刷新等；在机器人线程内调用，可安全读 env）
         self.step_listeners: list = []
@@ -92,11 +203,35 @@ class RobotSession:
         if hasattr(frame, "cpu"):
             frame = frame.cpu().numpy()
         frame = frame[0] if frame.ndim == 4 else frame
-        if self.recording:
+        if self._recording_due(time.monotonic()):
             self.frames.append(frame)
         with self._frame_lock:
             self.last_frame = frame
             # generation 与 frame 同锁发布，避免 TOCTOU
+
+    def _recording_due(self, now: float) -> bool:
+        """按成片 fps 采样，仿真步进再快也不会把录像加速或挤掉早期任务。"""
+        with self._recording_lock:
+            if not self.recording or now < self._recording_next_capture_at:
+                return False
+            self._recording_next_capture_at = now + self._recording_interval_s
+            return True
+
+    def start_recording(self, *, external: bool = False) -> None:
+        """开始一段新录像；external=True 允许跨多个编排任务连续录制。"""
+        with self._recording_lock:
+            self.recording = False
+        self.frames.clear()
+        with self._recording_lock:
+            self.external_recording = external
+            self._recording_next_capture_at = 0.0
+            self.recording = True
+
+    def stop_recording(self) -> None:
+        with self._recording_lock:
+            self.recording = False
+            self.external_recording = False
+        self.frames.wait_pending()
 
     def get_frame_view(self) -> tuple[Optional[np.ndarray], int]:
         """任意线程只读：原子返回 (frame, scene_generation)，不触发 render。"""
@@ -165,15 +300,26 @@ class RobotSession:
         self.capture_frame()    # 刷新 UI 画面
         self.frames.clear()     # 重置动作不进任务视频
         self.recording = False
+        self.external_recording = False
 
     # ---------------- 视频 ----------------
-    def flush_video(self, path: str | Path, fps: int = 30) -> Optional[Path]:
+    def flush_video(self, path: str | Path, fps: int = DELIVERY_FPS) -> Optional[Path]:
         import imageio.v2 as iio
 
+        self.frames.wait_pending()
         if not self.frames:
             return None
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        iio.mimwrite(path, list(self.frames), fps=fps, macro_block_size=1)
-        self.frames.clear()
+        tmp = path.with_name(f".{path.stem}.{uuid4().hex}.mp4")
+        try:
+            with iio.get_writer(tmp, fps=fps, macro_block_size=1) as writer:
+                for frame in self.frames.decoded_frames():
+                    writer.append_data(frame)
+            tmp.replace(path)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        else:
+            self.frames.clear()
         return path

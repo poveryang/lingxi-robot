@@ -460,7 +460,7 @@ def test_t7_generation_recheck_drops_commit():
 # ---------- T6：delete_cache + queue=False ----------
 def test_t6_blocks_delete_cache_and_timer_queue_false():
     assert DELETE_CACHE == (60, 120)
-    assert TIMER_INTERVAL_S == 0.15
+    assert TIMER_INTERVAL_S == 0.04
 
     recorded = {}
 
@@ -496,7 +496,7 @@ def test_t6_blocks_delete_cache_and_timer_queue_false():
          patch.object(ui_app.gr, "Column", MagicMock()), \
          patch.object(ui_app.gr, "Markdown", MagicMock()), \
          patch.object(ui_app.gr, "Dropdown", MagicMock()), \
-         patch.object(ui_app.gr, "Image", MagicMock()), \
+         patch.object(ui_app.gr, "Image", MagicMock()) as image_mock, \
          patch.object(ui_app.gr, "Button", MagicMock()), \
          patch.object(ui_app.gr, "Audio", MagicMock()), \
          patch.object(ui_app.gr, "Textbox", MagicMock()), \
@@ -511,7 +511,9 @@ def test_t6_blocks_delete_cache_and_timer_queue_false():
     assert recorded["delete_cache"] == (60, 120)
     assert demo.delete_cache == (60, 120)
     assert recorded["timer_queue"] is False
-    assert recorded["timer_interval"] == 0.15
+    assert recorded["timer_interval"] == 0.04
+    assert image_mock.call_count == 2
+    assert all(call.kwargs["format"] == "jpeg" for call in image_mock.call_args_list)
 
 
 def test_t6_delete_cache_scope_does_not_target_videos():
