@@ -9,30 +9,33 @@
 工业流水线持续分拣，RGBD 感知，公司黑客松参赛项目（2026-07-20~27）。
 背景/计划：docs/planning.md、docs/roadmap-v2.md；完整历史：docs/development-log.md。
 
-## 分工（2026-07-20 起）
+## 分工（2026-07-21 重组，此前历史见 git）
 
-Claude 额度周五才刷新，主力开发已移交：
+冲刺周的最终拓扑：**Fable5 规划 / Codex 执行 / Cursor 退出**。
 
-- **Codex（gpt-5.6-sol，reasoning high）— 统揽全局与规划。** 维护 docs/handoff.md：
-  把待办拆成可独立执行的任务卡，标注优先级、验收标准、涉及文件。不直接大改代码。
-- **Cursor（cursor-grok-4.5-high-fast）— 具体执行。** 从 handoff.md 顶部取任务卡，
-  按验收标准实现并自测，做完回写状态。跨任务的架构决策交回 Codex。
-- **Claude — 仅轻量转发与答疑**，尽量少消耗 token。
+- **Fable5（Claude，reasoning high，大上下文）— 统揽全局与规划。** 出方案、拆任务卡、
+  做架构判断、核验 Codex 产出、直接与用户对话。维护 docs/handoff.md。这是"最强大脑"位。
+- **Codex（gpt-5.6-sol，reasoning medium）— 具体执行。** 接收 Fable5 拆好的任务卡，
+  写代码、跑测试、出证据，做完回写状态。跨任务的架构决策交回 Fable5，不自作主张。
+  （模型/档位调研见 docs/planner-onboarding.md；medium 是性价比甜点，Sol/high 曾一天烧
+  259 万 token 触顶。）
+- **Cursor — 已退役。** 之前的四个 cursor chatId 作废，不再派发。IDE 里用 Cursor 看代码
+  无妨，但自动化执行一律走 Codex。
 
-模型默认值已写进 `~/.codex/config.toml` 和 `~/.cursor/cli-config.json`，无需在命令行带 `-m`。
+模型默认值已写进 `~/.codex/config.toml`（Sol/medium），无需命令行带 `-m`。
 
 ### 会话复用（重要）
 
-**同一类型的任务必须在同一会话里做完，不要每次新开。** 新开会话＝上下文归零，
+**同一类型的任务必须在同一执行会话里做完，不要每次新开。** 新开会话＝上下文归零，
 既浪费 token 重述背景，也容易做出与前一轮不一致的决定。
 
-- **Codex 规划会话**（长期唯一）：`codex exec resume <session-id> "<新需求>"`。
-  裸 `codex exec "<prompt>"` 会开新会话，别用。`--last` 会被别处随手起的 codex 抢走，也别用。
-- **Cursor 执行会话**（按任务类型分组，一类一个）：
-  `cursor-agent create-chat` 拿 chatId，之后 `cursor-agent --resume <chatId> "<下一张任务卡>"`。
-  同类任务（如"感知模块系列"、"UI/渲染系列"）复用同一个 chatId；换到不相干的类型才另开。
-- Codex 派发任务卡时要在卡上标明归属哪个执行会话，并把各会话 chatId 记在
-  docs/handoff.md 顶部，方便下次接续。
+- **Fable5 规划会话**：就是用户开的 Claude 对话本身，天然连续，无需 resume 机制。
+- **Codex 执行会话**（按任务类型分组，一类一个）：Fable5 用
+  `codex exec resume <session-id> -c sandbox_mode="danger-full-access" "<任务卡>"` 派发。
+  首次派某类任务时先跑一次 `codex exec` 建会话、记下 session id，之后同类卡一律 resume 同一个。
+  裸 `codex exec` 每次新开、`--last` 会被别处抢走，都别用来续接。
+  **必须在仓库目录下执行**，否则报 `Not inside a trusted directory`。
+- Fable5 把各执行会话的 session id 记在 docs/handoff.md 顶部，派卡时标明归属哪个会话。
 
 ## 铁律（违反会炸）
 
