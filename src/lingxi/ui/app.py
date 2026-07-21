@@ -547,6 +547,7 @@ class LingxiApp:
             patch_tid = turn.patch_target_id
             rule_q = turn.rule_query
             standing_rules = list(turn.standing_rules)
+            standing_replace = bool(getattr(turn, "standing_replace", False))
             goals = list(turn.goals)
             turn_state = turn.state
 
@@ -569,10 +570,16 @@ class LingxiApp:
                         local_replies.append(
                             "现在没有执行中的任务可以调整——"
                             "直接告诉我你想让我做什么就行。")
-                for rule in standing_rules:
-                    if not o.start_standing(rule):
-                        local_replies.append("我正在忙，请先说'取消'再下达持续任务。")
-                        break
+                if standing_rules:
+                    if standing_replace:
+                        if not o.replace_standing(standing_rules):
+                            local_replies.append("无法切换持续规则，请稍后重试。")
+                    else:
+                        for rule in standing_rules:
+                            if not o.start_standing(rule):
+                                local_replies.append(
+                                    "我正在忙，请先说'取消'再下达持续任务。")
+                                break
                 if goals:
                     errs, nok = [], 0
                     for goal in goals:

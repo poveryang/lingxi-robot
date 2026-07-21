@@ -39,8 +39,14 @@ from lingxi.simulation.desk_scene import OBJECT_LAYOUT
 from mani_skill.utils import sapien_utils
 
 
-def _class_maps(scene: str):
+def _class_maps(scene: str, layout: str | None = None):
     if scene == "conveyor":
+        if layout == "v2":
+            from lingxi.perception.dataset import (
+                CONVEYOR_V2_ACTOR_TO_CLASS,
+                CONVEYOR_V2_CLASS_NAMES,
+            )
+            return CONVEYOR_V2_CLASS_NAMES, CONVEYOR_V2_ACTOR_TO_CLASS
         return CONVEYOR_CLASS_NAMES, CONVEYOR_ACTOR_TO_CLASS
     return CLASS_NAMES, ACTOR_TO_CLASS
 
@@ -64,9 +70,9 @@ WORKSPACE_CENTER = np.array([-0.05, 0.0, 0.05], dtype=np.float64)
 FREE_AZIM_DEG = (-40.0, 40.0)
 FREE_DIST_M = (0.75, 1.10)
 FREE_HEIGHT_M = (0.45, 0.70)
-# 流水线 front_camera 部署位（与 conveyor_scene 一致）
-CONVEYOR_DEPLOY_EYE = np.array([0.85, -0.60, 0.90], dtype=np.float64)
-CONVEYOR_DEPLOY_TARGET = np.array([0.0, 0.0, 0.05], dtype=np.float64)
+# VIS-01 r4 冻结的流水线 front_camera（训练域中心必须与生产完全一致）。
+CONVEYOR_DEPLOY_EYE = np.array([0.62, -0.18, 0.52], dtype=np.float64)
+CONVEYOR_DEPLOY_TARGET = np.array([0.02, 0.05, 0.04], dtype=np.float64)
 CONVEYOR_AZIM_DEG = (-35.0, 35.0)
 CONVEYOR_DIST_FRAC = (0.8, 1.2)
 CONVEYOR_HEIGHT_DELTA_M = (-0.15, 0.15)
@@ -74,6 +80,8 @@ CONVEYOR_TARGET_Y = (-0.55, 0.55)
 CONVEYOR_MIN_MASK_PX = 300
 CONVEYOR_MIN_CLASS_INSTANCES = 400
 BORDER_MARGIN_PX = 3
+CONVEYOR_EDGE_Y_ABS = (0.78, 0.90)
+EDGE_LABEL_FRAC = 0.08
 AZIM_HIST_EDGES = list(range(-180, 181, 45))
 
 
@@ -115,6 +123,44 @@ def sample_conveyor_view(rng: np.random.Generator, target: np.ndarray):
     return eye, target, actual_dist, elev, actual_azim
 
 
+def exact_conveyor_view():
+    """r4 生产 front 精确位姿；布局仍由采集循环独立随机化。"""
+    eye = CONVEYOR_DEPLOY_EYE.copy()
+    target = CONVEYOR_DEPLOY_TARGET.copy()
+    delta = eye - target
+    dist = float(np.linalg.norm(delta))
+    horiz = float(np.linalg.norm(delta[:2]))
+    elev = math.degrees(math.atan2(float(delta[2]), horiz + 1e-9))
+    azim = math.degrees(math.atan2(float(delta[1]), float(delta[0])))
+    return eye, target, dist, elev, azim
+
+
+def bias_conveyor_edge_layout(base, rng: np.random.Generator) -> None:
+    """显式补采模式：两类各取一件置于 front 左右边缘对应的皮带 y 端。"""
+    ly = base.layout
+    side = -1.0 if float(rng.random()) < 0.5 else 1.0
+    chosen = [
+        (f"part_padlock_{int(rng.integers(1, 6)):02d}", side),
+        (f"part_clamp_{int(rng.integers(1, 6)):02d}", -side),
+    ]
+    for pid, sign in chosen:
+        y = sign * float(rng.uniform(*CONVEYOR_EDGE_Y_ABS))
+        x = float(rng.uniform(
+            ly.belt_x_center - 0.10, ly.belt_x_center + 0.10))
+        yaw = float(rng.uniform(-math.pi, math.pi))
+        q = [float(math.cos(yaw / 2)), 0.0, 0.0, float(math.sin(yaw / 2))]
+        base.objects[pid].set_pose(
+            sapien.Pose(p=[x, y, float(base._part_z[pid])], q=q))
+        base._states[pid] = {
+            "phase": "dwell", "dwell_left": 10**9, "bin_since": None}
+
+
+def _line_at_horizontal_edge(line: str, margin: float = EDGE_LABEL_FRAC) -> bool:
+    coords = [float(v) for v in line.split()[1:]]
+    xs = coords[0::2]
+    return bool(xs) and (min(xs) <= margin or max(xs) >= 1.0 - margin)
+
+
 def _mask_area(seg: np.ndarray, seg_id: int) -> int:
     return int((seg == seg_id).sum())
 
@@ -134,6 +180,7 @@ def validate_conveyor_frame(
     seg_lookup: dict[int, int],
     *,
     min_mask_px: int = CONVEYOR_MIN_MASK_PX,
+    allow_border: bool = False,
 ) -> tuple[bool, list[int]]:
     """质量门：≥1 件且掩码≥min_mask_px，且合格件不贴边裁切。"""
     if seg.ndim == 3:
@@ -147,7 +194,7 @@ def validate_conveyor_frame(
         areas.append(area)
         if area < min_mask_px:
             continue
-        if _mask_touches_border(seg, seg_id):
+        if not allow_border and _mask_touches_border(seg, seg_id):
             return False, areas
         has_valid = True
     if not has_valid:
@@ -373,11 +420,12 @@ def measure_cam_geometry(base, target: np.ndarray):
     return dist, elev, azim, eye
 
 
-def _rescan_class_counts(out: Path) -> Counter:
+def _rescan_class_counts(out: Path, class_names: list[str]) -> Counter:
     counts: Counter = Counter()
     for lp in sorted((out / "labels").glob("*.txt")):
         counts.update(count_instances(
-            [ln for ln in lp.read_text().splitlines() if ln.strip()]))
+            [ln for ln in lp.read_text().splitlines() if ln.strip()],
+            class_names=class_names))
     return counts
 
 
@@ -400,11 +448,12 @@ def finalize_merged_stats(
     n_attempts: int,
     *,
     collection_mode: str,
+    class_names: list[str],
 ) -> dict:
     """追加采集后重扫全库并合并 stats.json（方位直方图等）。"""
     out = Path(out)
     n_total = len(list((out / "images").glob("*.png")))
-    class_counts = _rescan_class_counts(out)
+    class_counts = _rescan_class_counts(out, class_names)
 
     old_stats: dict = {}
     stats_path = out / "stats.json"
@@ -425,7 +474,7 @@ def finalize_merged_stats(
         counts, _ = np.histogram(arr, bins=edges)
         return {"edges": list(edges), "counts": [int(x) for x in counts]}
 
-    names = old_stats.get("class_names") or CLASS_NAMES
+    names = list(class_names)
 
     stats = {
         "n_frames": n_total,
@@ -474,9 +523,10 @@ def collect_free_camera(args):
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(args.seed)
     scene = getattr(args, "scene", "desk")
-    class_names, actor_map = _class_maps(scene)
+    layout = getattr(args, "layout", None)
+    class_names, actor_map = _class_maps(scene, layout=layout)
 
-    print(f"部署位标定采集 scene={scene} free_camera=True "
+    print(f"部署位标定采集 scene={scene} layout={layout} free_camera=True "
           f"random_layout={args.random_layout} …")
     kw = dict(seed=args.seed)
     if scene == "desk":
@@ -484,6 +534,8 @@ def collect_free_camera(args):
                   random_layout=args.random_layout)
     elif scene == "conveyor":
         kw.update(collect_layout=True)
+        if layout:
+            kw["layout"] = layout
     _, env, session = build_scene(scene, **kw)
     base = env.unwrapped
     assert "front_camera" in base.scene.sensors, "front_camera 未挂载"
@@ -498,7 +550,9 @@ def collect_free_camera(args):
     mask_pixel_areas: list[int] = []
     n_ok = 0
     n_attempts = 0
-    layout_every = max(1, args.views_per_layout)
+    exact_deploy = bool(getattr(args, "exact_deploy_pose", False))
+    edge_bias = bool(getattr(args, "conveyor_edge_bias", False))
+    layout_every = 1 if exact_deploy else max(1, args.views_per_layout)
     min_mask_px = getattr(args, "min_mask_pixels", CONVEYOR_MIN_MASK_PX)
     min_class_inst = getattr(args, "min_class_instances", CONVEYOR_MIN_CLASS_INSTANCES)
     enforce_class_quota = scene == "conveyor" and min_class_inst > 0
@@ -529,6 +583,9 @@ def collect_free_camera(args):
             session.sync_after_reset()
             if scene == "conveyor":
                 session.settle(24)
+                if edge_bias:
+                    bias_conveyor_edge_layout(base, rng)
+                    session.settle(8)
                 if hasattr(base, "collect_layout_overlap") and base.collect_layout_overlap():
                     n_attempts += 1
                     continue
@@ -537,8 +594,8 @@ def collect_free_camera(args):
             seg_lookup = build_actor_seg_lookup(base.segmentation_id_map, actor_map)
 
         if scene == "conveyor":
-            target = sample_conveyor_target(rng)
-            sampled = sample_conveyor_view(rng, target)
+            sampled = (exact_conveyor_view() if exact_deploy else
+                       sample_conveyor_view(rng, sample_conveyor_target(rng)))
             n_attempts += 1
             if sampled is None:
                 continue
@@ -562,7 +619,8 @@ def collect_free_camera(args):
         rgb, seg = capture_free(base)
         if scene == "conveyor":
             ok_frame, areas = validate_conveyor_frame(
-                seg, seg_lookup, min_mask_px=min_mask_px)
+                seg, seg_lookup, min_mask_px=min_mask_px,
+                allow_border=edge_bias)
             if not ok_frame:
                 continue
             mask_pixel_areas.extend(areas)
@@ -571,6 +629,12 @@ def collect_free_camera(args):
             min_pixels=min_mask_px if scene == "conveyor" else 30)
         if len(lines) < args.min_instances:
             continue
+        if edge_bias:
+            present = {int(line.split()[0]) for line in lines}
+            if present != set(range(len(class_names))):
+                continue
+            if not any(_line_at_horizontal_edge(line) for line in lines):
+                continue
 
         stem = f"{start_idx + n_ok:05d}"
         ov = None
@@ -596,6 +660,7 @@ def collect_free_camera(args):
         stats = finalize_merged_stats(
             out, distances, elevations, azimuths, n_ok, n_attempts,
             collection_mode="free_camera_deploy",
+            class_names=class_names,
         )
         print(f"（追加）本批 {n_ok} 帧，目录合计 {stats['n_frames']} 帧")
     else:
@@ -758,6 +823,7 @@ def collect(args):
         stats = finalize_merged_stats(
             out, distances, elevations, azimuths, n_ok, n_attempts,
             collection_mode="wrist_ik",
+            class_names=class_names,
         )
         stats["n_ik_ok"] = int(stats.get("n_ik_ok", 0)) + n_ik
         if stats["n_attempts"]:
@@ -789,7 +855,16 @@ def main():
     ap = argparse.ArgumentParser(description="腕装/自由相机 YOLO-seg 数据采集")
     ap.add_argument("--free-camera", action="store_true", dest="free_camera",
                     help="部署位标定：自由相机采样（不经 IK，补 +x 部署视角域）")
+    ap.add_argument("--exact-deploy-pose", action="store_true",
+                    dest="exact_deploy_pose",
+                    help="流水线 holdout：固定为 r4 生产 front 位姿，布局仍随机")
+    ap.add_argument("--conveyor-edge-bias", action="store_true",
+                    dest="conveyor_edge_bias",
+                    help="流水线补采：两类均衡置于 front 左右边缘并允许部分截断")
     ap.add_argument("--scene", type=str, default="desk", choices=("desk", "conveyor"))
+    ap.add_argument("--layout", type=str, default=None, choices=("v1", "v2"),
+                    help="流水线布局；v2=挂锁+夹钳/10件/3.5m/0.16盒。"
+                         "正式采集须在 VIS 新图确认后进行")
     ap.add_argument("--frames", type=int, default=20)
     ap.add_argument("--out", type=str, default="artifacts/dataset/desk_v3")
     ap.add_argument("--seed", type=int, default=42)
@@ -824,6 +899,10 @@ def main():
         args.azim_bins = None
     if args.scene == "conveyor":
         args.min_instances = 1
+    if args.exact_deploy_pose and not (args.free_camera and args.scene == "conveyor"):
+        ap.error("--exact-deploy-pose 仅支持 --free-camera --scene conveyor")
+    if args.conveyor_edge_bias and not (args.free_camera and args.scene == "conveyor"):
+        ap.error("--conveyor-edge-bias 仅支持 --free-camera --scene conveyor")
     if args.free_camera:
         collect_free_camera(args)
     else:

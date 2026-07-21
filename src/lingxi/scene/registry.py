@@ -39,15 +39,17 @@ SCENES: dict[str, SceneSpec] = {
         env_id="ConveyorLine-v1",
         cn_name="工业流水线",
         description=(
-            "工业流水线场景：传送带持续送来挂锁（缺陷件）和泡棉块（合格件），"
+            "工业流水线场景：传送带持续送来挂锁（缺陷件）和夹钳/泡棉等合格件，"
             "左边是灰色废料盒，右边是黄色成品盒。用户下达持续分拣规则"
-            "（如'把挂锁都放进废料盒'）时应视为常驻任务（standing=true）。"),
+            "（如'把挂锁都放进废料盒'）时应视为常驻任务（standing=true）；"
+            "说'别再抓挂锁改把夹钳放进黄盒'时应原子替换规则（standing_mode=replace）。"),
         ui_hint="试试：把流水线上的挂锁都挑到废料盒里（下达后自动持续分拣，可随时说停止）。",
         continuous=True,
         narration="concise",
-        # conveyor_v1 已训并接入（2026-07-18 重采 v2）
+        # conveyor_hw_v2：VIS-01 r4 冻结前视角采集、独立 holdout 过闸门。
         perception="rgbd_model",
         pickup_zone={"x_min": -0.12, "x_max": 0.28, "y_min": -0.08, "y_max": 0.08},
+        env_kwargs={"layout": "v2"},
     ),
 }
 
@@ -80,13 +82,13 @@ def build_scene(key: str, seed: int = 42, **extra_env_kwargs):
     if perception in ("rgbd", "rgbd_model"):
         from pathlib import Path
 
-        from lingxi.perception.dataset import CLASS_NAMES, CONVEYOR_CLASS_NAMES
+        from lingxi.perception.dataset import CLASS_NAMES, CONVEYOR_V2_CLASS_NAMES
         from lingxi.perception.world import PerceivedWorldModel
         backend = "model" if perception == "rgbd_model" else "hsv"
         root = Path(__file__).resolve().parents[3]   # src/lingxi/scene → 仓库根
         if spec.key == "conveyor":
-            model_path = root / "artifacts/models/conveyor_v1/best.pt"
-            class_names = list(CONVEYOR_CLASS_NAMES)
+            model_path = root / "artifacts/models/conveyor_hw_v2/best.pt"
+            class_names = list(CONVEYOR_V2_CLASS_NAMES)
         else:
             model_path = root / "artifacts/models/desk_v3/best.pt"
             class_names = list(CLASS_NAMES)

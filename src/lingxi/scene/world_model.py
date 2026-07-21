@@ -16,7 +16,6 @@ from lingxi.scene.catalog import OBJECT_META
 from lingxi.simulation.desk_scene import (
     BIN_FLOOR_HALF_H,
     BIN_INNER_HALF,
-    BIN_LAYOUT,
     BIN_WALL_HALF_H,
 )
 
@@ -25,16 +24,17 @@ CONTAINER_IDS = [oid for oid, m in OBJECT_META.items() if "container" in m["affo
 
 # 物体中心落入此高度以下且 xy 在内腔中，判定为"在容器内"
 BIN_TOP_Z = 2 * BIN_FLOOR_HALF_H + 2 * BIN_WALL_HALF_H  # 壁沿高度（桌面）
-# 流水线大料盒（与 conveyor_scene.BIN_* 一致）
+# 流水线纯函数默认 = 生产 v1（0.12）；v2/运行时由 build_snapshot(conveyor_inner_half=…) 传入
 CONVEYOR_BIN_INNER_HALF = 0.12
 CONVEYOR_BIN_TOP_Z = 2 * BIN_FLOOR_HALF_H + 2 * 0.045
 CONVEYOR_BIN_IDS = frozenset({"defect_bin_01", "good_bin_01"})
 
 
-def bin_geom(bin_id: str) -> tuple[float, float]:
-    """返回 (inner_half, top_z)。"""
+def bin_geom(bin_id: str, inner_half: float | None = None) -> tuple[float, float]:
+    """返回 (inner_half, top_z)。流水线可传入 env.bin_inner_half。"""
     if bin_id in CONVEYOR_BIN_IDS:
-        return CONVEYOR_BIN_INNER_HALF, CONVEYOR_BIN_TOP_Z
+        half = CONVEYOR_BIN_INNER_HALF if inner_half is None else float(inner_half)
+        return half, CONVEYOR_BIN_TOP_Z
     return BIN_INNER_HALF, BIN_TOP_Z
 
 
@@ -49,9 +49,12 @@ def is_point_in_bin(point: np.ndarray, bin_pos: np.ndarray,
     return bool(dx <= inner_half and dy <= inner_half and point[2] <= top_z + 0.08)
 
 
-def containment_of(obj_pos: np.ndarray, bin_positions: dict[str, np.ndarray]) -> Optional[str]:
+def containment_of(obj_pos: np.ndarray, bin_positions: dict[str, np.ndarray],
+                   conveyor_inner_half: float | None = None) -> Optional[str]:
+    """几何归属。conveyor_inner_half=None → 流水线用 v1 默认 0.12。"""
     for bin_id, bpos in bin_positions.items():
-        inner, top_z = bin_geom(bin_id)
+        half = (conveyor_inner_half if bin_id in CONVEYOR_BIN_IDS else None)
+        inner, top_z = bin_geom(bin_id, inner_half=half)
         if is_point_in_bin(obj_pos, bpos, inner_half=inner, top_z=top_z):
             return bin_id
     return None
@@ -64,10 +67,10 @@ def half_height(obj_id: str) -> float:
     _YCB_HALF = {
         "gelatin_box_01": 0.016, "banana_01": 0.019, "apple_01": 0.036,
         "baseball_01": 0.037, "cup_01": 0.0325, "rubiks_01": 0.030,
-        "part_padlock_01": 0.025, "part_padlock_02": 0.025, "part_padlock_03": 0.025,
+        **{f"part_padlock_{i:02d}": 0.025 for i in range(1, 6)},
+        **{f"part_clamp_{i:02d}": 0.015 for i in range(1, 6)},
         "part_foam_brick_01": 0.022, "part_foam_brick_02": 0.022,
         "part_foam_brick_03": 0.022,
-        "part_clamp_01": 0.015,
     }
     if obj_id in _YCB_HALF:
         return _YCB_HALF[obj_id]
@@ -91,8 +94,12 @@ def is_next_to(obj_pos: np.ndarray, ref_pos: np.ndarray,
 
 
 def build_snapshot(positions: dict[str, np.ndarray],
-                   grasped_id: Optional[str] = None) -> list[dict]:
-    """从 {对象ID: 位置} 生成结构化场景图（纯函数）。"""
+                   grasped_id: Optional[str] = None,
+                   conveyor_inner_half: float | None = None) -> list[dict]:
+    """从 {对象ID: 位置} 生成结构化场景图（纯函数）。
+
+    conveyor_inner_half：流水线盒内半宽；None 时用 v1 默认 0.12（不误用 v2 0.16）。
+    """
     bin_positions = {bid: positions[bid] for bid in CONTAINER_IDS if bid in positions}
     snapshot = []
     for obj_id, meta in OBJECT_META.items():
@@ -118,7 +125,8 @@ def build_snapshot(positions: dict[str, np.ndarray],
         if obj_id in PICKABLE_IDS:
             entry["state"]["inside"] = (
                 None if obj_id == grasped_id
-                else containment_of(pos, bin_positions)
+                else containment_of(pos, bin_positions,
+                                    conveyor_inner_half=conveyor_inner_half)
             )
         snapshot.append(entry)
     return snapshot
@@ -142,12 +150,16 @@ class WorldModel:
         return None
 
     def snapshot(self) -> list[dict]:
-        return build_snapshot(self.positions(), self.grasped_id())
+        env_half = getattr(self.env, "bin_inner_half", None)
+        return build_snapshot(
+            self.positions(), self.grasped_id(),
+            conveyor_inner_half=env_half)
 
     def containment(self, obj_id: str) -> Optional[str]:
         pos = self.positions()
         bins = {bid: pos[bid] for bid in CONTAINER_IDS if bid in pos}
-        return containment_of(pos[obj_id], bins)
+        env_half = getattr(self.env, "bin_inner_half", None)
+        return containment_of(pos[obj_id], bins, conveyor_inner_half=env_half)
 
     def is_grasped(self, obj_id: str) -> bool:
         return bool(self.env.agent.is_grasping(self.env.objects[obj_id]).item())

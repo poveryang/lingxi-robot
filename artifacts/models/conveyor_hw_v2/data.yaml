@@ -1,0 +1,6 @@
+names:
+  0: padlock
+  1: clamp
+path: /data/yjunj/lingxi-robot/artifacts/dataset/conveyor_hw_v2_train
+train: splits/train.txt
+val: splits/val.txt

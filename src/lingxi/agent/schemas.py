@@ -83,6 +83,16 @@ class TaughtAttributes(BaseModel):
     stackable: Optional[bool] = None
 
 
+class StandingRule(BaseModel):
+    """常驻指令：程序侧持久化的分拣规则（LLM 只负责翻译出它，匹配与触发全部确定性）。"""
+    action: ActionType
+    object_query: ObjectQuery
+    target_id: str
+    description: str = ""            # 播报用（"红色零件 → 废料盒"）
+    # 拾取区矩形（键：x_min/x_max/y_min/y_max，均可省略）；None = 不限区域
+    zone: Optional[dict] = None
+
+
 class UserIntent(BaseModel):
     """LLM 意图解析的输出 Schema。"""
     intent: IntentType
@@ -98,17 +108,9 @@ class UserIntent(BaseModel):
     taught: Optional[TaughtAttributes] = None
     # intent=correct：object_query=被指认的对象；correct_label=用户给出的正确名称（可空）
     correct_label: Optional[str] = None
+    # standing 任务更新方式：append=热追加（默认）；replace=原子替换整套规则
+    standing_mode: Optional[Literal["append", "replace"]] = None
     reply_text: str = Field(default="", description="给用户的自然语言答复（chitchat/unsupported 时必填）")
-
-
-class StandingRule(BaseModel):
-    """常驻指令：程序侧持久化的分拣规则（LLM 只负责翻译出它，匹配与触发全部确定性）。"""
-    action: ActionType
-    object_query: ObjectQuery
-    target_id: str
-    description: str = ""            # 播报用（"红色零件 → 废料盒"）
-    # 拾取区矩形（键：x_min/x_max/y_min/y_max，均可省略）；None = 不限区域
-    zone: Optional[dict] = None
 
 
 def intent_json_schema() -> dict:

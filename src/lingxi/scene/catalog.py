@@ -29,19 +29,21 @@ DESK_OBJECTS = {
                          affordances=["container"], position_hint="right"),
 }
 
-# ---------------- 流水线：挂锁=缺陷、泡棉块=合格（spike 定稿）；扳手为识别客座 ----------------
+# ---------------- 流水线：v2 闭集=挂锁+夹钳（各5）；泡棉保留兼容 v1 布局 ----------------
 CONVEYOR_OBJECTS = {
     **{f"part_padlock_{i:02d}": dict(
         category="padlock", color=None, shape="padlock",
         affordances=["pickable"], defect=True)
-       for i in (1, 2, 3)},
+       for i in range(1, 6)},
+    **{f"part_clamp_{i:02d}": dict(
+        category="clamp", color=None, shape="clamp",
+        affordances=["pickable"], defect=False)
+       for i in range(1, 6)},
+    # v1 兼容（layout=v1 仍会 spawn）；不再作为主演示/guest
     **{f"part_foam_brick_{i:02d}": dict(
         category="foam_brick", color=None, shape="foam_brick",
-        affordances=["pickable"], defect=False)
-       for i in (1, 2, 3)},
-    # O1：未入闭集，guest_object=True 时加入产线队列（扳手 spike 未过，改夹钳）
-    "part_clamp_01": dict(category="clamp", color=None, shape="clamp",
-                          affordances=["pickable"], guest=True),
+        affordances=["pickable"], defect=False, legacy=True)
+       for i in range(1, 4)},
     "defect_bin_01": dict(category="bin", color="gray", shape="box",
                           affordances=["container"], position_hint="left"),
     "good_bin_01": dict(category="bin", color="yellow", shape="box",
@@ -54,11 +56,10 @@ CN_NAMES = {
     "gelatin_box_01": "果冻盒", "banana_01": "香蕉", "apple_01": "苹果",
     "baseball_01": "棒球", "cup_01": "绿色杯子", "rubiks_01": "魔方",
     "left_bin_01": "左边的灰色盒子", "right_bin_01": "右边的黄色盒子",
-    "part_padlock_01": "挂锁1号", "part_padlock_02": "挂锁2号",
-    "part_padlock_03": "挂锁3号",
+    **{f"part_padlock_{i:02d}": f"挂锁{i}号" for i in range(1, 6)},
+    **{f"part_clamp_{i:02d}": f"夹钳{i}号" for i in range(1, 6)},
     "part_foam_brick_01": "泡棉块1号", "part_foam_brick_02": "泡棉块2号",
     "part_foam_brick_03": "泡棉块3号",
-    "part_clamp_01": "夹钳",
     "defect_bin_01": "左边的废料盒", "good_bin_01": "右边的成品盒",
 }
 

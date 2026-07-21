@@ -26,11 +26,17 @@ ACTOR_TO_CLASS = {
     "baseball_01": 4,
 }
 
-# 流水线闭集（不含客座扳手）
+# 流水线闭集：v1=挂锁+泡棉（当前权重）；v2=挂锁+夹钳（正式重训后切换）
 CONVEYOR_CLASS_NAMES = ["padlock", "foam_brick"]
 CONVEYOR_ACTOR_TO_CLASS = {
     **{f"part_padlock_{i:02d}": 0 for i in (1, 2, 3)},
     **{f"part_foam_brick_{i:02d}": 1 for i in (1, 2, 3)},
+}
+
+CONVEYOR_V2_CLASS_NAMES = ["padlock", "clamp"]
+CONVEYOR_V2_ACTOR_TO_CLASS = {
+    **{f"part_padlock_{i:02d}": 0 for i in range(1, 6)},
+    **{f"part_clamp_{i:02d}": 1 for i in range(1, 6)},
 }
 
 _CLASS_BGR = [

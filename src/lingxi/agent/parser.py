@@ -32,9 +32,13 @@ pick 只用于"拿起来/举着"这类只抓不放的指令；\
 → standing=true（常驻规则，之后新出现的匹配物体也自动处理）；\
 流水线场景中按类别描述一类零件的放置指令（如"挂锁放到废料盒"、"夹钳放到成品盒"），\
 零件会源源不断到来，默认就是持续任务 → standing=true；\
-已有持续任务在跑时再下新的持续指令 → 照常输出 standing=true 任务（规则会追加，\
-同类替换旧规则）；用户要求调整/交换现有持续规则的去向（见[当前持续规则]）→ \
-输出调整后的全部 standing=true 任务；
+已有持续任务在跑时再下新的持续指令且未要求停旧规则 → standing_mode=append（默认也可省略），\
+照常输出 standing=true 任务（规则会追加，同类替换旧规则）；\
+用户要求"停A改B/别再抓A改抓B/不要A了改成B"→ standing_mode=replace，\
+tasks 只列新规则（旧规则由程序原子清除，不要同时再输出 stop_rule）；\
+用户要求调整/交换现有持续规则的去向（见[当前持续规则]）→ standing_mode=replace，\
+输出调整后的全部 standing=true 任务；\
+"再加一条/另外把…"→ standing_mode=append；
 - 用户说"所有/全部/每个东西"→ 对应子任务 all_matching=true；
 - 超出能力的请求（搬桌子、倒水、开灯等）→ intent=unsupported，并在 reply_text 里\
 说明能力边界、给出可行的替代建议；
@@ -125,6 +129,14 @@ FEWSHOT = [
     ("停止抓挂锁",
      '{"intent":"control","control":"stop_rule","object_query":{"category":"padlock"},'
      '"reply_text":""}'),
+    ("别再抓挂锁，改把夹钳放进黄色盒子",
+     '{"intent":"task","standing_mode":"replace","tasks":[{"action":"place_in",'
+     '"object_query":{"category":"clamp"},"target_query":{"color":"yellow"},'
+     '"all_matching":true,"standing":true}],"reply_text":""}'),
+    ("再加一条：挂锁也放进废料盒",
+     '{"intent":"task","standing_mode":"append","tasks":[{"action":"place_in",'
+     '"object_query":{"category":"padlock"},"target_query":{"position_hint":"left"},'
+     '"all_matching":true,"standing":true}],"reply_text":""}'),
     ("全部停止",
      '{"intent":"control","control":"cancel","reply_text":""}'),
     ("把桌子搬走",
@@ -191,8 +203,8 @@ class IntentParser:
             context += f"[场景说明] {scene_desc}\n\n"
         if standing_rules:
             context += ("[当前持续规则] " + "；".join(standing_rules)
-                        + "\n（用户要求调整/交换这些规则的去向时，输出调整后的完整"
-                          " standing=true 任务列表，同一类零件的新规则会替换旧规则）\n\n")
+                        + "\n（追加→standing_mode=append；停旧改新/交换去向→standing_mode=replace；"
+                          "append 时同一类零件的新规则会替换旧规则）\n\n")
         context += f"当前场景对象:\n{json.dumps(scene_brief, ensure_ascii=False)}\n"
         if history:
             recent = "\n".join(

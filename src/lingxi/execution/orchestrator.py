@@ -69,6 +69,19 @@ STEP_NARRATION = {
 }
 
 
+def apply_perception_decision(plan: Plan, decision: dict) -> Plan:
+    """把检测直驱决策记到 plan 上：决策（抓不抓、抓哪类）完全由模型检测门控，
+    抓取几何用解析实体的位姿精化（仿真内等价于真值；实际部署由手眼标定承担，
+    检测 vs 实体偏差随决策落盘，作为感知精度证据）。"""
+    for step in plan.steps:
+        if step.skill == "pick":
+            step.args["perception_source"] = decision["perception_source"]
+            break
+    plan.pickup_xy = tuple(decision["gt_position"][:2])
+    plan._perception_decision = dict(decision)
+    return plan
+
+
 class Orchestrator:
     # concise 播报下不推给用户的过程事件（日志始终全量）
     _CHATTER_KINDS = frozenset({"plan_started", "step_started", "step_done"})
@@ -98,6 +111,11 @@ class Orchestrator:
         self._standing_rules: list[StandingRule] = []   # 常驻规则集（可动态增删）
         self._standing_done: set = set()
         self._in_plan = False
+        # 单调代际：replace/用户 cancel 锁内增代；in-flight plan 记启动 generation，
+        # 收尾时仅 generation 未变且 reason=user 才清规则（绝不清后来的新规则）
+        self._standing_generation = 0
+        self._plan_standing_gen: Optional[int] = None
+        self._cancel_reason: Optional[str] = None  # "user" | "replace" | None
         self._task_count = 0
         # 空缓存直至 publish_view / start：任意线程只读，禁止直调 world.snapshot
         self._snapshot: list[dict] = []
@@ -195,13 +213,17 @@ class Orchestrator:
         if self.state not in (RobotState.EXECUTING, RobotState.PAUSED,
                               RobotState.MONITORING):
             return False
-        if self._standing_rules:
-            with self._lock:
-                self._standing_rules = []
-            self._emit("standing_stopped", "已停止全部持续任务。")
+        had_standing = False
         with self._lock:
+            self._standing_generation += 1
+            self._cancel_reason = "user"
+            had_standing = bool(self._standing_rules)
+            self._standing_rules = []
+            self._standing_done = set()
             dropped = len(self._queue)
             self._queue.clear()
+        if had_standing:
+            self._emit("standing_stopped", "已停止全部持续任务。")
         if dropped:
             self._emit("queue_cleared", f"已清空 {dropped} 个排队任务。")
         self.state = RobotState.CANCELLING
@@ -249,6 +271,77 @@ class Orchestrator:
         self._start_monitor()
         return True
 
+    def replace_standing(self, rules: list[StandingRule]) -> bool:
+        """原子替换整套常驻规则：锁内增代 → 清旧装新 → 复位 _standing_done →
+        若有 in-flight 则请求旧计划安全取消。append 仍走 start_standing。"""
+        rules = list(rules)
+        with self._lock:
+            monitor_alive = self._monitor_alive
+            # 一次性任务由 _run_plan 执行，不会设置 _in_plan，也没有监控线程。
+            # 此时必须与 start_standing 一样拒绝，避免启动第二个 env 所有者线程。
+            if not monitor_alive and self.state != RobotState.IDLE:
+                return False
+            old = [r.description for r in self._standing_rules]
+            in_plan = self._in_plan
+            self._standing_generation += 1
+            if in_plan:
+                self._cancel_reason = "replace"
+            self._standing_rules = rules
+            self._standing_done = set()
+            self._queue.clear()
+            self._release_candidates = []
+            self._last_positions = {}
+            if rules:
+                if self.state in (RobotState.IDLE, RobotState.MONITORING,
+                                 RobotState.EXECUTING, RobotState.PAUSED):
+                    self.state = (RobotState.MONITORING if not in_plan
+                                  else RobotState.EXECUTING)
+            elif not in_plan:
+                self.state = RobotState.IDLE
+            self._log({"type": "standing_rules_replaced",
+                       "old_rules": old,
+                       "rules": [r.description for r in rules],
+                       "cancelled_in_flight": in_plan,
+                       "standing_generation": self._standing_generation})
+        if in_plan:
+            self.control.request_cancel()
+        if not monitor_alive:
+            if not rules:
+                return True
+            self.control.reset()
+            self._patch_target = None
+            self._start_monitor()
+        elif rules and self.state == RobotState.IDLE:
+            with self._lock:
+                self.state = RobotState.MONITORING
+        self._emit("standing_replaced",
+                   ("已切换持续规则：" + "；".join(r.description for r in rules))
+                   if rules else "已清空持续规则。")
+        return True
+
+    def _finish_standing_cancel(self, *, from_plan: bool) -> None:
+        """统一处理 plan_cancelled / idle SkillCancelled。
+
+        仅当 in-flight 启动时的 generation 仍为当前代，且 reason=user 时清规则；
+        replace 增代或用户 cancel 已清过时，绝不能清掉后来的新规则。
+        """
+        with self._lock:
+            reason = self._cancel_reason
+            plan_gen = self._plan_standing_gen
+            cur = self._standing_generation
+            self._cancel_reason = None
+            if from_plan:
+                self._plan_standing_gen = None
+            stale = from_plan and plan_gen is not None and plan_gen != cur
+            if reason == "user" and not stale:
+                self._standing_rules = []
+                self._standing_done = set()
+            # reason == "replace" 或 stale：保留当前规则（已是新一代）
+            self._queue.clear()
+            self.state = (RobotState.MONITORING if self._standing_rules
+                          else RobotState.IDLE)
+        self.control.reset()
+
     def stop_rule(self, query) -> Optional[str]:
         """按查询条件停止某一条常驻规则，返回其描述；无匹配返回 None。
         最后一条被移除后监控线程自然退出回到空闲。"""
@@ -280,6 +373,8 @@ class Orchestrator:
                         plan = self._queue.popleft()
                 if plan is None:
                     plan = self._match_standing_rules()
+                    # 测试钩子：插在 match-commit 与 accept 二次核对之间（生产为空操作）
+                    plan = self._pre_accept_standing_plan(plan)
                 if plan is None and self._release_candidates:
                     # 工位保持语义：所有规则都不认领的零件显式放行（仅工位零件受理）
                     base = self.session.base_env
@@ -290,22 +385,19 @@ class Orchestrator:
                                            chatter=True)
                     self._release_candidates = []
                 if plan is not None:
-                    with self._lock:
-                        self.state = RobotState.EXECUTING
-                        self._in_plan = True
+                    plan = self._accept_standing_plan(plan)
+                if plan is not None:
                     outcome = self._execute_plan(plan)
-                    self._in_plan = False
+                    with self._lock:
+                        self._in_plan = False
                     if outcome == "plan_cancelled":
-                        if not self._continuous:
+                        self._finish_standing_cancel(from_plan=True)
+                        if not (self._continuous or self.standing_rules):
                             break
-                        # 常开模式：取消只清任务与规则，产线继续运转
-                        with self._lock:
-                            self._standing_rules = []
-                            self._queue.clear()
-                            self.state = RobotState.IDLE
-                        self.control.reset()
                         continue
-                    if not (self._continuous or self._standing_rules):
+                    with self._lock:
+                        self._plan_standing_gen = None
+                    if not (self._continuous or self.standing_rules):
                         break
                     with self._lock:
                         self.state = (RobotState.MONITORING if self._standing_rules
@@ -314,13 +406,9 @@ class Orchestrator:
                     try:
                         self.session.settle(8)  # 空闲步进：皮带前进、画面更新
                     except SkillCancelled:
-                        if not self._continuous:
+                        self._finish_standing_cancel(from_plan=False)
+                        if not (self._continuous or self.standing_rules):
                             break
-                        with self._lock:
-                            self._standing_rules = []
-                            self._queue.clear()
-                            self.state = RobotState.IDLE
-                        self.control.reset()
         except Exception as e:  # noqa: BLE001 - 与 _run_plan 同款兜底
             import traceback
 
@@ -332,22 +420,61 @@ class Orchestrator:
                 self._standing_rules = []
                 self._queue.clear()
                 self.state = RobotState.IDLE
+                self._plan_standing_gen = None
             self._in_plan = False
+
+    def _pre_accept_standing_plan(self, plan: Optional[Plan]) -> Optional[Plan]:
+        """match 返回后、accept 二次核对前的钩子（测试可插入 barrier；生产原样返回）。"""
+        return plan
+
+    def _accept_standing_plan(self, plan: Plan) -> Optional[Plan]:
+        """锁内二次核对 matched generation，成功才标 EXECUTING / _plan_standing_gen；
+        say 延后到核对成功后（避免旧 plan 播报）。队列计划无 _standing_gen 则用当前代。"""
+        with self._lock:
+            matched_gen = getattr(plan, "_standing_gen", None)
+            if matched_gen is not None and matched_gen != self._standing_generation:
+                return None
+            self.state = RobotState.EXECUTING
+            self._in_plan = True
+            self._plan_standing_gen = (
+                int(matched_gen) if matched_gen is not None
+                else self._standing_generation)
+            say = getattr(plan, "_standing_say", None)
+        if say:
+            self._emit("say", say, chatter=True)
+        return plan
 
     def _match_standing_rules(self) -> Optional[Plan]:
         """规则集匹配（确定性）：对每个拾取区内已停稳且未处理过的零件，
         按规则加入顺序找第一条认领它的规则；无人认领 → 放行候选。
 
         静止判定：与上一监控周期位置比较，仍在皮带上移动的零件不匹配
-        （对移动零件计算的抓取位姿会扑空——诊断实测过）。"""
-        rules = self.standing_rules
+        （对移动零件计算的抓取位姿会扑空——诊断实测过）。
+        提交时把 gen_at_start 记在 plan 上；say 延后到 _accept_standing_plan
+        二次核对成功后，堵住 match→accept 的 TOCTOU。"""
+        with self._lock:
+            gen_at_start = self._standing_generation
+            rules = list(self._standing_rules)
+            done = set(self._standing_done)
         if not rules:
             return None
         snap = self.session.world.snapshot()
+        world = self.session.world
+        detection_decision = getattr(world, "standing_detection_decision", None)
+        if (callable(detection_decision)
+                and getattr(world, "scene_key", None) == "conveyor"
+                and getattr(world, "_active_backend", None) == "model"):
+            return self._match_standing_detection_rules(
+                rules, done, snap, gen_at_start, detection_decision)
         prev = getattr(self, "_last_positions", {})
-        self._last_positions = {e["id"]: e["state"]["position"] for e in snap
-                                if "pickable" in e["affordances"]}
-        self._release_candidates = []
+        last_positions = {e["id"]: e["state"]["position"] for e in snap
+                          if "pickable" in e["affordances"]}
+        release_candidates: list[str] = []
+        pending_done_add: set[str] = set()
+        pending_done_discard: list[str] = []
+        chosen: Optional[Plan] = None
+        chosen_say: Optional[str] = None
+
         for e in snap:
             if "pickable" not in e["affordances"] or e["state"].get("grasped"):
                 continue
@@ -359,9 +486,9 @@ class Orchestrator:
             if zone is not None:
                 in_zone = (zone.get("x_min", -9) <= pos[0] <= zone.get("x_max", 9)
                            and zone.get("y_min", -9) <= pos[1] <= zone.get("y_max", 9))
-                if e["id"] in self._standing_done and not in_zone:
-                    # 已处理零件离开拾取区（回收再上线）→ 视为新一轮零件
-                    self._standing_done.discard(e["id"])
+                if e["id"] in done and not in_zone:
+                    pending_done_discard.append(e["id"])
+                    done.discard(e["id"])
                 last = prev.get(e["id"])
                 # 阈值容忍感知抖动（毫米级）；皮带零件每监控周期位移 ≥12mm，界限清晰
                 stationary = (last is not None and abs(pos[0] - last[0]) <= 5e-3
@@ -370,7 +497,7 @@ class Orchestrator:
                     continue  # 区域外或还在移动（对移动零件抓取会扑空）
                 stationary_in_zone = True
             rule = None
-            if e["id"] not in self._standing_done:
+            if e["id"] not in done:
                 for r in rules:
                     q = r.object_query
                     if ((not q.color or e["attributes"].get("color") == q.color)
@@ -380,19 +507,101 @@ class Orchestrator:
                         break
             if rule is None:
                 if stationary_in_zone:
-                    # 工位保持语义：停稳但没有规则认领 → 交给放行流程
-                    self._release_candidates.append(e["id"])
+                    release_candidates.append(e["id"])
                 continue
             try:
                 goal = TaskGoal(rule.action, e["id"], rule.target_id)
                 plan = make_plan(goal, snap)
             except Exception:  # noqa: BLE001 - 无法规划的对象跳过，不阻塞监控
-                self._standing_done.add(e["id"])
+                pending_done_add.add(e["id"])
+                done.add(e["id"])
                 continue
-            self._standing_done.add(e["id"])
-            self._emit("say", f"发现{describe(e['id'])}，开始处理。", chatter=True)
-            return plan
-        return None
+            pending_done_add.add(e["id"])
+            chosen = plan
+            chosen_say = f"发现{describe(e['id'])}，开始处理。"
+            break
+
+        with self._lock:
+            if self._standing_generation != gen_at_start:
+                # replace/cancel 已增代：丢弃整次匹配副作用
+                return None
+            self._last_positions = last_positions
+            self._release_candidates = release_candidates
+            for oid in pending_done_discard:
+                self._standing_done.discard(oid)
+            self._standing_done.update(pending_done_add)
+            if chosen is None:
+                return None
+            # 携带匹配代际；say 延后到 accept 二次核对成功
+            chosen._standing_gen = gen_at_start
+            chosen._standing_say = chosen_say
+            return chosen
+
+    def _match_standing_detection_rules(
+        self, rules, done, snap, gen_at_start, detection_decision,
+    ) -> Optional[Plan]:
+        """流水线模型检测直驱：检测决定是否抓及抓取平移，PID 只作日志/验证。"""
+        prev = getattr(self, "_last_positions", {})
+        last_positions = {e["id"]: e["state"]["position"] for e in snap
+                          if "pickable" in e["affordances"]}
+        release_candidates: list[str] = []
+        pending_done_discard: list[str] = []
+        excluded = set(done)
+        for e in snap:
+            if "pickable" not in e["affordances"]:
+                continue
+            pos = e["state"]["position"]
+            zone = next((r.zone for r in rules if r.zone is not None), None)
+            in_zone = bool(zone is not None
+                           and zone.get("x_min", -9) <= pos[0] <= zone.get("x_max", 9)
+                           and zone.get("y_min", -9) <= pos[1] <= zone.get("y_max", 9))
+            if e["id"] in done and not in_zone:
+                pending_done_discard.append(e["id"])
+                excluded.discard(e["id"])
+            if e["state"].get("inside") or e["state"].get("grasped"):
+                excluded.add(e["id"])
+                continue
+            last = prev.get(e["id"])
+            stationary = (last is not None and abs(pos[0] - last[0]) <= 5e-3
+                          and abs(pos[1] - last[1]) <= 5e-3)
+            claimed = any(
+                (not r.object_query.color
+                 or e["attributes"].get("color") == r.object_query.color)
+                and (not r.object_query.shape
+                     or e["attributes"].get("shape") == r.object_query.shape)
+                and (not r.object_query.category
+                     or e.get("category") == r.object_query.category)
+                for r in rules)
+            if in_zone and stationary and not claimed:
+                release_candidates.append(e["id"])
+
+        chosen = None
+        chosen_say = None
+        for rule in rules:
+            decision = detection_decision(rule.object_query, exclude=excluded)
+            if decision is None:
+                continue
+            try:
+                goal = TaskGoal(rule.action, decision["object_id"], rule.target_id)
+                chosen = apply_perception_decision(make_plan(goal, snap), decision)
+            except Exception:  # noqa: BLE001 - 当前帧不可规划则等待下一帧
+                excluded.add(decision["object_id"])
+                continue
+            chosen_say = f"检测到{describe(decision['object_id'])}，开始处理。"
+            break
+
+        with self._lock:
+            if self._standing_generation != gen_at_start:
+                return None
+            self._last_positions = last_positions
+            self._release_candidates = release_candidates
+            for oid in pending_done_discard:
+                self._standing_done.discard(oid)
+            if chosen is None:
+                return None
+            chosen._standing_gen = gen_at_start
+            chosen._standing_say = chosen_say
+            return chosen
 
     def patch_target(self, new_target_id: str) -> bool:
         """执行中改目标容器（局部修改，不整体重来）。"""
@@ -464,9 +673,37 @@ class Orchestrator:
             if step.skill == "pick":
                 kwargs["max_retries"] = 0  # 重试叙事由编排器负责
             result = SKILL_REGISTRY[step.skill]["fn"](self.session, **kwargs)
-            self._log({"type": "skill_result", **result.to_dict()})
+            result_record = {"type": "skill_result", **result.to_dict()}
+            if step.skill == "pick" and hasattr(plan, "_standing_gen"):
+                decision = getattr(plan, "_perception_decision", None)
+                if decision is None:
+                    # 审计字段只描述事实；生产默认不会创建这种常驻计划。
+                    result_record["perception_source"] = "gt_fallback"
+                else:
+                    result_record.update({
+                        "perception_source": decision["perception_source"],
+                        "decision_frame_ts": decision.get("frame_ts"),
+                        "detected_shape": decision.get("detected_shape"),
+                        "detection_confidence": decision.get("confidence"),
+                        "detected_position": decision.get("detected_position"),
+                        "gt_position": decision.get("gt_position"),
+                        "position_error_cm": decision.get("position_error_cm"),
+                    })
+            self._log(result_record)
 
             if result.success:
+                if step.skill == "place_in":
+                    mark_placed = getattr(self.session.world, "mark_placed", None)
+                    if mark_placed is not None:
+                        mark_placed(step.args.get("object_id", plan.goal.object_id))
+                    # 检测直驱计划只有成功入盒后才消费该实体；抓取/放置失败
+                    # 必须允许监控循环在下一帧对同一物理件重试。
+                    if hasattr(plan, "_perception_decision"):
+                        with self._lock:
+                            if (getattr(plan, "_standing_gen", None)
+                                    == self._standing_generation):
+                                self._standing_done.add(
+                                    step.args.get("object_id", plan.goal.object_id))
                 steps.popleft()
                 self._emit("step_done", result.message, {"skill": step.skill})
                 continue
@@ -488,6 +725,10 @@ class Orchestrator:
             if code == SkillErrorCode.OBJECT_DROPPED and replan_budget > 0:
                 replan_budget -= 1
                 obj = step.args.get("object_id", plan.goal.object_id)
+                if getattr(plan, "_perception_decision", None) is not None:
+                    outcome_msg = (
+                        f"{describe(obj)}在移动过程中掉落；等待下一帧模型检测后再抓取。")
+                    break
                 self._emit("replan", f"{describe(obj)}在移动过程中掉落了，我重新抓取。")
                 steps.appendleft(PlanStep("pick", {"object_id": obj}))
                 continue
@@ -496,6 +737,9 @@ class Orchestrator:
                 self._emit("replan", "结果不符合预期，我按当前场景重新规划再试一次。")
                 try:
                     new_plan = make_plan(plan.goal, self.session.world.snapshot())
+                    if getattr(plan, "_perception_decision", None) is not None:
+                        outcome_msg = "结果不符合预期；检测直驱任务不使用 GT 重规划抓取。"
+                        break
                     steps = deque(new_plan.steps)
                     continue
                 except PlanAlreadySatisfied:

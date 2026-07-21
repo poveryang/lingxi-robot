@@ -33,11 +33,18 @@ from lingxi.dialogue.resolver import (
 
 # 澄清时用户说"都要/都移…"的关键词（不依赖 LLM 是否正确置 select_all）
 _SELECT_ALL_MARKERS = ("都移", "都要", "两个都", "全都", "全部都", "所有都", "都放过去", "都过去")
-
-
 def _looks_like_select_all(text: str) -> bool:
     t = text.strip().replace(" ", "").replace("　", "")
     return any(m in t for m in _SELECT_ALL_MARKERS)
+
+
+def _looks_like_standing_replace(text: str) -> bool:
+    t = text.strip().replace(" ", "").replace("　", "")
+    if "再加" in t or "另外" in t or "还有" in t:
+        return False
+    has_stopish = any(m in t for m in ("别再", "不要再", "停止抓", "别抓", "停掉", "不再"))
+    has_new = any(m in t for m in ("改把", "改成", "换成", "改为"))
+    return has_stopish and has_new
 
 
 class DialogueState(str, Enum):
@@ -63,6 +70,7 @@ class DialogueTurn:
     control: Optional[str] = None
     patch_target_id: Optional[str] = None
     standing_rules: list = field(default_factory=list)  # StandingRule 列表（可一句话多条）
+    standing_replace: bool = False  # True=原子替换整套规则；False=append
     rule_query: Optional[object] = None     # ObjectQuery：control=stop_rule 时指明停哪一类
 
     @property
@@ -169,7 +177,8 @@ class DialogueManager:
                 return DialogueTurn(reply="你想让我抓取哪个物体？", state=self.state)
             standing = [t for t in intent.tasks if t.standing]
             if standing:
-                return self._start_standing(standing, snapshot)
+                return self._start_standing(standing, snapshot, user_text=user_text,
+                                            standing_mode=intent.standing_mode)
             tasks = self._coerce_action_words(user_text, intent.tasks)
             tasks = self._merge_pick_place(tasks)
             self._queue = [
@@ -303,9 +312,14 @@ class DialogueManager:
             self.logger.log("dialogue", "teach", object=res.matched_id, attrs=merged)
         return DialogueTurn(reply=reply, state=self.state)
 
-    def _start_standing(self, tasks: list, snapshot: list[dict]) -> DialogueTurn:
+    def _start_standing(self, tasks: list, snapshot: list[dict],
+                        user_text: str = "",
+                        standing_mode: str | None = None) -> DialogueTurn:
         """常驻指令：解析目标容器后产出 StandingRule 列表（一句话可含多条，
-        如"红色放黄盒、蓝色放灰盒"；匹配触发由编排器确定性执行）。"""
+        如"红色放黄盒、蓝色放灰盒"；匹配触发由编排器确定性执行）。
+
+        standing_mode=replace：原子替换整套规则；append（默认）：热追加。
+        """
         from lingxi.agent.schemas import StandingRule
 
         rules = []
@@ -324,10 +338,20 @@ class DialogueManager:
                 description=f"{what} → {describe(res.matched_id)}",
                 zone=self.scene.pickup_zone if self.scene else None,
             ))
+        replace = (standing_mode == "replace") or _looks_like_standing_replace(user_text)
+        # 有现行规则且一句话给出完整去向交换 → 也视为 replace
+        if (not replace and standing_mode != "append" and self.standing_desc
+                and len(rules) >= 1 and any(m in (user_text or "") for m in ("现在把", "改成", "换成"))):
+            replace = True
         summary = "；".join(r.description for r in rules)
-        reply = (f"收到，持续规则已更新：{summary}。新来的零件会自动处理，"
-                 f"可以随时调整、追加，或说'全部停止'。")
-        return DialogueTurn(reply=reply, state=self.state, standing_rules=rules)
+        if replace:
+            reply = (f"收到，已停止旧规则并换成：{summary}。"
+                     f"新来的零件会按新规则处理，可以随时再说'再加一条'或'全部停止'。")
+        else:
+            reply = (f"收到，持续规则已更新：{summary}。新来的零件会自动处理，"
+                     f"可以随时调整、追加，或说'全部停止'。")
+        return DialogueTurn(reply=reply, state=self.state, standing_rules=rules,
+                            standing_replace=replace)
 
     def _duplicates_pending(self, task) -> bool:
         """追加任务是否只是当前待澄清任务的复述（避免展开后重复执行）。"""

@@ -17,6 +17,7 @@ GATE_M = 0.08
 MAX_COAST = 10
 Z_ALPHA = 0.35
 BIG_COST = 1e6
+GHOST_PERSIST_FRAMES = 5
 
 # 匀速模型 F、观测 H（dt=1 感知周期）
 _F = np.array([[1, 0, 1, 0], [0, 1, 0, 1], [0, 0, 1, 0], [0, 0, 0, 1]], dtype=np.float64)
@@ -27,6 +28,41 @@ _R = np.diag([2e-3, 2e-3])
 
 def _category(det: Detection) -> tuple[str | None, str]:
     return (det.color, det.shape)
+
+
+def dedup_radius_for_queue_gap(queue_gap: float) -> float:
+    """皮带同类真件最小 y 间距的一半。"""
+    return float(queue_gap) / 2.0
+
+
+def deduplicate_detections(
+    detections: list[Detection], radius: float,
+) -> tuple[list[Detection], list[Detection]]:
+    """同帧同类按 y 轴传递闭包聚类，每簇仅保留最高置信框。"""
+    by_category: dict[tuple, list[tuple[int, Detection]]] = {}
+    for index, det in enumerate(detections):
+        by_category.setdefault(_category(det), []).append((index, det))
+    kept_ranked: list[tuple[int, Detection]] = []
+    removed: list[Detection] = []
+    for members in by_category.values():
+        ordered = sorted(members, key=lambda item: (float(item[1].position[1]), item[0]))
+        clusters: list[list[tuple[int, Detection]]] = []
+        for item in ordered:
+            if (not clusters
+                    or abs(float(item[1].position[1])
+                           - float(clusters[-1][-1][1].position[1])) >= float(radius)):
+                clusters.append([item])
+            else:
+                clusters[-1].append(item)
+        for cluster in clusters:
+            winner = min(
+                cluster,
+                key=lambda item: (
+                    -float(getattr(item[1], "confidence", 0.0) or 0.0), item[0]))
+            kept_ranked.append(winner)
+            removed.extend(det for item_i, det in cluster if item_i != winner[0])
+    kept = [det for _i, det in sorted(kept_ranked, key=lambda item: item[0])]
+    return kept, removed
 
 
 @dataclass
@@ -51,6 +87,8 @@ class _Track:
     coast: int = 0
     suspended: bool = False
     last_det: Detection | None = None
+    match_count: int = 1
+    confidence_sum: float = 0.0
 
     def predict(self):
         self.x = _F @ self.x
@@ -82,10 +120,18 @@ class _Track:
         jump = float(np.linalg.norm(self.position - d.position))
         if jump > 0.06:
             self.reinit_from_detection(d)
+            self.match_count += 1
+            self.confidence_sum += float(getattr(d, "confidence", 0.0) or 0.0)
             return
         self.update_xy(float(d.position[0]), float(d.position[1]))
         self.update_z(float(d.position[2]))
         self.last_det = d
+        self.match_count += 1
+        self.confidence_sum += float(getattr(d, "confidence", 0.0) or 0.0)
+
+    @property
+    def mean_confidence(self) -> float:
+        return self.confidence_sum / max(self.match_count, 1)
 
     @property
     def position(self) -> np.ndarray:
@@ -110,14 +156,20 @@ class _Track:
 class MultiObjectTracker:
     """按类别分组的多目标跟踪器。"""
 
-    def __init__(self, allow_multi: bool = True):
+    def __init__(self, allow_multi: bool = True,
+                 ghost_y_radius: float | None = None,
+                 ghost_persist_frames: int = GHOST_PERSIST_FRAMES):
         self.allow_multi = allow_multi
+        self.ghost_y_radius = ghost_y_radius
+        self.ghost_persist_frames = int(ghost_persist_frames)
         self._tracks: dict[int, _Track] = {}
         self._next_id = 1
+        self._near_streaks: dict[tuple[int, int], int] = {}
 
     def reset(self):
         self._tracks.clear()
         self._next_id = 1
+        self._near_streaks.clear()
 
     def drop_category(self, color: str | None, shape: str) -> None:
         dead = [tid for tid, tr in self._tracks.items()
@@ -192,8 +244,9 @@ class MultiObjectTracker:
 
         dead = [tid for tid, tr in self._tracks.items()
                 if not tr.suspended and tr.coast > MAX_COAST]
+        dead.extend(self._persistent_ghosts())
         for tid in dead:
-            del self._tracks[tid]
+            self._tracks.pop(tid, None)
 
         return [tr.to_output() for tr in self._tracks.values() if not tr.suspended]
 
@@ -211,4 +264,34 @@ class MultiObjectTracker:
         self._tracks[tid] = _Track(
             track_id=tid, color=d.color, shape=d.shape,
             x=x, P=P, z=float(d.position[2]), last_det=d,
+            confidence_sum=float(getattr(d, "confidence", 0.0) or 0.0),
         )
+
+    def _persistent_ghosts(self) -> list[int]:
+        """持续近邻且均在匹配的同类 track，仅淘汰历史质量较低者。"""
+        if self.ghost_y_radius is None:
+            self._near_streaks.clear()
+            return []
+        active = [tr for tr in self._tracks.values()
+                  if not tr.suspended and tr.coast == 0]
+        current: dict[tuple[int, int], int] = {}
+        dead: set[int] = set()
+        for i, left in enumerate(active):
+            for right in active[i + 1:]:
+                if (left.color, left.shape) != (right.color, right.shape):
+                    continue
+                if abs(float(left.position[1] - right.position[1])) >= self.ghost_y_radius:
+                    continue
+                key = tuple(sorted((left.track_id, right.track_id)))
+                streak = self._near_streaks.get(key, 0) + 1
+                current[key] = streak
+                if streak < self.ghost_persist_frames:
+                    continue
+                quality_left = (left.match_count, left.mean_confidence, -left.track_id)
+                quality_right = (right.match_count, right.mean_confidence, -right.track_id)
+                dead.add(right.track_id if quality_left >= quality_right else left.track_id)
+        self._near_streaks = {
+            key: streak for key, streak in current.items()
+            if not any(tid in dead for tid in key)
+        }
+        return sorted(dead)

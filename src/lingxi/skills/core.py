@@ -66,8 +66,22 @@ def _compute_grasp_pose(session, actor) -> sapien.Pose:
         approaching, grasp_info["closing"], actor.pose.sp.p)
 
 
+def _compute_detection_grasp_pose(session, target_position) -> sapien.Pose:
+    """Build a top grasp without consulting the actor pose/OBB."""
+    env = session.base_env
+    approaching = np.array([0, 0, -1])
+    override = getattr(env, "GRASP_CLOSING_DIR", None)
+    if override is not None:
+        closing = np.asarray(override, dtype=float)
+    else:
+        closing = env.agent.tcp.pose.to_transformation_matrix()[0, :3, 1].cpu().numpy()
+    return env.agent.build_grasp_pose(
+        approaching, closing, np.asarray(target_position, dtype=np.float64))
+
+
 @_guard
-def pick(session, object_id: str, max_retries: int = 1) -> SkillResult:
+def pick(session, object_id: str, max_retries: int = 1,
+         target_position=None, perception_source: str | None = None) -> SkillResult:
     # ---- PRE_CHECK ----
     if object_id not in session.base_env.objects:
         return _fail("pick", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
@@ -85,7 +99,9 @@ def pick(session, object_id: str, max_retries: int = 1) -> SkillResult:
                      f"夹爪已持有 {holding}，需先放下")
     # 可达性预检：目标超出工作空间（如传送带回收零件瞬移到场外料仓）时快速失败，
     # 绝不让运动规划对不可达位姿反复重试卡死执行线程（2026-07-17 实测踩过）
-    target_p = session.base_env.objects[object_id].pose.sp.p
+    target_p = (np.asarray(target_position, dtype=np.float64)
+                if target_position is not None
+                else session.base_env.objects[object_id].pose.sp.p)
     base_p = session.base_env.agent.robot.pose.sp.p
     if float(np.linalg.norm(np.asarray(target_p[:2]) - np.asarray(base_p[:2]))) > 0.82:
         return _fail("pick", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
@@ -93,15 +109,20 @@ def pick(session, object_id: str, max_retries: int = 1) -> SkillResult:
 
     result = None
     for attempt in range(max_retries + 1):
-        result = _pick_once(session, object_id, attempt)
+        result = _pick_once(session, object_id, attempt,
+                            target_position=target_position)
         if result.success or result.error_code != SkillErrorCode.GRASP_MISSED:
             return result
     return result
 
 
-def _pick_once(session, object_id: str, attempt: int) -> SkillResult:
+def _pick_once(session, object_id: str, attempt: int, target_position=None) -> SkillResult:
     actor = session.base_env.objects[object_id]
-    grasp_pose = _compute_grasp_pose(session, actor)
+    # 模型直驱时，平移与顶抓朝向均由检测位置和场景已知抓取参数生成；
+    # actor 只在传统（桌面/显式 GT）路径使用。
+    grasp_pose = (_compute_detection_grasp_pose(session, target_position)
+                  if target_position is not None
+                  else _compute_grasp_pose(session, actor))
 
     # ---- APPROACH：物体上方 5cm（安全停止点）----
     session.open_gripper()
@@ -137,23 +158,14 @@ def _pick_once(session, object_id: str, attempt: int) -> SkillResult:
                        message=f"已抓取 {object_id}")
 
 
-# 盒内候选释放点（相对盒中心）：中心优先，其后象限/网格偏移
-_BIN_SPOTS_DESK = (
-    (0.0, 0.0), (0.035, 0.035), (-0.035, -0.035), (0.035, -0.035), (-0.035, 0.035),
-)
-_BIN_SPOTS_LARGE = (
-    (0.0, 0.0),
-    (0.05, 0.05), (-0.05, -0.05), (0.05, -0.05), (-0.05, 0.05),
-    (0.07, 0.0), (-0.07, 0.0), (0.0, 0.07), (0.0, -0.07),
-)
-
-
 def _free_spot_in_bin(session, object_id: str, target_id: str, bin_pos) -> tuple:
     """在容器内腔找一个未被占用的释放点；全占则退回中心。"""
     from lingxi.scene.world_model import bin_geom
+    from lingxi.simulation.conveyor_layout import bin_release_grid
 
-    inner, top_z = bin_geom(target_id)
-    spots = _BIN_SPOTS_LARGE if inner >= 0.10 else _BIN_SPOTS_DESK
+    env_half = getattr(session.base_env, "bin_inner_half", None)
+    inner, top_z = bin_geom(target_id, inner_half=env_half)
+    spots = bin_release_grid(inner)
     occupied = []
     for oid, p in session.world.positions().items():
         if oid == object_id or oid == target_id:

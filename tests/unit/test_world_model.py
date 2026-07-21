@@ -4,6 +4,7 @@ import numpy as np
 
 from lingxi.scene.world_model import (
     BIN_TOP_Z,
+    CONVEYOR_BIN_INNER_HALF,
     build_snapshot,
     containment_of,
     is_point_in_bin,
@@ -85,3 +86,41 @@ class TestStackGeometry:
         ref = np.array([0.0, 0.0, 0.02])
         assert is_next_to(np.array([0.0, 0.07, 0.02]), ref)
         assert not is_next_to(np.array([0.0, 0.30, 0.02]), ref)
+
+
+class TestConveyorInnerHalfV1V2:
+    """边界点 dx=0.13：v1(0.12) 盒外，v2(0.16) 盒内。"""
+
+    def setup_method(self):
+        assert CONVEYOR_BIN_INNER_HALF == 0.12
+        self.bin = np.array([-0.28, -0.48, 0.0])
+        self.bins = {"defect_bin_01": self.bin, "good_bin_01": np.array([-0.28, 0.48, 0.0])}
+        # 相对盒心 0.13m（>0.12 且 <0.16）
+        self.pt = self.bin + np.array([0.13, 0.0, 0.03])
+
+    def test_default_containment_is_v1_outside(self):
+        assert containment_of(self.pt, self.bins) is None
+        assert containment_of(self.pt, self.bins, conveyor_inner_half=0.12) is None
+
+    def test_v2_half_marks_inside(self):
+        assert containment_of(self.pt, self.bins, conveyor_inner_half=0.16) == "defect_bin_01"
+
+    def test_build_snapshot_default_v1_boundary(self):
+        pos = {
+            "defect_bin_01": self.bin,
+            "good_bin_01": self.bins["good_bin_01"],
+            "part_padlock_01": self.pt,
+        }
+        snap = build_snapshot(pos)
+        part = next(e for e in snap if e["id"] == "part_padlock_01")
+        assert part["state"]["inside"] is None
+
+    def test_build_snapshot_v2_boundary_inside(self):
+        pos = {
+            "defect_bin_01": self.bin,
+            "good_bin_01": self.bins["good_bin_01"],
+            "part_padlock_01": self.pt,
+        }
+        snap = build_snapshot(pos, conveyor_inner_half=0.16)
+        part = next(e for e in snap if e["id"] == "part_padlock_01")
+        assert part["state"]["inside"] == "defect_bin_01"

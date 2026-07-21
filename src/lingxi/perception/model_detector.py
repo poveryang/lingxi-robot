@@ -25,6 +25,7 @@ CLASS_NAME_TO_ATTR: dict[str, tuple[str | None, str]] = {
     "baseball": (None, "ball"),
     "padlock": (None, "padlock"),
     "foam_brick": (None, "foam_brick"),
+    "clamp": (None, "clamp"),
 }
 
 CLASS_HALF_HEIGHT: dict[str, float] = {
@@ -35,6 +36,7 @@ CLASS_HALF_HEIGHT: dict[str, float] = {
     "baseball": 0.037,
     "padlock": 0.025,
     "foam_brick": 0.022,
+    "clamp": 0.015,
 }
 
 DEFAULT_MODEL_PATH = (
