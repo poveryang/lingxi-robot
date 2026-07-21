@@ -371,32 +371,13 @@ def _run_route(session, route: str, can_z: float, plate_z: float, logfp) -> dict
             session.settle(30)
             after_pose = session.base_env.objects[CAN_OID].pose.sp
             after = np.asarray(after_pose.p, dtype=float)
-            q = np.asarray(after_pose.q, dtype=float)
-            z_axis_cos = float(np.clip(
-                1.0 - 2.0 * (q[1] ** 2 + q[2] ** 2), -1.0, 1.0))
-            tilt_deg = float(np.degrees(np.arccos(z_axis_cos)))
-            drift_m = float(np.linalg.norm(after - before))
-            xy_after = float(np.linalg.norm(after[:2] - tgt_p[:2]))
-            physical_ok = bool(
-                not session.world.is_grasped(CAN_OID)
-                and drift_m <= 0.002
-                and tilt_deg <= 10.0
-                and xy_after <= 0.04
-                and after[2] > 0.0
-            )
+            from lingxi.scene.world_model import concave_plate_stability
+            stability = concave_plate_stability(
+                before, after, np.asarray(after_pose.q, dtype=float), tgt_p,
+                grasped=session.world.is_grasped(CAN_OID), settle_steps=30)
+            physical_ok = bool(stability["ok"])
             row["physical_plate_stability"] = {
-                "ok": physical_ok,
-                "extra_settle_steps": 30,
-                "xyz_after": after.tolist(),
-                "drift_m": drift_m,
-                "tilt_deg": tilt_deg,
-                "xy_offset_after_m": xy_after,
-                "criteria": {
-                    "drift_le_m": 0.002,
-                    "tilt_le_deg": 10.0,
-                    "xy_offset_le_m": 0.04,
-                    "not_grasped": True,
-                },
+                **stability,
                 "generic_bbox_verifier_ok": bool(r2.success),
             }
             if physical_ok and not r2.success and r2.phase == "post_check":

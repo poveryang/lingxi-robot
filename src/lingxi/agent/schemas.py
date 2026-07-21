@@ -16,7 +16,7 @@ class IntentType(str, Enum):
     TASK = "task"                      # 新任务：抓取/放置类
     CLARIFY_ANSWER = "clarify_answer"  # 对澄清问题的回答
     CONTROL = "control"                # 暂停/继续/取消/修改
-    TEACH = "teach"                    # 教属性（"绿色杯子很脆弱"）
+    TEACH = "teach"                    # 教属性（"这个盘子很脆弱"）
     CORRECT = "correct"                # 纠错（"那个不是苹果/你认错了"）
     CHITCHAT = "chitchat"              # 问候、闲聊、询问能力
     UNSUPPORTED = "unsupported"        # 超出能力范围的请求
@@ -31,16 +31,16 @@ class ActionType(str, Enum):
 
 
 class ObjectQuery(BaseModel):
-    """对可抓取物体的描述条件（全部可选，程序按交集匹配）。"""
+    """对物体/参照物的描述条件（全部可选，程序按交集匹配）。"""
     color: Optional[Literal["red", "blue", "gray", "yellow", "green"]] = None
     shape: Optional[Literal[
         "box", "banana", "apple", "rubiks", "cup", "ball",
         "padlock", "foam_brick", "wrench",
-        "cube", "cylinder", "can", "marker", "clamp",
+        "cube", "cylinder", "can", "plate", "marker", "clamp",
     ]] = None
     # 真实物品优先用类别描述
     category: Optional[Literal[
-        "box", "banana", "apple", "cube", "cup", "ball",
+        "box", "banana", "apple", "cube", "cup", "ball", "can", "plate",
         "padlock", "foam_brick", "clamp", "part",
     ]] = None
     object_id: Optional[str] = None

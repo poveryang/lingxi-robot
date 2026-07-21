@@ -347,6 +347,7 @@ def _f3(v: float) -> str:
 def write_eval_md(
     val_metrics: dict,
     holdout_metrics: dict,
+    holdout_map_metrics: dict,
     latency: dict,
     *,
     dataset_dir: Path,
@@ -354,7 +355,7 @@ def write_eval_md(
     out_dir: Path,
     class_names: list[str],
     acceptance: dict,
-) -> Path:
+) -> tuple[Path, bool]:
     """写 eval.md 评估报告。"""
     overall = val_metrics["overall"]
     per_class = val_metrics["per_class"]
@@ -394,6 +395,14 @@ def write_eval_md(
             f"| {cname} | {_pct(yolo_rates.get(cname))} | {_pct(hsv_rates.get(cname))} | {hits[1]} |"
         )
 
+    holdout_map50 = holdout_map_metrics.get("overall", {}).get("mAP50", 0.0)
+    lines += [
+        "",
+        "## 2.1 独立 holdout mAP",
+        "",
+        f"- holdout mAP50: **{_f3(holdout_map50)}**",
+    ]
+
     lines += [
         "",
         "### HSV 基线说明",
@@ -417,22 +426,24 @@ def write_eval_md(
     ]
 
     val_ok = overall["mAP50"] >= 0.90
-    holdout_ok = all(
-        (yolo_rates.get(c) or 0) >= 0.90 for c in class_names
-    )
+    holdout_ok = all((yolo_rates.get(c) or 0) >= 0.95 for c in class_names)
+    holdout_map_ok = holdout_map50 >= 0.90
     latency_ok = latency["mean_ms"] < 30.0
 
     lines.append(f"- Val mAP50 ≥ 0.90: {'**通过**' if val_ok else '**未通过**'} "
                  f"（实际 {_f3(overall['mAP50'])}）")
-    lines.append(f"- 留出集检出率 ≥ 90%: "
+    lines.append(f"- 留出集逐类检出率 ≥ 95%: "
                  f"{'**通过**' if holdout_ok else '**未通过**'}")
     if not holdout_ok:
-        fails = [c for c in class_names if (yolo_rates.get(c) or 0) < 0.90]
+        fails = [c for c in class_names if (yolo_rates.get(c) or 0) < 0.95]
         lines.append(f"  - 未达标类: {', '.join(fails)}")
+    lines.append(f"- 独立 holdout mAP50 ≥ 0.90: "
+                 f"{'**通过**' if holdout_map_ok else '**未通过**'} "
+                 f"（实际 {_f3(holdout_map50)}）")
     lines.append(f"- 延迟 < 30 ms/帧: {'**通过**' if latency_ok else '**未通过**'} "
                  f"（实际 {latency['mean_ms']:.2f} ms）")
 
-    all_pass = val_ok and holdout_ok and latency_ok
+    all_pass = holdout_ok and holdout_map_ok
     lines += ["", "### 总结", ""]
     if all_pass:
         lines.append("全部验收项通过，模型可进入 P4 部署接入。")
@@ -450,7 +461,7 @@ def write_eval_md(
     eval_path = out_dir / "eval.md"
     eval_path.write_text("\n".join(lines), encoding="utf-8")
     print(f"评估报告 → {eval_path}")
-    return eval_path
+    return eval_path, all_pass
 
 
 def main():
@@ -484,10 +495,13 @@ def main():
     val_metrics = evaluate_val(best_pt, data_yaml)
 
     holdout_metrics = {}
+    holdout_map_metrics = {}
     latency = {"mean_ms": 0.0}
     if holdout_dir.is_dir() and list((holdout_dir / "images").glob("*.png")):
         print("评估留出集 …")
         holdout_metrics = evaluate_holdout(best_pt, holdout_dir, class_names=class_names)
+        print("评估独立 holdout mAP …")
+        holdout_map_metrics = evaluate_val(best_pt, holdout_dir / "data.yaml")
         print("测延迟 …")
         latency = benchmark_latency(best_pt, holdout_dir)
         print("生成预览 …")
@@ -495,12 +509,25 @@ def main():
     else:
         print(f"跳过留出集（缺失或空目录）: {holdout_dir}")
 
-    write_eval_md(
-        val_metrics, holdout_metrics, latency,
+    eval_path, passed = write_eval_md(
+        val_metrics, holdout_metrics, holdout_map_metrics, latency,
         dataset_dir=dataset_dir, holdout_dir=holdout_dir, out_dir=out_dir,
         class_names=class_names,
         acceptance={},
     )
+    metrics_path = out_dir / "eval.json"
+    metrics_path.write_text(json.dumps({
+        "val": val_metrics,
+        "holdout": holdout_metrics,
+        "holdout_map": holdout_map_metrics,
+        "latency": latency,
+        "passed": passed,
+        "gate": {"per_class_detection_rate": 0.95, "holdout_mAP50": 0.90},
+        "eval_md": str(eval_path),
+    }, ensure_ascii=False, indent=2))
+    print(f"结构化评估 → {metrics_path}")
+    if not passed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

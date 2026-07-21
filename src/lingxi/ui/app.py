@@ -478,6 +478,11 @@ class LingxiApp:
             a = e["attributes"]
             tags = [t for t, on in (("易碎", a.get("fragile")),
                                     ("重", a.get("weight") == "heavy")) if on]
+            if a.get("mass_kg") is not None:
+                tags.append(f"质量 {float(a['mass_kg']):.3f}kg")
+            if a.get("max_supported_mass_kg") is not None:
+                tags.append(
+                    f"承重上限 {float(a['max_supported_mass_kg']):.3f}kg")
             if tags:
                 mark += " ⚠" + "/".join(tags)
             obj_lines.append(f"- {e['id']} {mark}")
@@ -870,6 +875,9 @@ class LingxiApp:
             return
         det = lows[0]
         label = getattr(det, "shape", None)
+        if label:
+            from lingxi.scene.catalog import cn_name
+            label = cn_name(label)
         with self._dm_lock:
             turn = dm.ask_low_conf(det.position, snap, guessed_label=label)
 

@@ -67,9 +67,16 @@ MAX_REACH = 0.95  # 腕相机 eye 相对基座软上限（米）
 
 # 部署位标定采集（自由相机，不依赖臂展）
 WORKSPACE_CENTER = np.array([-0.05, 0.0, 0.05], dtype=np.float64)
-FREE_AZIM_DEG = (-40.0, 40.0)
-FREE_DIST_M = (0.75, 1.10)
-FREE_HEIGHT_M = (0.45, 0.70)
+# desk_v4 冻结 front_camera；生产与采集共享同一事实来源。
+from lingxi.simulation.desk_scene import (  # noqa: E402
+    FRONT_CAMERA_EYE,
+    FRONT_CAMERA_TARGET,
+)
+DESK_DEPLOY_EYE = np.asarray(FRONT_CAMERA_EYE, dtype=np.float64)
+DESK_DEPLOY_TARGET = np.asarray(FRONT_CAMERA_TARGET, dtype=np.float64)
+DESK_AZIM_DEG = (-35.0, 35.0)
+DESK_DIST_FRAC = (0.8, 1.2)
+DESK_HEIGHT_DELTA_M = (-0.15, 0.15)
 # VIS-01 r4 冻结的流水线 front_camera（训练域中心必须与生产完全一致）。
 CONVEYOR_DEPLOY_EYE = np.array([0.62, -0.18, 0.52], dtype=np.float64)
 CONVEYOR_DEPLOY_TARGET = np.array([0.02, 0.05, 0.04], dtype=np.float64)
@@ -364,7 +371,7 @@ def capture_free(base):
 
 def sample_free_target(rng: np.random.Generator) -> np.ndarray:
     """工作区中心 ±5cm 抖动。"""
-    c = WORKSPACE_CENTER.copy()
+    c = DESK_DEPLOY_TARGET.copy()
     c[0] += float(rng.uniform(-0.05, 0.05))
     c[1] += float(rng.uniform(-0.05, 0.05))
     c[2] = float(rng.uniform(0.02, 0.08))
@@ -372,10 +379,13 @@ def sample_free_target(rng: np.random.Generator) -> np.ndarray:
 
 
 def sample_free_view(rng: np.random.Generator, target: np.ndarray):
-    """部署视角邻域：方位 [-40°,+40°]（+x 为 0°）、距离 0.75~1.10m、高度 0.45~0.70m。"""
-    azim_deg = float(rng.uniform(*FREE_AZIM_DEG))
-    dist = float(rng.uniform(*FREE_DIST_M))
-    eye_z = float(rng.uniform(*FREE_HEIGHT_M))
+    """desk_v4 部署中心邻域：±35°、距离 0.8~1.2×、高度 ±0.15m。"""
+    deploy_delta = DESK_DEPLOY_EYE - DESK_DEPLOY_TARGET
+    deploy_dist = float(np.linalg.norm(deploy_delta))
+    deploy_azim = math.degrees(math.atan2(deploy_delta[1], deploy_delta[0]))
+    azim_deg = deploy_azim + float(rng.uniform(*DESK_AZIM_DEG))
+    dist = deploy_dist * float(rng.uniform(*DESK_DIST_FRAC))
+    eye_z = float(DESK_DEPLOY_EYE[2] + rng.uniform(*DESK_HEIGHT_DELTA_M))
     azim = math.radians(azim_deg)
     dz = eye_z - target[2]
     horiz_sq = dist * dist - dz * dz
@@ -391,13 +401,27 @@ def sample_free_view(rng: np.random.Generator, target: np.ndarray):
     actual_dist = float(np.linalg.norm(delta))
     elev = math.degrees(math.atan2(delta[2], np.linalg.norm(delta[:2]) + 1e-9))
     actual_azim = math.degrees(math.atan2(delta[1], delta[0]))
-    if not (FREE_AZIM_DEG[0] - 1.0 <= actual_azim <= FREE_AZIM_DEG[1] + 1.0):
+    if not (deploy_azim + DESK_AZIM_DEG[0] - 1.0
+            <= actual_azim
+            <= deploy_azim + DESK_AZIM_DEG[1] + 1.0):
         return None
-    if not (FREE_DIST_M[0] - 0.05 <= actual_dist <= FREE_DIST_M[1] + 0.05):
+    if not (deploy_dist * DESK_DIST_FRAC[0] - 0.05
+            <= actual_dist
+            <= deploy_dist * DESK_DIST_FRAC[1] + 0.05):
         return None
-    if not (FREE_HEIGHT_M[0] - 0.02 <= eye[2] <= FREE_HEIGHT_M[1] + 0.02):
+    if not (DESK_DEPLOY_EYE[2] + DESK_HEIGHT_DELTA_M[0] - 0.02
+            <= eye[2]
+            <= DESK_DEPLOY_EYE[2] + DESK_HEIGHT_DELTA_M[1] + 0.02):
         return None
     return eye, target, actual_dist, elev, actual_azim
+
+
+def exact_desk_view():
+    """desk_v4 生产 front 精确位姿；每帧仍使用独立随机布局。"""
+    eye = DESK_DEPLOY_EYE.copy()
+    target = DESK_DEPLOY_TARGET.copy()
+    dist, elev, azim = measure_cam_geometry_from_eye(eye, target)
+    return eye, target, dist, elev, azim
 
 
 def measure_cam_geometry_from_eye(eye: np.ndarray, target: np.ndarray):
@@ -604,8 +628,8 @@ def collect_free_camera(args):
             cam_world = _to_sapien_pose(cam_ms)
             set_free_camera_pose(base, cam_world)
         else:
-            target = sample_free_target(rng)
-            sampled = sample_free_view(rng, target)
+            target = DESK_DEPLOY_TARGET.copy() if exact_deploy else sample_free_target(rng)
+            sampled = exact_desk_view() if exact_deploy else sample_free_view(rng, target)
             n_attempts += 1
             if sampled is None:
                 continue
@@ -899,8 +923,8 @@ def main():
         args.azim_bins = None
     if args.scene == "conveyor":
         args.min_instances = 1
-    if args.exact_deploy_pose and not (args.free_camera and args.scene == "conveyor"):
-        ap.error("--exact-deploy-pose 仅支持 --free-camera --scene conveyor")
+    if args.exact_deploy_pose and not args.free_camera:
+        ap.error("--exact-deploy-pose 仅支持 --free-camera")
     if args.conveyor_edge_bias and not (args.free_camera and args.scene == "conveyor"):
         ap.error("--conveyor-edge-bias 仅支持 --free-camera --scene conveyor")
     if args.free_camera:

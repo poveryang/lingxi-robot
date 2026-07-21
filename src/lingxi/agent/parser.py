@@ -62,7 +62,7 @@ object_query 指被纠正的对象（若能解析），correct_label 填用户�
 澄清回答后面还带了新任务（如"都移进去，然后剩下的放右边"）→ 新任务放进 tasks 数组。
 
 颜色枚举: red/blue/gray/yellow/green；\
-类别枚举：box(果冻盒)/banana/apple/cup/ball(棒球)/cube(魔方)/padlock(挂锁)/\
+类别枚举：box(果冻盒)/banana/apple/can(罐头)/plate(盘子)/cube(魔方)/padlock(挂锁)/\
 foam_brick(泡棉块)/clamp(夹钳)；兼容旧词 part。位置枚举: left/right。
 中文颜色/位置必须翻译成上述英文枚举值。只输出 JSON，不要输出其他内容。
 
@@ -77,10 +77,10 @@ FEWSHOT = [
     ("把红色的东西放进左边盒子",
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{"color":"red"},'
      '"target_query":{"position_hint":"left"}}],"reply_text":""}'),
-    ("把苹果放到黄色盒子里，绿色杯子放到左边盒子",
+    ("把苹果放到黄色盒子里，罐头放到左边盒子",
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{"category":"apple"},'
-     '"target_query":{"color":"yellow"}},{"action":"place_in","object_query":{"color":"green",'
-     '"category":"cup"},"target_query":{"position_hint":"left"}}],"reply_text":""}'),
+     '"target_query":{"color":"yellow"}},{"action":"place_in","object_query":{'
+     '"category":"can"},"target_query":{"position_hint":"left"}}],"reply_text":""}'),
     ("把所有东西都放进左边盒子",
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{},'
      '"target_query":{"position_hint":"left"},"all_matching":true}],"reply_text":""}'),
@@ -118,11 +118,11 @@ FEWSHOT = [
     ("把香蕉放进左边盒子",
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{"category":"banana"},'
      '"target_query":{"position_hint":"left"}}],"reply_text":""}'),
-    ("绿色杯子里面装了鸡蛋，很脆弱",
-     '{"intent":"teach","object_query":{"color":"green","category":"cup"},'
+    ("这个盘子很脆弱",
+     '{"intent":"teach","object_query":{"category":"plate"},'
      '"taught":{"fragile":true},"reply_text":""}'),
-    ("那个不是棒球，是魔方",
-     '{"intent":"correct","object_query":{"category":"ball"},'
+    ("那个不是盘子，是罐头",
+     '{"intent":"correct","object_query":{"category":"plate"},'
      '"correct_label":"魔方","reply_text":""}'),
     ("你认错了",
      '{"intent":"correct","reply_text":""}'),

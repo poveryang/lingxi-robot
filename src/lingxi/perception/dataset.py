@@ -9,21 +9,21 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-# 桌面闭集 5 类（不含客座魔方）
+# desk_v4 闭集 5 类（盘子可感知但不可抓；不含客座魔方）
 CLASS_NAMES = [
     "gelatin_box",
     "banana",
     "apple",
-    "cup",
-    "baseball",
+    "potted_meat_can",
+    "plate",
 ]
 
 ACTOR_TO_CLASS = {
     "gelatin_box_01": 0,
     "banana_01": 1,
     "apple_01": 2,
-    "cup_01": 3,
-    "baseball_01": 4,
+    "safe_can_01": 3,
+    "plate_01": 4,
 }
 
 # 流水线闭集：v1=挂锁+泡棉（当前权重）；v2=挂锁+夹钳（正式重训后切换）

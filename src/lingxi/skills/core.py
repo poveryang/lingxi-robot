@@ -17,6 +17,7 @@ from mani_skill.examples.motionplanning.base_motionplanner.utils import (
     get_actor_obb,
 )
 
+from lingxi.scene.catalog import cn_name as _cn
 from lingxi.scene.world_model import CONTAINER_IDS, PICKABLE_IDS
 from lingxi.skills.base import SkillCancelled, SkillErrorCode, SkillResult
 
@@ -85,15 +86,15 @@ def pick(session, object_id: str, max_retries: int = 1,
     # ---- PRE_CHECK ----
     if object_id not in session.base_env.objects:
         return _fail("pick", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
-                     f"场景中不存在对象 {object_id}")
+                     f"场景中不存在对象 {_cn(object_id)}")
     if object_id not in PICKABLE_IDS:
         return _fail("pick", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
-                     f"{object_id} 不可抓取")
+                     f"{_cn(object_id)} 不可抓取")
     holding = session.world.grasped_id()
     if holding == object_id:
         # 幂等：目标物体已在夹爪中（如 patch 打断重跑），视为成功
         return SkillResult(skill="pick", success=True, phase="done",
-                           message=f"{object_id} 已在夹爪中")
+                           message=f"{_cn(object_id)} 已在夹爪中")
     if holding is not None:
         return _fail("pick", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
                      f"夹爪已持有 {holding}，需先放下")
@@ -105,7 +106,7 @@ def pick(session, object_id: str, max_retries: int = 1,
     base_p = session.base_env.agent.robot.pose.sp.p
     if float(np.linalg.norm(np.asarray(target_p[:2]) - np.asarray(base_p[:2]))) > 0.82:
         return _fail("pick", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
-                     f"{object_id} 超出机械臂可达范围")
+                     f"{_cn(object_id)} 超出机械臂可达范围")
 
     result = None
     for attempt in range(max_retries + 1):
@@ -129,7 +130,7 @@ def _pick_once(session, object_id: str, attempt: int, target_position=None) -> S
     reach_pose = grasp_pose * sapien.Pose([0, 0, -0.05])
     if not session.move_to_pose(reach_pose):
         return _fail("pick", "approach", SkillErrorCode.PLAN_FAILED,
-                     f"无法规划到 {object_id} 上方的接近位姿")
+                     f"无法规划到 {_cn(object_id)} 上方的接近位姿")
 
     # ---- DESCEND + GRASP（不可中断段之前的最后控制点在此）----
     if not session.move_to_pose(grasp_pose):
@@ -144,7 +145,7 @@ def _pick_once(session, object_id: str, attempt: int, target_position=None) -> S
         session.open_gripper()
         session.move_to_pose(reach_pose)
         return _fail("pick", "grasp", SkillErrorCode.GRASP_MISSED,
-                     f"第 {attempt + 1} 次抓取 {object_id} 未成功")
+                     f"第 {attempt + 1} 次抓取 {_cn(object_id)} 未成功")
 
     # ---- LIFT（安全停止点）----
     lift_pose = sapien.Pose([*grasp_pose.p[:2], LIFT_Z], grasp_pose.q)
@@ -152,10 +153,10 @@ def _pick_once(session, object_id: str, attempt: int, target_position=None) -> S
         return _fail("pick", "lift", SkillErrorCode.PLAN_FAILED, "提升段规划失败")
     if not session.world.is_grasped(object_id):
         return _fail("pick", "lift", SkillErrorCode.OBJECT_DROPPED,
-                     f"{object_id} 在提升过程中掉落")
+                     f"{_cn(object_id)} 在提升过程中掉落")
 
     return SkillResult(skill="pick", success=True, phase="done",
-                       message=f"已抓取 {object_id}")
+                       message=f"已抓取 {_cn(object_id)}")
 
 
 def _free_spot_in_bin(session, object_id: str, target_id: str, bin_pos) -> tuple:
@@ -187,10 +188,10 @@ def place_in(session, object_id: str, target_id: str,
     # ---- PRE_CHECK ----
     if target_id not in CONTAINER_IDS:
         return _fail("place_in", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
-                     f"{target_id} 不是容器")
+                     f"{_cn(target_id)} 不是容器")
     if not session.world.is_grasped(object_id):
         return _fail("place_in", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
-                     f"夹爪当前未持有 {object_id}")
+                     f"夹爪当前未持有 {_cn(object_id)}")
 
     bin_pos = session.base_env.objects[target_id].pose.sp.p
     tcp_q = session.base_env.agent.tcp.pose.sp.q
@@ -203,10 +204,10 @@ def place_in(session, object_id: str, target_id: str,
     over_pose = sapien.Pose([rx, ry, CARRY_Z], tcp_q)
     if not session.move_to_pose(over_pose):
         return _fail("place_in", "move_over", SkillErrorCode.PLAN_FAILED,
-                     f"无法规划到 {target_id} 上方")
+                     f"无法规划到 {_cn(target_id)} 上方")
     if not session.world.is_grasped(object_id):
         return _fail("place_in", "move_over", SkillErrorCode.OBJECT_DROPPED,
-                     f"{object_id} 在移动过程中掉落")
+                     f"{_cn(object_id)} 在移动过程中掉落")
 
     # ---- DESCEND + RELEASE ----（轻放：3 倍慢速下放 + 更低释放高度 + 延长稳定）
     release_z = GENTLE_RELEASE_Z if gentle else RELEASE_Z
@@ -222,9 +223,9 @@ def place_in(session, object_id: str, target_id: str,
     # ---- POST_CHECK：真值几何判定 ----
     if session.world.containment(object_id) != target_id:
         return _fail("place_in", "post_check", SkillErrorCode.VERIFY_FAILED,
-                     f"{object_id} 未落入 {target_id}")
+                     f"{_cn(object_id)} 未落入 {_cn(target_id)}")
     return SkillResult(skill="place_in", success=True, phase="done",
-                       message=f"已将 {object_id} 放入 {target_id}")
+                       message=f"已将 {_cn(object_id)} 放入 {_cn(target_id)}")
 
 
 @_guard
@@ -237,13 +238,13 @@ def place_on(session, object_id: str, target_id: str,
     if target_id not in session.base_env.objects or \
             "stackable" not in OBJECT_META.get(target_id, {}).get("affordances", []):
         return _fail("place_on", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
-                     f"{target_id} 不支持叠放")
+                     f"{_cn(target_id)} 不支持叠放")
     if target_id == object_id:
         return _fail("place_on", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
                      "不能把物体放到它自己上面")
     if not session.world.is_grasped(object_id):
         return _fail("place_on", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
-                     f"夹爪当前未持有 {object_id}")
+                     f"夹爪当前未持有 {_cn(object_id)}")
 
     tgt_p = session.base_env.objects[target_id].pose.sp.p
     tcp_q = session.base_env.agent.tcp.pose.sp.q
@@ -251,10 +252,10 @@ def place_on(session, object_id: str, target_id: str,
     over_pose = sapien.Pose([tgt_p[0], tgt_p[1], CARRY_Z], tcp_q)
     if not session.move_to_pose(over_pose):
         return _fail("place_on", "move_over", SkillErrorCode.PLAN_FAILED,
-                     f"无法规划到 {target_id} 上方")
+                     f"无法规划到 {_cn(target_id)} 上方")
     if not session.world.is_grasped(object_id):
         return _fail("place_on", "move_over", SkillErrorCode.OBJECT_DROPPED,
-                     f"{object_id} 在移动过程中掉落")
+                     f"{_cn(object_id)} 在移动过程中掉落")
 
     release_z = tgt_p[2] + half_height(target_id) + half_height(object_id) + 0.012
     release_pose = sapien.Pose([tgt_p[0], tgt_p[1], release_z], tcp_q)
@@ -266,9 +267,9 @@ def place_on(session, object_id: str, target_id: str,
 
     if not session.world.is_object_on(object_id, target_id):
         return _fail("place_on", "post_check", SkillErrorCode.VERIFY_FAILED,
-                     f"{object_id} 未稳定叠放在 {target_id} 上")
+                     f"{_cn(object_id)} 未稳定叠放在 {_cn(target_id)} 上")
     return SkillResult(skill="place_on", success=True, phase="done",
-                       message=f"已将 {object_id} 叠放到 {target_id} 上")
+                       message=f"已将 {_cn(object_id)} 叠放到 {_cn(target_id)} 上")
 
 
 # place_next_to 的候选偏移（先左右后前后，7cm 间距）与安全边界
@@ -284,13 +285,13 @@ def place_next_to(session, object_id: str, target_id: str,
 
     if target_id not in session.base_env.objects:
         return _fail("place_next_to", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
-                     f"场景中不存在 {target_id}")
+                     f"场景中不存在 {_cn(target_id)}")
     if target_id == object_id:
         return _fail("place_next_to", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
                      "参照物不能是它自己")
     if not session.world.is_grasped(object_id):
         return _fail("place_next_to", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
-                     f"夹爪当前未持有 {object_id}")
+                     f"夹爪当前未持有 {_cn(object_id)}")
 
     positions = session.world.positions()
     ref_p = positions[target_id]
@@ -308,7 +309,7 @@ def place_next_to(session, object_id: str, target_id: str,
             break
     if spot is None:
         return _fail("place_next_to", "find_spot", SkillErrorCode.PLAN_FAILED,
-                     f"{target_id} 旁边没有合适的空位")
+                     f"{_cn(target_id)} 旁边没有合适的空位")
 
     tcp_q = session.base_env.agent.tcp.pose.sp.q
     over_pose = sapien.Pose([spot[0], spot[1], CARRY_Z], tcp_q)
@@ -316,7 +317,7 @@ def place_next_to(session, object_id: str, target_id: str,
         return _fail("place_next_to", "move_over", SkillErrorCode.PLAN_FAILED, "移动段规划失败")
     if not session.world.is_grasped(object_id):
         return _fail("place_next_to", "move_over", SkillErrorCode.OBJECT_DROPPED,
-                     f"{object_id} 在移动过程中掉落")
+                     f"{_cn(object_id)} 在移动过程中掉落")
 
     release_pose = sapien.Pose([spot[0], spot[1], half_height(object_id) + 0.015], tcp_q)
     if not session.move_to_pose(release_pose, slow=3 if gentle else 1):
@@ -327,9 +328,9 @@ def place_next_to(session, object_id: str, target_id: str,
 
     if not session.world.is_object_next_to(object_id, target_id):
         return _fail("place_next_to", "post_check", SkillErrorCode.VERIFY_FAILED,
-                     f"{object_id} 未放置在 {target_id} 旁边")
+                     f"{_cn(object_id)} 未放置在 {_cn(target_id)} 旁边")
     return SkillResult(skill="place_next_to", success=True, phase="done",
-                       message=f"已将 {object_id} 放到 {target_id} 旁边")
+                       message=f"已将 {_cn(object_id)} 放到 {_cn(target_id)} 旁边")
 
 
 @_guard
@@ -340,20 +341,20 @@ def verify(session, condition: str, object_id: Optional[str] = None,
     if condition == "object_inside_target":
         actual = session.world.containment(object_id)
         ok = actual == target_id
-        msg = f"{object_id} 当前在 {actual or '容器外'}"
+        msg = f"{_cn(object_id)} 当前在 {_cn(actual) if actual else '容器外'}"
     elif condition == "object_on_target":
         ok = session.world.is_object_on(object_id, target_id)
-        msg = f"{object_id} {'已叠放在' if ok else '不在'} {target_id} 上"
+        msg = f"{_cn(object_id)} {'已叠放在' if ok else '不在'} {_cn(target_id)} 上"
     elif condition == "object_on_table":
         ok = (session.world.containment(object_id) is None
               and not session.world.is_grasped(object_id))
-        msg = f"{object_id} {'已放回桌面' if ok else '不在桌面上'}"
+        msg = f"{_cn(object_id)} {'已放回桌面' if ok else '不在桌面上'}"
     elif condition == "object_next_to_target":
         ok = session.world.is_object_next_to(object_id, target_id)
-        msg = f"{object_id} {'在' if ok else '不在'} {target_id} 旁边"
+        msg = f"{_cn(object_id)} {'在' if ok else '不在'} {_cn(target_id)} 旁边"
     elif condition == "is_grasped":
         ok = session.world.is_grasped(object_id)
-        msg = f"{object_id} {'已被夹持' if ok else '未被夹持'}"
+        msg = f"{_cn(object_id)} {'已被夹持' if ok else '未被夹持'}"
     elif condition == "gripper_empty":
         holding = session.world.grasped_id()
         ok = holding is None
@@ -384,7 +385,7 @@ def place_on_table(session, object_id: str, gentle: bool = False) -> SkillResult
     """把夹持中的物体放回桌面空位（"从盒子里拿出来放到桌上"）。"""
     if not session.world.is_grasped(object_id):
         return _fail("place_on_table", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
-                     f"夹爪当前未持有 {object_id}")
+                     f"夹爪当前未持有 {_cn(object_id)}")
     tx, ty = _free_spot_on_table(session, object_id)
     tcp_q = session.base_env.agent.tcp.pose.sp.q
 
@@ -394,7 +395,7 @@ def place_on_table(session, object_id: str, gentle: bool = False) -> SkillResult
                      "无法规划到桌面空位上方")
     if not session.world.is_grasped(object_id):
         return _fail("place_on_table", "move_over", SkillErrorCode.OBJECT_DROPPED,
-                     f"{object_id} 在移动过程中掉落")
+                     f"{_cn(object_id)} 在移动过程中掉落")
 
     release_pose = sapien.Pose([tx, ty, 0.06 if gentle else 0.08], tcp_q)
     if not session.move_to_pose(release_pose, slow=3 if gentle else 1):
@@ -407,9 +408,9 @@ def place_on_table(session, object_id: str, gentle: bool = False) -> SkillResult
     if session.world.containment(object_id) is not None \
             or session.world.is_grasped(object_id):
         return _fail("place_on_table", "post_check", SkillErrorCode.VERIFY_FAILED,
-                     f"{object_id} 未稳定放回桌面")
+                     f"{_cn(object_id)} 未稳定放回桌面")
     return SkillResult(skill="place_on_table", success=True, phase="done",
-                       message=f"已将 {object_id} 放回桌面")
+                       message=f"已将 {_cn(object_id)} 放回桌面")
 
 
 # 技能注册表：阶段 C 由此生成 LLM 的工具 Schema

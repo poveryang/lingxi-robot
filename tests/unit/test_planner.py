@@ -73,7 +73,7 @@ class TestPlaceOnNextToPlans:
         assert "上面" in plan.explanation
 
     def test_place_on_unstackable_rejected(self):
-        goal = TaskGoal(ActionType.PLACE_ON, "banana_01", "cup_01")
+        goal = TaskGoal(ActionType.PLACE_ON, "banana_01", "safe_can_01")
         with pytest.raises(PlanError):
             make_plan(goal, _snapshot())
 
@@ -102,14 +102,15 @@ class TestGraspedObject:
 
 class TestAttributeRules:
     def test_place_on_fragile_rejected_with_alternative(self):
-        goal = TaskGoal(ActionType.PLACE_ON, "apple_01", "cup_01")
+        goal = TaskGoal(ActionType.PLACE_ON, "apple_01", "plate_01")
         with pytest.raises(PlanError, match="易碎"):
             make_plan(goal, _snapshot())
 
-    def test_fragile_place_in_gets_gentle(self):
-        plan = make_plan(TaskGoal(ActionType.PLACE_IN, "cup_01", "left_bin_01"),
-                         _snapshot())
-        assert plan.steps[1].args["gentle"] is True
+    def test_real_mass_exceeds_plate_capacity_rejected_with_numbers(self):
+        goal = TaskGoal(ActionType.PLACE_ON, "safe_can_01", "plate_01")
+        with pytest.raises(
+                PlanError, match=r"0\.408528kg.*0\.30kg.*旁边或盒子"):
+            make_plan(goal, _snapshot())
 
     def test_taught_fragile_takes_effect(self):
         from lingxi.scene.catalog import clear_taught_attributes, teach_attributes

@@ -18,7 +18,7 @@ import time
 
 import numpy as np
 
-from lingxi.perception.binding import TrackBinding, pickable_ids_for_scene
+from lingxi.perception.binding import TrackBinding, perceptible_ids_for_scene
 from lingxi.perception.model_detector import ModelDetector, ModelLoadError
 from lingxi.perception.rgbd import Detection, RGBDPerceptor, annotate, depth_colormap
 from lingxi.perception.tracker import (
@@ -284,8 +284,8 @@ class PerceivedWorldModel(WorldModel):
             self.last_low_conf = []
 
         scene_t0 = time.perf_counter()
-        pickable = [oid for oid in pickable_ids_for_scene(self.scene_key)
-                    if oid in self.env.objects]
+        perceptible = [oid for oid in perceptible_ids_for_scene(self.scene_key)
+                       if oid in self.env.objects]
         off_scene = self._off_scene_parts() if self.scene_key == "conveyor" else set()
         if grasped:
             self._drop_grasped_track(grasped)
@@ -337,7 +337,7 @@ class PerceivedWorldModel(WorldModel):
         skipped_out_of_fov: list[str] = []
         point_fov_ms = 0.0
         loop_t0 = time.perf_counter()
-        for oid in pickable:
+        for oid in perceptible:
             if oid == grasped:
                 # 夹爪真值占位 ≠ 感知检出成功；不计入 miss，也不计入 perception_ok
                 out[oid] = truth[oid]

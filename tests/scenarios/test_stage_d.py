@@ -237,12 +237,12 @@ class TestSameBinTwice:
         env, session, orch, events = rig
         snap = orch.snapshot()
         p1 = make_plan(TaskGoal(ActionType.PLACE_IN, "apple_01", "left_bin_01"), snap)
-        p2 = make_plan(TaskGoal(ActionType.PLACE_IN, "baseball_01", "left_bin_01"), snap)
+        p2 = make_plan(TaskGoal(ActionType.PLACE_IN, "safe_can_01", "left_bin_01"), snap)
         orch.submit(p1)
         orch.submit(p2)
         orch.wait(300)
         assert session.world.containment("apple_01") == "left_bin_01"
-        assert session.world.containment("baseball_01") == "left_bin_01", \
+        assert session.world.containment("safe_can_01") == "left_bin_01", \
             "第二个物体也应判定为在盒内"
         assert [e.kind for e in events].count("plan_done") == 2
 

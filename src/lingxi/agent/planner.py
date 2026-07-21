@@ -76,6 +76,13 @@ def make_plan(goal: TaskGoal, snapshot: list[dict]) -> Plan:
             raise PlanError("目标和参照物是同一个物体")
         if goal.action.value == "place_on":
             # 属性冲突规则（确定性）：拒绝时说明原因并给替代方案
+            mass = attrs.get("mass_kg")
+            capacity = ref["attributes"].get("max_supported_mass_kg")
+            if mass is not None and capacity is not None and float(mass) > float(capacity):
+                raise PlanError(
+                    f"{describe(goal.object_id)}质量 {float(mass):.6f}kg，超过"
+                    f"{describe(ref['id'])}承重上限 {float(capacity):.2f}kg；"
+                    "为避免损坏，我可以把它放到盘子旁边或盒子里。")
             if ref["attributes"].get("fragile"):
                 raise PlanError(f"{describe(ref['id'])}是易碎品，承受不了别的物体，"
                                 f"我可以把{describe(goal.object_id)}放到它旁边，"

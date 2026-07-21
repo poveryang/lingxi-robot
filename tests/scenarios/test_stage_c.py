@@ -1,6 +1,6 @@
 """阶段 C 验收：语言层三退出条件 + 历次用户实测回归（需要 DeepSeek API 或缓存）。
 
-资产定稿（assets-v2）：桌面闭集=果冻盒(红)/香蕉/苹果(红)/棒球/绿杯 + 魔方客座；
+资产定稿（desk_v4）：桌面闭集=果冻盒(红)/香蕉/苹果(红)/真实罐头/易碎盘 + 魔方客座；
 "红色歧义"主演示对 = 苹果 vs 果冻盒。
 """
 
@@ -81,7 +81,7 @@ class TestCompoundTasks:
 
     def test_two_tasks_first_ambiguous(self, dm):
         snap = _snapshot()
-        turn = dm.handle("把红色的东西放到黄色盒子里,绿色杯子放到左边盒子里", snap)
+        turn = dm.handle("把红色的东西放到黄色盒子里,罐头放到左边盒子里", snap)
         assert turn.goals == []
         assert dm.state == DialogueState.WAITING_CLARIFICATION
         assert "哪一个" in turn.reply
@@ -91,7 +91,7 @@ class TestCompoundTasks:
         ids = [(g.object_id, g.target_id) for g in turn2.goals]
         assert ("apple_01", "right_bin_01") in ids
         assert ("gelatin_box_01", "right_bin_01") in ids
-        assert ("cup_01", "left_bin_01") in ids
+        assert ("safe_can_01", "left_bin_01") in ids
         assert len(ids) == 3
 
     def test_all_matching_direct(self, dm):
@@ -104,11 +104,11 @@ class TestCompoundTasks:
 
     def test_pick_one_after_compound(self, dm):
         snap = _snapshot()
-        dm.handle("把红色的东西放到黄色盒子里,绿色杯子放到左边盒子里", snap)
+        dm.handle("把红色的东西放到黄色盒子里,罐头放到左边盒子里", snap)
         turn = dm.handle("苹果", snap)
         ids = [(g.object_id, g.target_id) for g in turn.goals]
         assert ("apple_01", "right_bin_01") in ids
-        assert ("cup_01", "left_bin_01") in ids
+        assert ("safe_can_01", "left_bin_01") in ids
         assert len(ids) == 2
 
 
@@ -118,17 +118,16 @@ class TestContextualReference:
     def _late_snapshot(self):
         pos = {oid: np.array([x, y, CUBE_HALF]) for oid, (x, y) in OBJECT_LAYOUT.items()}
         pos.update({bid: np.array([x, y, 0.0]) for bid, (x, y) in BIN_LAYOUT.items()})
-        # 除棒球外全部入盒 → "桌上最后一个" = 棒球
+        # 除罐头外全部可抓物入盒 → "桌上最后一个" = 罐头（盘子不可抓）
         pos["apple_01"] = pos["left_bin_01"] + np.array([0, 0, 0.03])
         pos["gelatin_box_01"] = pos["left_bin_01"] + np.array([0.03, 0, 0.03])
         pos["banana_01"] = pos["right_bin_01"] + np.array([0, 0, 0.03])
-        pos["cup_01"] = pos["right_bin_01"] + np.array([0.03, 0, 0.03])
         return build_snapshot(pos)
 
     def test_last_object_on_table(self, dm):
         turn = dm.handle("桌上最后一个东西放黄色盒子里", self._late_snapshot())
         assert len(turn.goals) == 1
-        assert turn.goals[0].object_id == "baseball_01"
+        assert turn.goals[0].object_id == "safe_can_01"
         assert turn.goals[0].target_id == "right_bin_01"
 
     def test_anaphora_same_target_via_history(self, dm):
@@ -178,14 +177,13 @@ class TestClarifyWithFollowupTask:
         ids = [(g.object_id, g.target_id) for g in turn2.goals]
         assert ("apple_01", "left_bin_01") in ids
         assert ("gelatin_box_01", "left_bin_01") in ids
-        # "剩下的" = 香蕉/杯子/棒球（>1 个 → 允许先交付红色再澄清）
+        # "剩下的" = 香蕉/罐头（>1 个 → 允许先交付红色再澄清）
         if dm.state == DialogueState.WAITING_CLARIFICATION:
             turn3 = dm.handle("都放过去", snap)
             ids += [(g.object_id, g.target_id) for g in turn3.goals]
         assert ("banana_01", "right_bin_01") in ids
-        assert ("cup_01", "right_bin_01") in ids
-        assert ("baseball_01", "right_bin_01") in ids
-        assert len(ids) == 5
+        assert ("safe_can_01", "right_bin_01") in ids
+        assert len(ids) == 4
 
 
 class TestStandingLanguage:
@@ -255,15 +253,15 @@ class TestRephraseAfterRejection:
     def test_rephrase_becomes_new_task_when_idle(self, dm):
         snap = _snapshot()
         dm.robot_busy = False
-        dm.handle("把果冻盒放到杯子上面", snap)
+        dm.handle("把果冻盒放到盘子上面", snap)
         # 模拟 UI 层：规划拒绝话术替换了"好的我将…"并回写历史
-        dm.amend_last_reply("绿色玻璃杯是易碎品，承受不了别的物体，"
+        dm.amend_last_reply("易碎盘承受不了别的物体，"
                             "我可以把蓝色方块放到它旁边，你说'放旁边'就行")
         turn = dm.handle("那就放旁边吧", snap)
         assert turn.goals, f"空闲时改述应产出新任务，实际 control={turn.control}"
         g = turn.goals[0]
         assert g.action.value == "place_next_to"
-        assert g.object_id == "gelatin_box_01" and g.target_id == "cup_01"
+        assert g.object_id == "gelatin_box_01" and g.target_id == "plate_01"
 
 
 class TestTakeOutLanguage:
@@ -296,21 +294,21 @@ class TestTeachAttributes:
         from lingxi.scene.registry import SCENES
         try:
             dm = DialogueManager(scene=SCENES["desk"])
-            turn = dm.handle("绿色杯子里面装了鸡蛋，很脆弱", self._desk_snapshot())
+            turn = dm.handle("这个盘子很脆弱", self._desk_snapshot())
             assert "记住" in turn.reply and "轻拿轻放" in turn.reply
-            assert physical_attributes("cup_01").get("fragile") is True
+            assert physical_attributes("plate_01").get("fragile") is True
             assert not turn.goals   # 教属性不是任务，不能触发机械臂动作
         finally:
             clear_taught_attributes()
 
-    def test_stack_on_cup_rejected_via_dialogue(self):
-        """"把红方块叠到杯子上"：预置易碎属性直接拒绝并给替代建议（无需先教）。"""
+    def test_can_on_plate_rejected_via_dialogue(self):
+        """真实质量大于盘子承重上限，规划前拒绝。"""
         from lingxi.agent.planner import PlanError, make_plan
         from lingxi.dialogue.manager import DialogueManager, TaskGoal
         from lingxi.scene.registry import SCENES
         dm = DialogueManager(scene=SCENES["desk"])
-        turn = dm.handle("把苹果叠到绿色杯子上面", self._desk_snapshot())
+        turn = dm.handle("把罐头放到易碎盘上", self._desk_snapshot())
         assert turn.goals, "应解析出 place_on 目标"
         g = turn.goals[0]
-        with pytest.raises(PlanError, match="易碎"):
+        with pytest.raises(PlanError, match=r"0\.408528kg.*0\.30kg"):
             make_plan(g, self._desk_snapshot())

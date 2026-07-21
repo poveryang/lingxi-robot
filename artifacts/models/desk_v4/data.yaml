@@ -1,0 +1,9 @@
+names:
+  0: gelatin_box
+  1: banana
+  2: apple
+  3: potted_meat_can
+  4: plate
+path: /data/yjunj/lingxi-robot/artifacts/dataset/desk_v4_train
+train: splits/train.txt
+val: splits/val.txt

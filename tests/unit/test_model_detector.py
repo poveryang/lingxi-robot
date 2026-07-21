@@ -29,7 +29,8 @@ def test_class_half_height_for_closed_set():
     for cname in CLASS_NAMES:
         assert cname in CLASS_HALF_HEIGHT
     assert "rubiks" not in CLASS_HALF_HEIGHT
-    assert "baseball" in CLASS_HALF_HEIGHT
+    assert "plate" in CLASS_HALF_HEIGHT
+    assert "potted_meat_can" in CLASS_HALF_HEIGHT
 
 
 def test_conveyor_v2_mapping_and_clamp_half_height():

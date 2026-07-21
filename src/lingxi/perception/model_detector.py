@@ -21,8 +21,8 @@ CLASS_NAME_TO_ATTR: dict[str, tuple[str | None, str]] = {
     "gelatin_box": ("red", "box"),
     "banana": ("yellow", "banana"),
     "apple": ("red", "apple"),
-    "cup": ("green", "cup"),
-    "baseball": (None, "ball"),
+    "potted_meat_can": (None, "can"),
+    "plate": (None, "plate"),
     "padlock": (None, "padlock"),
     "foam_brick": (None, "foam_brick"),
     "clamp": (None, "clamp"),
@@ -32,15 +32,15 @@ CLASS_HALF_HEIGHT: dict[str, float] = {
     "gelatin_box": 0.016,
     "banana": 0.019,
     "apple": 0.036,
-    "cup": 0.0325,
-    "baseball": 0.037,
+    "potted_meat_can": 0.041813795,
+    "plate": 0.01466962,
     "padlock": 0.025,
     "foam_brick": 0.022,
     "clamp": 0.015,
 }
 
 DEFAULT_MODEL_PATH = (
-    Path(__file__).resolve().parents[3] / "artifacts/models/desk_v3/best.pt"
+    Path(__file__).resolve().parents[3] / "artifacts/models/desk_v4/best.pt"
 )
 # 执行用高置信；问询用低置信带
 CONF_EXEC = 0.4

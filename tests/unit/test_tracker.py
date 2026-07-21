@@ -145,6 +145,16 @@ class TestBinding:
         bound = bind_desk_tracks(tracks, DESK_OBJECTS)
         assert set(bound) == {"apple_01", "banana_01"}
 
+    def test_desk_non_pickable_plate_still_binds_for_perception(self):
+        from lingxi.perception.tracker import TrackOutput
+
+        detection = _det(0.05, 0.0, z=0.015, color=None, shape="plate")
+        track = TrackOutput(
+            3, None, "plate", np.array([0.05, 0.0, 0.015]), np.zeros(2),
+            detection=detection)
+        bound = bind_desk_tracks([track], DESK_OBJECTS)
+        assert set(bound) == {"plate_01"}
+
     def test_conveyor_spawn_order_binding(self):
         from lingxi.perception.tracker import TrackOutput
 

@@ -43,15 +43,15 @@ def test_compound_two_unique_tasks():
                      object_query=ObjectQuery(category="apple"),
                      target_query=TargetQuery(color="yellow")),
             TaskSpec(action=ActionType.PLACE_IN,
-                     object_query=ObjectQuery(color="green"),
+                     object_query=ObjectQuery(category="can"),
                      target_query=TargetQuery(position_hint="left")),
         ],
     )
     dm = DialogueManager(parser=FakeParser([compound]))
-    turn = dm.handle("把苹果放到黄盒，绿杯子放到左边", snap)
+    turn = dm.handle("把苹果放到黄盒，罐头放到左边", snap)
     ids = [(g.object_id, g.target_id) for g in turn.goals]
     assert ("apple_01", "right_bin_01") in ids
-    assert ("cup_01", "left_bin_01") in ids
+    assert ("safe_can_01", "left_bin_01") in ids
 
 
 def test_all_matching_expands():
@@ -65,7 +65,7 @@ def test_all_matching_expands():
     )
     dm = DialogueManager(parser=FakeParser([intent]))
     turn = dm.handle("把所有东西都放进左边盒子", snap)
-    assert len(turn.goals) == len(OBJECT_LAYOUT)
+    assert len(turn.goals) == 4  # plate 可感知但不可抓
 
 
 def test_merge_pick_place_dedup():
@@ -122,4 +122,4 @@ def test_clarify_select_all_with_extra_task():
     turn1 = dm.handle("把东西放进左边盒子", snap)
     assert dm.state == DialogueState.WAITING_CLARIFICATION and not turn1.goals
     turn2 = dm.handle("都移进去，然后把剩下的放到右边去", snap)
-    assert len(turn2.goals) == len(OBJECT_LAYOUT)
+    assert len(turn2.goals) == 4

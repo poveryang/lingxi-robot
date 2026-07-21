@@ -20,7 +20,8 @@ def class_key(color: str | None, shape: str) -> tuple[str | None, str]:
 def _desk_class_map(meta: dict[str, dict]) -> dict[tuple, str]:
     out: dict[tuple, str] = {}
     for oid, m in meta.items():
-        if "pickable" not in m.get("affordances", []):
+        affordances = m.get("affordances", [])
+        if "pickable" not in affordances and "perceptible" not in affordances:
             continue
         key = class_key(m.get("color"), m["shape"])
         out[key] = oid
@@ -216,3 +217,17 @@ def pickable_ids_for_scene(scene_key: str, meta: dict[str, dict] | None = None) 
         from lingxi.scene.catalog import CONVEYOR_OBJECTS
         return [oid for oid in CONVEYOR_OBJECTS if "pickable" in CONVEYOR_OBJECTS[oid]["affordances"]]
     return list(PICKABLE_IDS)
+
+
+def perceptible_ids_for_scene(scene_key: str, meta: dict[str, dict] | None = None) -> list[str]:
+    """模型应定位的对象；与机械可抓 affordance 明确解耦。"""
+    meta = meta or OBJECT_META
+    if scene_key == "desk":
+        from lingxi.scene.catalog import DESK_OBJECTS
+        return [
+            oid for oid, item in DESK_OBJECTS.items()
+            if ("pickable" in item.get("affordances", [])
+                or "perceptible" in item.get("affordances", []))
+            and not item.get("guest")
+        ]
+    return pickable_ids_for_scene(scene_key, meta=meta)

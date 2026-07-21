@@ -29,9 +29,9 @@ SCENES: dict[str, SceneSpec] = {
         env_id="DeskCollaboration-v1",
         cn_name="桌面协作",
         description=(
-            "桌面场景：果冻盒、香蕉、苹果、棒球、绿色杯子，"
+            "桌面场景：果冻盒、香蕉、苹果、午餐肉罐头和不可抓取的易碎盘，"
             "左边灰色盒子和右边黄色盒子。"),
-        ui_hint="试试：把香蕉放进左边盒子；把棒球放到苹果旁边。",
+        ui_hint="试试：把香蕉放进左边盒子；把罐头放到易碎盘上会怎样？",
         perception="rgbd_model",
     ),
     "conveyor": SceneSpec(
@@ -90,7 +90,7 @@ def build_scene(key: str, seed: int = 42, **extra_env_kwargs):
             model_path = root / "artifacts/models/conveyor_hw_v2/best.pt"
             class_names = list(CONVEYOR_V2_CLASS_NAMES)
         else:
-            model_path = root / "artifacts/models/desk_v3/best.pt"
+            model_path = root / "artifacts/models/desk_v4/best.pt"
             class_names = list(CLASS_NAMES)
         session.world = PerceivedWorldModel(
             env, backend=backend, classify_shape=False,

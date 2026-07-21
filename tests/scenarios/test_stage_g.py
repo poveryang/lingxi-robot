@@ -15,8 +15,8 @@ from lingxi.scene.world_model import WorldModel
 
 pytestmark = pytest.mark.slow
 
-DESK_PICKABLES = (   # desk_v3 闭集五类（rubiks 为 O1 客座，不入闭集）
-    "gelatin_box_01", "banana_01", "apple_01", "cup_01", "baseball_01",
+DESK_PERCEPTIBLES = (   # desk_v4 五类；plate 可感知但不可抓
+    "gelatin_box_01", "banana_01", "apple_01", "safe_can_01", "plate_01",
 )
 # 15mm：模型掩码边缘 vs HSV 阈值边缘，定位误差略大于纯色阈值法
 DESK_ERR_MM = 15
@@ -41,12 +41,13 @@ def test_desk_perception_accuracy_and_shape():
         truth = WorldModel(env).positions()
         perceived = session.world.positions()
         errors_mm = {}
-        for oid in DESK_PICKABLES:
+        for oid in DESK_PERCEPTIBLES:
             err = float(np.linalg.norm(perceived[oid] - truth[oid]) * 1000)
             errors_mm[oid] = err
             assert err < DESK_ERR_MM, f"{oid} 感知误差 {err:.1f}mm 超限（阈值 {DESK_ERR_MM}mm）"
         viz = session.world.viz_frame()
         assert viz is not None and viz.size > 0
+        assert "plate_01" not in session.world.last_pipeline_evidence["fallback_misses"]
     finally:
         env.close()
 

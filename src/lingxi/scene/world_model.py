@@ -66,7 +66,8 @@ def half_height(obj_id: str) -> float:
 
     _YCB_HALF = {
         "gelatin_box_01": 0.016, "banana_01": 0.019, "apple_01": 0.036,
-        "baseball_01": 0.037, "cup_01": 0.0325, "rubiks_01": 0.030,
+        "safe_can_01": 0.041813795, "plate_01": 0.01466962,
+        "rubiks_01": 0.030,
         **{f"part_padlock_{i:02d}": 0.025 for i in range(1, 6)},
         **{f"part_clamp_{i:02d}": 0.015 for i in range(1, 6)},
         "part_foam_brick_01": 0.022, "part_foam_brick_02": 0.022,
@@ -91,6 +92,66 @@ def is_next_to(obj_pos: np.ndarray, ref_pos: np.ndarray,
     """obj 是否在 ref 旁边：桌面高度、水平距离在近邻范围内。"""
     d = float(np.hypot(obj_pos[0] - ref_pos[0], obj_pos[1] - ref_pos[1]))
     return bool(min_d <= d <= max_d and obj_pos[2] <= max_z)
+
+
+def concave_plate_stability(
+    before: np.ndarray,
+    after: np.ndarray,
+    q_wxyz: np.ndarray,
+    plate_position: np.ndarray,
+    *,
+    grasped: bool,
+    settle_steps: int,
+) -> dict:
+    """验收真实凹盘上的物体稳定性，不套用平顶 bbox 判定。
+
+    ``029_plate`` 的承托面低于盘沿，通用 :func:`is_on_top` 会把真实稳定
+    放置误判为失败。这里固化 DESK-SAFE-01 的物理验收口径：释放后额外
+    settle 30 steps，三维漂移不超过 2mm、竖直倾角不超过 10°、物体中心
+    距盘心不超过 40mm。调用方负责在 settle 前后采样位姿。
+    """
+    before = np.asarray(before, dtype=float)
+    after = np.asarray(after, dtype=float)
+    q = np.asarray(q_wxyz, dtype=float)
+    plate = np.asarray(plate_position, dtype=float)
+    if before.shape != (3,) or after.shape != (3,) or plate.shape != (3,):
+        raise ValueError("before/after/plate_position 必须是 xyz 三向量")
+    if q.shape != (4,):
+        raise ValueError("q_wxyz 必须是四元数 [w,x,y,z]")
+    norm = float(np.linalg.norm(q))
+    if norm <= 1e-12:
+        raise ValueError("q_wxyz 不得为零四元数")
+    q = q / norm
+    z_axis_cos = float(np.clip(1.0 - 2.0 * (q[1] ** 2 + q[2] ** 2), -1.0, 1.0))
+    tilt_deg = float(np.degrees(np.arccos(z_axis_cos)))
+    drift_m = float(np.linalg.norm(after - before))
+    xy_offset_m = float(np.linalg.norm(after[:2] - plate[:2]))
+    released = not bool(grasped)
+    enough_settle = int(settle_steps) >= 30
+    ok = bool(
+        released
+        and enough_settle
+        and drift_m <= 0.002
+        and tilt_deg <= 10.0
+        and xy_offset_m <= 0.04
+        and after[2] > 0.0
+    )
+    return {
+        "ok": ok,
+        "extra_settle_steps": int(settle_steps),
+        "xyz_after": after.tolist(),
+        "drift_m": drift_m,
+        "tilt_deg": tilt_deg,
+        "xy_offset_after_m": xy_offset_m,
+        "released": released,
+        "criteria": {
+            "settle_steps_ge": 30,
+            "drift_le_m": 0.002,
+            "tilt_le_deg": 10.0,
+            "xy_offset_le_m": 0.04,
+            "not_grasped": True,
+        },
+    }
 
 
 def build_snapshot(positions: dict[str, np.ndarray],

@@ -1,0 +1,139 @@
+{
+  "val": {
+    "overall": {
+      "mAP50": 0.9949999999999999,
+      "mAP50-95": 0.9834191282669249
+    },
+    "per_class": {
+      "gelatin_box": {
+        "mAP50": 0.995,
+        "mAP50-95": 0.9880347619047619
+      },
+      "banana": {
+        "mAP50": 0.995,
+        "mAP50-95": 0.9949999999999999
+      },
+      "apple": {
+        "mAP50": 0.995,
+        "mAP50-95": 0.9521425460965304
+      },
+      "potted_meat_can": {
+        "mAP50": 0.995,
+        "mAP50-95": 0.9869183333333332
+      },
+      "plate": {
+        "mAP50": 0.995,
+        "mAP50-95": 0.9949999999999999
+      }
+    }
+  },
+  "holdout": {
+    "n_frames": 120,
+    "class_names": [
+      "gelatin_box",
+      "banana",
+      "apple",
+      "potted_meat_can",
+      "plate"
+    ],
+    "yolo_rates": {
+      "gelatin_box": 1.0,
+      "banana": 1.0,
+      "apple": 1.0,
+      "potted_meat_can": 1.0,
+      "plate": 1.0
+    },
+    "hsv_rates": {
+      "gelatin_box": 0.0,
+      "banana": 1.0,
+      "apple": 1.0,
+      "potted_meat_can": 0.0,
+      "plate": 0.0
+    },
+    "yolo_hits": {
+      "gelatin_box": [
+        120,
+        120
+      ],
+      "banana": [
+        120,
+        120
+      ],
+      "apple": [
+        120,
+        120
+      ],
+      "potted_meat_can": [
+        120,
+        120
+      ],
+      "plate": [
+        120,
+        120
+      ]
+    },
+    "hsv_hits": {
+      "gelatin_box": [
+        0,
+        120
+      ],
+      "banana": [
+        120,
+        120
+      ],
+      "apple": [
+        120,
+        120
+      ],
+      "potted_meat_can": [
+        0,
+        120
+      ],
+      "plate": [
+        0,
+        120
+      ]
+    }
+  },
+  "holdout_map": {
+    "overall": {
+      "mAP50": 0.9949999999999999,
+      "mAP50-95": 0.9948666666666665
+    },
+    "per_class": {
+      "gelatin_box": {
+        "mAP50": 0.995,
+        "mAP50-95": 0.9949999999999999
+      },
+      "banana": {
+        "mAP50": 0.995,
+        "mAP50-95": 0.9949583333333333
+      },
+      "apple": {
+        "mAP50": 0.995,
+        "mAP50-95": 0.9946666666666667
+      },
+      "potted_meat_can": {
+        "mAP50": 0.995,
+        "mAP50-95": 0.9947083333333333
+      },
+      "plate": {
+        "mAP50": 0.995,
+        "mAP50-95": 0.9949999999999999
+      }
+    }
+  },
+  "latency": {
+    "mean_ms": 9.122349999961443,
+    "std_ms": 0.28212076010608306,
+    "p50_ms": 9.013191476697102,
+    "p95_ms": 9.795339600532316,
+    "repeats": 100
+  },
+  "passed": true,
+  "gate": {
+    "per_class_detection_rate": 0.95,
+    "holdout_mAP50": 0.9
+  },
+  "eval_md": "artifacts/models/desk_v4/eval.md"
+}

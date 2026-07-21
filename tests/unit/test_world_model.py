@@ -72,6 +72,16 @@ class TestSnapshot:
                 and "pickable" in e["affordances"]}
         assert reds == {"apple_01", "gelatin_box_01"}
 
+    def test_real_mass_and_plate_capacity_are_numeric(self):
+        snap = build_snapshot(_default_positions())
+        can = next(e for e in snap if e["id"] == "safe_can_01")
+        plate = next(e for e in snap if e["id"] == "plate_01")
+        assert can["attributes"]["mass_kg"] == 0.4085278809070587
+        assert plate["attributes"]["mass_kg"] == 0.5680516958236694
+        assert plate["attributes"]["max_supported_mass_kg"] == 0.30
+        assert "pickable" not in plate["affordances"]
+        assert "perceptible" in plate["affordances"]
+
 
 class TestStackGeometry:
     def test_is_on_top(self):

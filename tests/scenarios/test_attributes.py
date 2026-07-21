@@ -30,23 +30,27 @@ def _reset_desk(desk):
     yield
 
 
-def test_cup_gentle_place_in_executes(desk):
-    """玻璃杯（预置易碎）放入盒子：轻放计划展开且真实执行成功。"""
+def test_real_can_place_in_executes_with_runtime_mass(desk):
+    """真实质量罐头沿现有实体位姿抓取路线进入盒子。"""
     _, env, session = desk
-    plan = make_plan(TaskGoal(ActionType.PLACE_IN, "cup_01", "left_bin_01"),
+    physics = env.unwrapped.runtime_physics["safe_can_01"]
+    assert physics["actor_mass_kg"] == pytest.approx(0.4085278809)
+    assert physics["physx_component_mass_kg"] == pytest.approx(0.4085278809)
+    plan = make_plan(TaskGoal(ActionType.PLACE_IN, "safe_can_01", "left_bin_01"),
                      session.world.snapshot())
-    assert plan.steps[1].args["gentle"] is True
     for step in plan.steps:
         r = SKILL_REGISTRY[step.skill]["fn"](session, **step.args)
         assert r.success, f"{step.skill} 失败: {r.message}"
-    assert session.world.containment("cup_01") == "left_bin_01"
+    assert session.world.containment("safe_can_01") == "left_bin_01"
 
 
-def test_stack_on_cup_rejected_in_scene(desk):
+def test_heavy_can_on_fragile_plate_rejected_before_motion(desk):
     _, env, session = desk
-    with pytest.raises(PlanError, match="易碎"):
-        make_plan(TaskGoal(ActionType.PLACE_ON, "apple_01", "cup_01"),
+    before_steps = session.total_steps
+    with pytest.raises(PlanError, match=r"0\.408528kg.*0\.30kg"):
+        make_plan(TaskGoal(ActionType.PLACE_ON, "safe_can_01", "plate_01"),
                   session.world.snapshot())
+    assert session.total_steps == before_steps
 
 
 def test_take_out_to_table_executes(desk):

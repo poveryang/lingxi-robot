@@ -1,4 +1,4 @@
-"""DeskCollaboration-v1：灵犀主演示场景。
+"""DeskCollaboration-v1：灵犀主演示场景（desk_v4 视觉域）。
 
 桌面为生活向 YCB 真实物品（无纯色几何可抓物）+ 左右容器；可选客座魔方（O1）。
 坐标约定：桌面 z=0；机械臂基座在 (-0.615, 0, 0)；
@@ -36,13 +36,13 @@ BIN_WALL_HALF_H = 0.02
 
 # 固定布局（x, y）；不含客座（客座由 guest_object 另摆）
 OBJECT_LAYOUT = {
-    "gelatin_box_01": (-0.02, -0.08),
-    "banana_01": (0.08, -0.14),
-    "apple_01": (-0.10, 0.10),
-    "baseball_01": (0.06, 0.04),
-    "cup_01": (0.12, 0.12),
+    "plate_01": (0.05, 0.0),
+    "safe_can_01": (-0.13, -0.19),
+    "gelatin_box_01": (0.16, -0.18),
+    "banana_01": (0.16, 0.18),
+    "apple_01": (-0.16, 0.18),
 }
-GUEST_LAYOUT = {"rubiks_01": (-0.12, -0.16)}
+GUEST_LAYOUT = {"rubiks_01": (-0.18, 0.0)}
 
 YCB_IDS = {
     # 003 饼干盒体积过大抓取不稳；009 果冻盒同属食品包装且可稳定抓取
@@ -50,18 +50,54 @@ YCB_IDS = {
     "banana_01": "011_banana",
     "apple_01": "013_apple",
     "rubiks_01": "077_rubiks_cube",
-    "cup_01": "065-b_cups",
-    "baseball_01": "055_baseball",
+    "safe_can_01": "010_potted_meat_can",
+    "plate_01": "029_plate",
 }
 BIN_LAYOUT = {
-    "left_bin_01": (-0.02, -0.28),
-    "right_bin_01": (-0.02, 0.28),
+    "left_bin_01": (-0.02, -0.45),
+    "right_bin_01": (-0.02, 0.45),
 }
+
+# DESK-SAFE-01 冻结相机；同时作为生产配置与采集域的单一事实来源。
+FRONT_CAMERA_EYE = (0.55, 0.0, 0.72)
+FRONT_CAMERA_TARGET = (-0.05, 0.0, 0.05)
+FRONT_CAMERA_FOV = float(np.pi / 2.5)
+FRONT_CAMERA_SIZE = (640, 480)
+RENDER_CAMERA_EYE = (0.95, -0.70, 0.78)
+RENDER_CAMERA_TARGET = (-0.05, 0.0, 0.06)
+RENDER_CAMERA_FOV = 1.2083
+RENDER_CAMERA_SIZE = (960, 720)
 
 SPAWN_XY_RANGE = ((-0.18, 0.20), (-0.20, 0.20))
 SPAWN_MIN_SEP = 0.0   # 五件闭集+旋转 OBB 下 0.08 无可行解；0 仍禁止 OBB 交叠
 
 from lingxi.scene.catalog import DESK_OBJECTS as OBJECT_META  # noqa: E402
+
+
+def _read_actor_physics(actor) -> dict:
+    """只读 actor 与底层 PhysX 质量/惯量；严禁在此修改物理参数。"""
+    actor_mass = None
+    try:
+        actor_mass = float(np.asarray(actor.mass).reshape(-1)[0])
+    except (AttributeError, TypeError, ValueError):
+        pass
+    component_mass = None
+    inertia = None
+    for entity in list(getattr(actor, "_objs", ())):
+        for component in list(getattr(entity, "components", ())):
+            if not hasattr(component, "mass"):
+                continue
+            component_mass = float(component.mass)
+            if hasattr(component, "inertia"):
+                inertia = np.asarray(component.inertia, dtype=float).reshape(-1).tolist()
+            break
+        if component_mass is not None:
+            break
+    return {
+        "actor_mass_kg": actor_mass,
+        "physx_component_mass_kg": component_mass,
+        "physx_inertia_kg_m2": inertia,
+    }
 
 
 def _quat_mul_wxyz(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
@@ -81,7 +117,7 @@ def _yaw_quat(yaw: float) -> np.ndarray:
 
 
 from lingxi.simulation.layout_sampling import (  # noqa: E402
-    sample_non_overlapping_xy,
+    obb_corners_xy,
     ycb_xy_half_extents,
 )
 
@@ -95,6 +131,39 @@ COLOR_RGBA = {
 }
 
 
+def _sat_separated(a: np.ndarray, b: np.ndarray, min_gap: float = 0.003) -> bool:
+    """正确 SAT：存在一条分离轴且间隙达标即不交叠（desk 专用，不改 conveyor）。"""
+    for corners in (a, b):
+        for i in range(4):
+            edge = corners[(i + 1) % 4] - corners[i]
+            axis = np.array([-edge[1], edge[0]], dtype=np.float64)
+            norm = float(np.linalg.norm(axis))
+            if norm < 1e-9:
+                continue
+            axis /= norm
+            pa, pb = a @ axis, b @ axis
+            gap = max(float(pb.min() - pa.max()), float(pa.min() - pb.max()))
+            if gap >= min_gap:
+                return True
+    return False
+
+
+def _sample_desk_layout(obj_ids, half_ext, rng, jitter: float = 0.025):
+    """围绕冻结可达布局抖动并随机 yaw；整组通过 SAT 后才接纳。"""
+    for _ in range(2000):
+        xys = np.asarray([OBJECT_LAYOUT[oid] for oid in obj_ids], dtype=np.float64)
+        xys += rng.uniform(-jitter, jitter, size=xys.shape)
+        yaws = rng.uniform(0.0, 2.0 * np.pi, size=len(obj_ids))
+        corners = [
+            obb_corners_xy(xys[i], half_ext[i][0], half_ext[i][1], yaws[i])
+            for i in range(len(obj_ids))
+        ]
+        if all(_sat_separated(corners[i], corners[j])
+               for i in range(len(corners)) for j in range(i + 1, len(corners))):
+            return xys, yaws
+    raise RuntimeError("desk_v4 冻结布局邻域无法采到无 OBB 交叠布局")
+
+
 @register_env("DeskCollaboration-v1", max_episode_steps=1_000_000)
 class DeskCollaborationEnv(BaseEnv):
     SUPPORTED_ROBOTS = ["panda"]
@@ -103,11 +172,16 @@ class DeskCollaborationEnv(BaseEnv):
 
     def __init__(self, *args, robot_uids="panda", spawn_noise: float = 0.0,
                  wrist_camera: bool = False, random_layout: bool = False,
-                 guest_object: bool = False, **kwargs):
+                 guest_object: bool = False, front_width: int = FRONT_CAMERA_SIZE[0],
+                 front_height: int = FRONT_CAMERA_SIZE[1], review_camera: bool = False,
+                 **kwargs):
         self.spawn_noise = spawn_noise
         self.wrist_camera = wrist_camera
         self.random_layout = random_layout
         self.guest_object = guest_object
+        self.front_width = int(front_width)
+        self.front_height = int(front_height)
+        self.review_camera = bool(review_camera)
         super().__init__(*args, robot_uids=robot_uids, **kwargs)
 
     def _active_layout(self) -> dict[str, tuple]:
@@ -118,8 +192,11 @@ class DeskCollaborationEnv(BaseEnv):
 
     @property
     def _default_sensor_configs(self):
-        pose = sapien_utils.look_at(eye=[0.45, 0.0, 0.55], target=[-0.05, 0.0, 0.05])
-        cams = [CameraConfig("front_camera", pose, 640, 480, np.pi / 2.5, 0.01, 100)]
+        # VIS-01 desk_B_spread_max_reachable 冻结部署域；采集后不得再改。
+        pose = sapien_utils.look_at(eye=FRONT_CAMERA_EYE, target=FRONT_CAMERA_TARGET)
+        cams = [CameraConfig(
+            "front_camera", pose, self.front_width, self.front_height,
+            FRONT_CAMERA_FOV, 0.01, 100)]
         if self.wrist_camera:
             hand = self.agent.robot.links_map["panda_hand"]
             cams.append(CameraConfig(
@@ -131,12 +208,19 @@ class DeskCollaborationEnv(BaseEnv):
                 640, 480, np.pi / 2.5, 0.01, 100,
                 mount=hand,
             ))
+        if self.review_camera:
+            review_pose = sapien_utils.look_at(
+                eye=RENDER_CAMERA_EYE, target=RENDER_CAMERA_TARGET)
+            cams.append(CameraConfig(
+                "review_camera", review_pose, *RENDER_CAMERA_SIZE,
+                RENDER_CAMERA_FOV, 0.01, 100))
         return cams
 
     @property
     def _default_human_render_camera_configs(self):
-        pose = sapien_utils.look_at(eye=[0.72, -0.52, 0.60], target=[-0.08, 0.0, 0.06])
-        return CameraConfig("render_camera", pose, 640, 480, np.pi / 3.0, 0.01, 100)
+        pose = sapien_utils.look_at(eye=RENDER_CAMERA_EYE, target=RENDER_CAMERA_TARGET)
+        return CameraConfig(
+            "render_camera", pose, *RENDER_CAMERA_SIZE, RENDER_CAMERA_FOV, 0.01, 100)
 
     def _load_agent(self, options: dict):
         super()._load_agent(options, sapien.Pose(p=[-0.615, 0, 0]))
@@ -146,6 +230,7 @@ class DeskCollaborationEnv(BaseEnv):
         self.table_scene.build()
         self._apply_floor()
         self.objects: dict[str, object] = {}
+        self.runtime_physics: dict[str, dict] = {}
         self._ycb_z: dict[str, float] = {}
         self._ycb_db = _json.load(open(ASSET_DIR / "assets/mani_skill2_ycb/info_pick_v0.json"))
         layout = self._active_layout()
@@ -157,6 +242,16 @@ class DeskCollaborationEnv(BaseEnv):
             self._ycb_z[oid] = z0 + 0.002
             b.set_initial_pose(sapien.Pose(p=[*layout[oid], self._ycb_z[oid]]))
             self.objects[oid] = b.build(name=oid)
+            expected_mass = OBJECT_META[oid].get("mass_kg")
+            if expected_mass is not None:
+                physics = _read_actor_physics(self.objects[oid])
+                self.runtime_physics[oid] = physics
+                for key in ("actor_mass_kg", "physx_component_mass_kg"):
+                    actual = physics[key]
+                    if actual is None or not np.isclose(
+                            actual, float(expected_mass), rtol=0.0, atol=1e-6):
+                        raise RuntimeError(
+                            f"{oid} {key}={actual} 与 catalog mass_kg={expected_mass} 不一致")
         for bin_id, (bx, by) in BIN_LAYOUT.items():
             self.objects[bin_id] = self._build_bin(
                 bin_id, COLOR_RGBA[OBJECT_META[bin_id]["color"]], (bx, by))
@@ -215,7 +310,8 @@ class DeskCollaborationEnv(BaseEnv):
             obj_ids = list(layout.keys())
 
             if self.random_layout:
-                rng = np.random.default_rng()
+                # reset(seed=...) 必须决定布局；holdout 才能审计 120 个独特布局。
+                rng = self._episode_rng
                 half_ext = [
                     ycb_xy_half_extents(
                         self._ycb_db[YCB_IDS[oid]]["bbox"],
@@ -225,10 +321,7 @@ class DeskCollaborationEnv(BaseEnv):
                 ]
                 xys_batch, yaws_batch = [], []
                 for _ in range(b):
-                    xy, yaws = sample_non_overlapping_xy(
-                        len(obj_ids), rng, SPAWN_XY_RANGE, half_ext,
-                        min_sep=SPAWN_MIN_SEP,
-                    )
+                    xy, yaws = _sample_desk_layout(obj_ids, half_ext, rng)
                     xys_batch.append(xy)
                     yaws_batch.append(yaws)
                 for oi, obj_id in enumerate(obj_ids):

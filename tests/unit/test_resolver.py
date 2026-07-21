@@ -33,7 +33,7 @@ class TestResolveObject:
     def test_no_conditions_matches_all(self):
         res = resolve_object(ObjectQuery(), _snapshot())
         assert res.status == ResolutionStatus.AMBIGUOUS
-        assert len(res.candidates) == len(OBJECT_LAYOUT)
+        assert len(res.candidates) == 4  # plate 不可抓，不属于 object query
 
     def test_grasped_object_excluded(self):
         # 苹果在夹爪中 → 红色查询（pick 语义）唯一命中果冻盒
@@ -74,7 +74,8 @@ class TestOnTableFilter:
         assert res.status == ResolutionStatus.AMBIGUOUS
         ids = {c["id"] for c in res.candidates}
         assert "apple_01" not in ids and "banana_01" not in ids
-        assert {"gelatin_box_01", "cup_01", "baseball_01"} <= ids
+        assert {"gelatin_box_01", "safe_can_01"} <= ids
+        assert "plate_01" not in ids
 
     def test_on_table_false_matches_binned(self):
         res = resolve_object(ObjectQuery(on_table=False), self._late_game_snapshot())
