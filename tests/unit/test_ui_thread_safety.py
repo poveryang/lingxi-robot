@@ -124,6 +124,9 @@ def _make_ui_app_from_session(session, continuous=False):
     app.session = session
     app.env = session.env
     app._scene_gen = 1
+    app._aux_mode = ui_app.AUX_MODE_RGBD
+    app._aux_manual = False
+    app._enroll_was_active = False
     session.scene_generation = 1
     app.spec = SimpleNamespace(cn_name="测试桌面", ui_hint="hint", continuous=continuous,
                                narration="detailed")
@@ -192,10 +195,11 @@ def test_t4_switching_tick_returns_status_without_env():
     session.env.render_calls.clear()
     session.world.snapshot_calls.clear()
     app._switching = True
-    hist, frame, status, percep, tts, *_rest = app.tick()
+    hist, frame, status, aux, tts, *_rest = app.tick()
     assert frame is None
     assert "场景切换中" in status
-    assert percep is None
+    assert aux is not None
+    assert np.array_equal(aux, ui_app.aux_empty_frame())
     assert session.env.render_calls == []
     assert session.world.snapshot_calls == []
     assert app.camera_frame() is None
@@ -467,7 +471,9 @@ def test_t6_blocks_delete_cache_and_timer_queue_false():
     class FakeBlocks:
         def __init__(self, *a, **kw):
             recorded["delete_cache"] = kw.get("delete_cache")
+            recorded["title"] = kw.get("title")
             self.delete_cache = kw.get("delete_cache")
+            self.title = kw.get("title")
 
         def __enter__(self):
             return self
@@ -487,7 +493,16 @@ def test_t6_blocks_delete_cache_and_timer_queue_false():
     fake_app.spec = SimpleNamespace(cn_name="桌面协作", ui_hint="h")
     fake_app.camera_frame.return_value = None
     fake_app.percep_frame.return_value = None
+    fake_app.aux_frame.return_value = None
+    fake_app.aux_choice.return_value = "RGBD 检测"
+    fake_app.aux_label.return_value = "RGBD 检测相机（上：检测｜下：深度）"
     fake_app.status_text.return_value = "s"
+    fake_app.tick.return_value = (
+        [], None, "s", None, ui_app.gr.skip(),
+        fake_app.aux_label.return_value, "RGBD 检测",
+    )
+    fake_app.set_aux_mode.return_value = (
+        None, fake_app.aux_label.return_value, "RGBD 检测")
 
     with patch.object(ui_app, "LingxiApp", return_value=fake_app), \
          patch.object(ui_app.gr, "Blocks", FakeBlocks), \
@@ -502,6 +517,7 @@ def test_t6_blocks_delete_cache_and_timer_queue_false():
          patch.object(ui_app.gr, "Textbox", MagicMock()), \
          patch.object(ui_app.gr, "Accordion", MagicMock()), \
          patch.object(ui_app.gr, "Chatbot", MagicMock()), \
+         patch.object(ui_app.gr, "HTML", MagicMock()), \
          patch.dict(ui_app.SCENES, {
              "desk": SimpleNamespace(cn_name="桌面协作", ui_hint="h"),
          }, clear=False):
@@ -510,9 +526,10 @@ def test_t6_blocks_delete_cache_and_timer_queue_false():
 
     assert recorded["delete_cache"] == (60, 120)
     assert demo.delete_cache == (60, 120)
+    assert recorded["title"] == "灵犀万象"
     assert recorded["timer_queue"] is False
     assert recorded["timer_interval"] == 0.04
-    assert image_mock.call_count == 4  # 全局 + RGBD + 腕相机 + 点云快照
+    assert image_mock.call_count == 2  # 全局 + 单辅助预览
     assert all(call.kwargs["format"] == "jpeg" for call in image_mock.call_args_list)
 
 

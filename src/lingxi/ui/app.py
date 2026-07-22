@@ -38,6 +38,45 @@ STATE_CN = {"idle": "空闲", "executing": "执行中", "monitoring": "监控中
 DELETE_CACHE = (60, 120)
 TIMER_INTERVAL_S = UI_TIMER_INTERVAL_S
 
+# UI-01-R4：单辅助预览（紧凑模式选择 + 单 Image；只读缓存；学习默认点云）
+AUX_MODE_RGBD = "rgbd"
+AUX_MODE_WRIST = "wrist"
+AUX_MODE_CLOUD = "cloud"
+AUX_MODE_KEYS = (AUX_MODE_RGBD, AUX_MODE_WRIST, AUX_MODE_CLOUD)
+AUX_MODE_CHOICES = ("RGBD 检测", "腕部相机", "点云")
+AUX_MODE_TO_CHOICE = {
+    AUX_MODE_RGBD: "RGBD 检测",
+    AUX_MODE_WRIST: "腕部相机",
+    AUX_MODE_CLOUD: "点云",
+}
+AUX_CHOICE_TO_MODE = {v: k for k, v in AUX_MODE_TO_CHOICE.items()}
+AUX_LABELS = {
+    AUX_MODE_RGBD: "RGBD 检测相机（上：检测｜下：深度）",
+    AUX_MODE_WRIST: "腕部相机（只读缓存）",
+    AUX_MODE_CLOUD: "融合点云快照（视点后更新，非每帧实时）",
+}
+# 空态：小幅 2:3 浅底，避免 Gradio Image(None) 的大灰上传占位
+_AUX_EMPTY_FRAME = None
+
+
+def aux_label_for(mode: str) -> str:
+    return AUX_LABELS.get(mode, AUX_LABELS[AUX_MODE_RGBD])
+
+
+def aux_empty_frame():
+    """最小清晰空态（2:3 浅底细边），非 Gradio 大灰上传块。"""
+    global _AUX_EMPTY_FRAME
+    if _AUX_EMPTY_FRAME is None:
+        import numpy as np
+        h, w = 96, 64
+        img = np.full((h, w, 3), 245, dtype=np.uint8)
+        img[0, :] = img[-1, :] = img[:, 0] = img[:, -1] = 190
+        # 中部淡灰条，提示「无画面」而非上传控件
+        img[h // 2 - 1: h // 2 + 2, w // 4: 3 * w // 4] = 210
+        _AUX_EMPTY_FRAME = img
+    return _AUX_EMPTY_FRAME
+
+
 # ---------------------------------------------------------------------------
 # Gradio 6.20.0 缺陷兼容（UI-SAFE-01 / diag75_20260720_200823）：
 # route_utils.delete_files_created_by_app 注释称对 temp_set 做 copy，实际却
@@ -244,6 +283,10 @@ class LingxiApp:
         self._events: deque = deque()
         self._scene_gen = 0
         self._scene_failed = False  # teardown 后直至重建成功：只读返回失败占位
+        # UI-01-R4：单辅助预览模式（只读缓存切换；学习/采集默认点云）
+        self._aux_mode = AUX_MODE_RGBD
+        self._aux_manual = False
+        self._enroll_was_active = False
         self._run_on_owner(self._build_owner, scene_key, name=f"lingxi-boot-{scene_key}")
 
     def _vad_reset(self):
@@ -540,7 +583,8 @@ class LingxiApp:
             return None, "**机器人状态**：场景切换中……", None
         status = self._status_from_orch(orch)
         viz = getattr(session.world, "viz_frame", None)
-        percep = viz() if viz else None
+        # viz_frame 已在锁内 copy；此处仅做展示层横→纵重组，不触发感知/渲染
+        percep = compose_rgbd_vertical(viz() if viz else None)
         if not self._read_still_current(gen, session, orch):
             return None, "**机器人状态**：场景切换中……", None
         return frame, status, percep
@@ -556,9 +600,63 @@ class LingxiApp:
         return status
 
     def percep_frame(self):
-        """RGBD 感知面板：感知场景图的带锁可视化缓存（任意线程可读）。"""
+        """RGBD 感知面板：带锁可视化缓存的展示副本（纵向堆叠）。"""
         _frame, _status, percep = self._read_view_bundle()
         return percep
+
+    def _enrollment_active(self) -> bool:
+        """采集进行中（running/cancelling）——辅助预览默认切点云。"""
+        mode, gen, session, orch, _ = self._capture_read_refs()
+        if mode != "ok" or orch is None:
+            return False
+        ep_fn = getattr(orch, "enrollment_progress", None)
+        if not callable(ep_fn):
+            return False
+        ep = ep_fn() or {}
+        active = ep.get("state") in ("running", "cancelling")
+        if not self._read_still_current(gen, session, orch):
+            return False
+        return active
+
+    def _sync_aux_mode_for_enrollment(self) -> None:
+        """进入采集→默认点云；离开采集→回到 RGBD。用户手动切换期间尊重手动选择。"""
+        active = self._enrollment_active()
+        if active and not self._enroll_was_active:
+            self._aux_manual = False
+            self._aux_mode = AUX_MODE_CLOUD
+        elif not active and self._enroll_was_active:
+            self._aux_manual = False
+            self._aux_mode = AUX_MODE_RGBD
+        self._enroll_was_active = active
+
+    def effective_aux_mode(self) -> str:
+        self._sync_aux_mode_for_enrollment()
+        if self._enrollment_active() and not self._aux_manual:
+            return AUX_MODE_CLOUD
+        return self._aux_mode if self._aux_mode in AUX_MODE_KEYS else AUX_MODE_RGBD
+
+    def set_aux_mode(self, choice: str):
+        """辅助列切换：只读已有缓存，不触发 render/RGBD/step。"""
+        key = AUX_CHOICE_TO_MODE.get(choice or "", AUX_MODE_RGBD)
+        self._aux_manual = True
+        self._aux_mode = key
+        return self.aux_frame(), aux_label_for(key), AUX_MODE_TO_CHOICE[key]
+
+    def aux_frame(self):
+        """单辅助预览：按模式读 viz / 腕相机 / 点云快照缓存；无图→最小空态。"""
+        mode = self.effective_aux_mode()
+        if mode == AUX_MODE_RGBD:
+            frame = self.percep_frame()
+        else:
+            wrist, cloud = self.enroll_panels()
+            frame = wrist if mode == AUX_MODE_WRIST else cloud
+        return frame if frame is not None else aux_empty_frame()
+
+    def aux_choice(self) -> str:
+        return AUX_MODE_TO_CHOICE[self.effective_aux_mode()]
+
+    def aux_label(self) -> str:
+        return aux_label_for(self.effective_aux_mode())
 
     # ---------------- 对话 ----------------
     def user_message(self, text: str):
@@ -859,24 +957,11 @@ class LingxiApp:
             return None, None
         return wrist, cloud
 
-    def btn_fault(self):
-        ok, gen, orch, dm, snap = self._try_begin_control()
-        if not ok:
-            self._append("assistant", "场景正在切换或不可用，无法注入故障。")
-            return self.history()
-
-        def _inj(o):
-            o.session.inject_fault("grasp_miss")
-            return True
-
-        committed, payload = self._try_commit_control(gen, _inj)
-        self.logger.log("ui", "button", name="fault", accepted=committed and payload)
-        if committed and payload:
-            self._append("assistant", "（已注入一次抓取失败，用于失败恢复演示）")
-        else:
-            self._append("assistant", payload if isinstance(payload, str)
-                         else "场景已切换，未注入故障。")
-        return self.history()
+    def voice_discard_incomplete(self):
+        """PTT 松开：丢弃未完成 VAD 缓冲（不入队、不发送）。已截句入队的不受影响。"""
+        with self._vad_lock:
+            self._vad_reset()
+        return None
 
     def btn_reset(self):
         self.logger.log("ui", "button", name="reset")
@@ -977,11 +1062,13 @@ class LingxiApp:
     def tick(self):
         mode, gen, session, orch, events = self._capture_read_refs()
         if mode == "switching":
-            return (self.history(), None, "**机器人状态**：场景切换中……", None,
-                    gr.skip(), None, None)
+            return (self.history(), None, "**机器人状态**：场景切换中……",
+                    aux_empty_frame(),
+                    gr.skip(), aux_label_for(AUX_MODE_RGBD), AUX_MODE_TO_CHOICE[AUX_MODE_RGBD])
         if mode != "ok":
-            return (self.history(), None, "**机器人状态**：场景不可用，请重新切换", None,
-                    gr.skip(), None, None)
+            return (self.history(), None, "**机器人状态**：场景不可用，请重新切换",
+                    aux_empty_frame(),
+                    gr.skip(), aux_label_for(AUX_MODE_RGBD), AUX_MODE_TO_CHOICE[AUX_MODE_RGBD])
         # 事件搬运用捕获的 events 引用；若已换代则跳过
         if events is not None and self._read_still_current(gen, session, orch):
             while events:
@@ -992,10 +1079,14 @@ class LingxiApp:
                         threading.Thread(target=self._speak, args=(ev.message,),
                                          daemon=True).start()
         self._maybe_ask_low_conf()
-        frame, status, percep = self._read_view_bundle()
-        wrist, cloud = self.enroll_panels()
+        frame, status, _percep = self._read_view_bundle()
+        aux = self.aux_frame()
+        aux_mode = self.effective_aux_mode()
         tts = self._tts_out.popleft() if self._tts_out else gr.skip()
-        return (self.history(), frame, status, percep, tts, wrist, cloud)
+        return (
+            self.history(), frame, status, aux, tts,
+            aux_label_for(aux_mode), AUX_MODE_TO_CHOICE[aux_mode],
+        )
 
     def _maybe_ask_low_conf(self):
         """O1：空闲且感知有低置信检测时，用相对空间话术主动问询（每会话最多一次）。"""
@@ -1034,61 +1125,577 @@ class LingxiApp:
         threading.Thread(target=self._speak, args=(turn.reply,), daemon=True).start()
 
 
+# ---------------------------------------------------------------------------
+# UI-01 布局 / 通讯入口（纯展示层；不改感知数据、线程归属、业务功能）
+# ---------------------------------------------------------------------------
+APP_TITLE = "灵犀万象"
+# Gradio 6.20 流式 Audio 无可靠 Space-hold PTT API（DOM 点录/服务端 recording
+# 往返均竞态）；显式降级：声波按钮切换语音模式并露出既有麦克风控件。
+PTT_MODE = "degraded_mic_toggle"
+PTT_CAPABLE = False
+
+# 主预览宽视口三列；≤1280 断点后全局独占一行，辅助列+状态同组并排（状态不单独换行）
+MAIN_GRID_BREAKPOINT_PX = 1280
+GLOBAL_VIEW_MAX_W = 960  # 源图 960×720
+GLOBAL_VIEW_ASPECT = "4 / 3"
+GLOBAL_VIEW_MAX_H = 720  # 960×720 → 列内预览总高上限
+# R4：竖向 RGBD（典型 640×960）宽高比驱动辅助列宽；禁止 400–520 硬带宽
+AUX_PREVIEW_ASPECT = "2 / 3"  # width / height；compose_rgbd_vertical 输出
+STATUS_COL_MAX_W = 280  # 紧凑右列
+UI_CONTAINER_MAX_W = 1680  # 为宽预览列+全局余量留空间
+COMPOSE_WRAP_BREAKPOINT_PX = 720  # 窄屏通讯行才整体换行
+AUX_MODE_CTRL_H = "2.25rem"  # 模式选择固定小高度
+
+
+def compose_rgbd_vertical(panel):
+    """展示层：把横向检测|深度并图重组成上下堆叠。
+
+    仅处理已有带锁 viz 缓存的展示副本；不触发 render / RGBD / 推理，不改感知数据源。
+    典型输入 1280×480（两幅 640×480 左右拼），输出 640×960。
+    """
+    import numpy as np
+
+    if panel is None:
+        return None
+    arr = np.asarray(panel)
+    if arr.ndim < 2:
+        return arr
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    # 横向并图：宽显著大于高（两幅等宽左右拼）
+    if w < int(h * 1.5):
+        return arr
+    mid = w // 2
+    top, bot = arr[:, :mid], arr[:, mid: mid + mid]
+    if top.shape[1] != bot.shape[1]:
+        m = min(top.shape[1], bot.shape[1])
+        top, bot = top[:, :m], bot[:, :m]
+    return np.concatenate([top, bot], axis=0)
+
+
+UI_CSS = """
+:root {
+  --lingxi-compose-h: 40px;
+  --lingxi-global-max: 960px;
+  --lingxi-global-max-h: 720px;
+  --lingxi-aux-aspect: 2 / 3;
+  --lingxi-aux-mode-h: 2.25rem;
+  --lingxi-status-col-max: 280px;
+  --lingxi-card-border: #d0d5dd;
+  --lingxi-card-bg: #f7f8fa;
+  --lingxi-compose-wrap-bp: 720px;
+}
+.gradio-container { max-width: 1680px !important; padding-top: 8px !important; }
+/* A：顶栏紧凑，左右同行，无巨量留白 */
+#app-title {
+  margin: 0 !important; padding: 0 !important; min-height: 0 !important;
+  /* Gradio 会内联 overflow:auto；紧凑标题行在部分浏览器中会露出滚动条滑块。 */
+  overflow: hidden !important;
+}
+#app-title h1, #app-title h2, #app-title p {
+  margin: 0 !important; line-height: 1.15 !important; font-size: 1.35rem !important;
+}
+.title-row {
+  align-items: center !important; gap: 10px !important;
+  margin: 0 0 6px !important; min-height: 0 !important;
+  flex-wrap: nowrap !important;
+  max-height: 48px !important;
+  overflow: visible;
+}
+.title-row > * { min-height: 0 !important; }
+.scene-switch {
+  display: flex !important; flex-direction: row !important; align-items: center !important;
+  gap: 8px !important; flex-wrap: nowrap !important; white-space: nowrap;
+  max-width: 320px; margin: 0 !important; padding: 0 !important;
+  min-height: 0 !important; flex: 0 0 auto !important;
+}
+.scene-switch .scene-label, #scene-label {
+  font-size: 0.9rem !important; color: #344054; white-space: nowrap;
+  margin: 0 !important; padding: 0 !important; line-height: 1.2 !important;
+}
+#scene-label { width: auto !important; flex: 0 0 auto !important; }
+#scene-dropdown {
+  margin: 0 !important; min-height: 0 !important; flex: 1 1 auto !important;
+  min-width: 140px !important; max-width: 220px;
+}
+#scene-dropdown input, #scene-dropdown .wrap, #scene-dropdown .wrap-inner {
+  min-height: 36px !important; height: 36px !important; margin: 0 !important;
+}
+
+/* B：主区 CSS Grid 等高三列。全局 4:3 是唯一的行高来源；辅助列不得反向撑高。 */
+#main-preview.lingxi-main-row, .lingxi-main-row {
+  display: grid !important;
+  grid-template-columns:
+    minmax(0, 2fr)
+    minmax(280px, 1fr)
+    minmax(220px, var(--lingxi-status-col-max));
+  align-items: stretch !important;
+  gap: 10px !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  overflow-x: hidden;
+  margin: 0 0 8px !important;
+}
+.lingxi-main-row > * { min-width: 0 !important; }
+.lingxi-main-row > :nth-child(1) { grid-column: 1; grid-row: 1; }
+.lingxi-main-row > :nth-child(2) { grid-column: 2; grid-row: 1; }
+.lingxi-main-row > :nth-child(3) { grid-column: 3; grid-row: 1; }
+
+/* 全局：宽=min(列,960)，aspect-ratio 4/3 撑开行高；contain 不裁切关键内容 */
+#global-view {
+  width: 100%;
+  max-width: var(--lingxi-global-max);
+  justify-self: start;
+  align-self: stretch;
+  margin: 0 !important;
+  min-height: 0 !important;
+}
+#global-view .label-wrap {
+  font-size: 12px !important; line-height: 1.2 !important; margin-bottom: 2px !important;
+}
+#global-view .image-container {
+  width: min(100%, var(--lingxi-global-max));
+  max-width: var(--lingxi-global-max);
+  aspect-ratio: 4 / 3;
+  height: auto !important;
+  min-height: 0 !important;
+  max-height: var(--lingxi-global-max-h) !important;
+  background: #111 !important;
+}
+#global-view img {
+  width: 100% !important;
+  height: 100% !important;
+  max-width: var(--lingxi-global-max);
+  max-height: var(--lingxi-global-max-h) !important;
+  object-fit: contain !important;
+  object-position: center;
+}
+
+/* 辅助列：只跟随全局列行高；仅模式选择+单图。 */
+#aux-preview-col {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 4px !important;
+  align-self: stretch !important;
+  height: 100% !important;
+  max-height: none !important;
+  aspect-ratio: auto !important;
+  width: 100%;
+  max-width: none;
+  overflow: hidden;
+  min-width: 0 !important;
+  box-sizing: border-box;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+#aux-mode-switch {
+  flex: 0 0 var(--lingxi-aux-mode-h) !important;
+  height: var(--lingxi-aux-mode-h) !important;
+  max-height: var(--lingxi-aux-mode-h) !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  overflow: visible;
+}
+#aux-mode-switch .label-wrap,
+#aux-mode-switch span[data-testid="block-info"] { display: none !important; }
+#aux-mode-switch .wrap,
+#aux-mode-switch .container,
+#aux-mode-switch .wrap-inner,
+#aux-mode-switch .secondary-wrap {
+  min-height: 0 !important; margin: 0 !important; padding: 0 !important;
+  height: var(--lingxi-aux-mode-h) !important;
+}
+#aux-mode-switch input {
+  font-size: 12px !important; line-height: 1.2 !important;
+  min-height: 0 !important;
+  height: calc(var(--lingxi-aux-mode-h) - 2px) !important;
+  margin: 0 !important;
+}
+#aux-preview {
+  flex: 1 1 0 !important;
+  width: 100%;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  overflow: hidden;
+  margin: 0 !important;
+}
+#aux-preview .image-container {
+  width: 100%;
+  height: 100% !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  aspect-ratio: unset;
+  background: #f4f5f7 !important;
+}
+#aux-preview img {
+  width: 100% !important;
+  height: 100% !important;
+  max-height: none !important;
+  object-fit: contain !important;
+  object-position: center top;
+}
+#aux-preview .label-wrap {
+  font-size: 12px !important; line-height: 1.2 !important; margin-bottom: 2px !important;
+}
+#aux-preview .upload-container,
+#aux-preview .upload-container .wrap {
+  min-height: 0 !important; height: 100% !important; padding: 0 !important;
+  font-size: 12px !important; background: #f4f5f7 !important;
+  border: 1px dashed #c5cad3 !important; border-radius: 6px; color: #667085 !important;
+}
+#aux-preview .upload-container .icon-wrap,
+#aux-preview .upload-container svg { display: none !important; }
+
+/* C：状态卡边框/圆角/内边距；与主区等高可滚动 */
+#status-panel.lingxi-info-card,
+.lingxi-info-card {
+  border: 1px solid var(--lingxi-card-border) !important;
+  border-radius: 10px !important;
+  background: var(--lingxi-card-bg) !important;
+  padding: 10px 12px !important;
+  box-sizing: border-box !important;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+  width: 100%;
+  max-width: var(--lingxi-status-col-max);
+  height: 100% !important;
+  max-height: none;
+  align-self: stretch !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+}
+#status-card-title { margin: 0 0 6px !important; }
+#status-card-title h3, #status-card-title p {
+  margin: 0 !important; font-size: 0.95rem !important;
+  font-weight: 600 !important; line-height: 1.3 !important;
+}
+#status-md { font-size: 0.9rem; line-height: 1.45; }
+#status-md strong { font-weight: 600; }
+#status-md p { margin: 0.3em 0 !important; }
+#status-md ul { margin: 0.25em 0 0.5em 1.1em !important; padding: 0 !important; }
+#scene-hint {
+  margin-top: 8px !important; padding-top: 8px !important;
+  border-top: 1px solid var(--lingxi-card-border);
+  font-size: 0.85rem !important; color: #555; line-height: 1.4;
+}
+#scene-hint p { margin: 0 !important; }
+
+/* E：≤1280 纵向重排；全局独占一行，辅助+状态同行 */
+@media (max-width: 1280px) {
+  #main-preview.lingxi-main-row, .lingxi-main-row {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    justify-content: start;
+  }
+  .lingxi-main-row > :nth-child(1) {
+    grid-column: 1 / -1; grid-row: 1;
+  }
+  .lingxi-main-row > :nth-child(2) {
+    grid-column: 1; grid-row: 2;
+  }
+  .lingxi-main-row > :nth-child(3) {
+    grid-column: 2; grid-row: 2;
+  }
+  #global-view, #global-view .image-container { max-width: min(100%, var(--lingxi-global-max)); }
+  #aux-preview-col {
+    aspect-ratio: var(--lingxi-aux-aspect);
+    width: auto;
+    max-width: min(42vw, 320px);
+    max-height: 480px;
+    min-height: 240px;
+    height: auto !important;
+    justify-self: start;
+  }
+  #status-panel.lingxi-info-card,
+  .lingxi-info-card {
+    max-width: none; max-height: 480px; min-height: 240px;
+  }
+}
+
+/* D：通讯行 1920 必须同行；对话默认折叠；播报不占大块 */
+#compose-row.lingxi-compose, .lingxi-compose {
+  display: flex !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  gap: 8px !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  margin: 0 0 4px !important;
+}
+#voice-mode-btn {
+  min-width: var(--lingxi-compose-h) !important; width: var(--lingxi-compose-h) !important;
+  height: var(--lingxi-compose-h) !important; max-width: var(--lingxi-compose-h) !important;
+  padding: 0 !important; border-radius: 50% !important; font-size: 18px !important;
+  line-height: 1 !important; flex: 0 0 auto !important;
+}
+#voice-mode-btn[aria-pressed="true"], body.lingxi-voice-mode #voice-mode-btn {
+  background: #07c160 !important; color: #fff !important; border-color: #07c160 !important;
+}
+#compose-box textarea, #compose-box input {
+  min-height: var(--lingxi-compose-h) !important; height: var(--lingxi-compose-h) !important;
+  max-height: var(--lingxi-compose-h) !important; padding-top: 8px !important;
+  padding-bottom: 8px !important; resize: none !important;
+}
+#compose-box { flex: 1 1 auto !important; min-width: 0 !important; }
+.compose-actions {
+  display: flex !important; flex-wrap: nowrap !important; gap: 6px !important;
+  flex: 0 1 auto !important; white-space: nowrap !important; min-width: 0 !important;
+}
+.compose-actions button {
+  height: var(--lingxi-compose-h) !important; white-space: nowrap !important;
+  flex: 0 1 auto !important; min-width: 0 !important;
+  padding-left: 10px !important; padding-right: 10px !important;
+}
+@media (max-width: 720px) {
+  #compose-row.lingxi-compose, .lingxi-compose { flex-wrap: wrap !important; }
+  .compose-actions { flex: 1 1 100% !important; justify-content: flex-end !important; }
+}
+#mic-panel { max-height: 0; overflow: hidden; opacity: 0; transition: all .2s; }
+body.lingxi-voice-mode #mic-panel {
+  max-height: 120px; opacity: 1; overflow: visible; margin-top: 4px;
+}
+#mic-panel .label-wrap { font-size: 12px !important; }
+#reply-row {
+  margin: 2px 0 4px !important; min-height: 0 !important; max-height: 44px !important;
+  overflow: hidden;
+}
+#reply-audio {
+  max-width: 280px; min-height: 0 !important; max-height: 40px !important;
+  margin: 0 !important; padding: 0 !important;
+}
+#reply-audio .label-wrap {
+  font-size: 11px !important; margin: 0 !important; padding: 0 !important;
+  line-height: 1.1 !important;
+}
+#reply-audio audio { height: 28px !important; max-width: 260px; width: 100%; }
+#reply-audio .waveform-container, #reply-audio .controls,
+#reply-audio .empty, #reply-audio .icon-wrap {
+  max-height: 28px !important; min-height: 0 !important;
+}
+#reply-audio .empty { padding: 2px !important; }
+#chat-accordion { margin: 2px 0 !important; }
+#ptt-hint { font-size: 12px; color: #666; min-height: 0; margin: 0 0 2px; }
+#ptt-cancel-btn { display: none !important; }
+"""
+
+UI_HEAD = """
+<script>
+(function () {
+  var PTT_CAPABLE = false; /* Gradio streaming Audio: no reliable Space-hold PTT */
+  function tip(el, msg) {
+    if (el) el.textContent = msg || "";
+  }
+  function isEditable(t) {
+    if (!t) return false;
+    if (t.isContentEditable) return true;
+    var tag = (t.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (t.closest && t.closest('[contenteditable="true"], input, textarea, select'))
+      return true;
+    return false;
+  }
+  function voiceOn() {
+    return document.body.classList.contains("lingxi-voice-mode");
+  }
+  function setVoiceMode(on) {
+    document.body.classList.toggle("lingxi-voice-mode", !!on);
+    var btn = document.getElementById("voice-mode-btn");
+    if (btn) {
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+      btn.title = on ? "语音输入模式开（再点关闭）" : "语音输入模式";
+    }
+    var h = document.getElementById("ptt-hint");
+    if (on) {
+      tip(h, PTT_CAPABLE
+        ? "语音模式：按住空格说话，松开丢弃未完成句；VAD 已截稳才发送。"
+        : "语音模式已开：请点下方麦克风开启常听。Gradio 流式 Audio 无法可靠支持 Space 按住说话，已降级。");
+    } else {
+      tip(h, "");
+    }
+  }
+  function onVoiceClick(ev) {
+    ev.preventDefault();
+    setVoiceMode(!voiceOn());
+  }
+  function onKeyDown(e) {
+    if (!voiceOn()) return;
+    if (e.code !== "Space" && e.key !== " ") return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (isEditable(e.target)) return;
+    e.preventDefault();
+    if (e.repeat) return;
+    var h = document.getElementById("ptt-hint");
+    if (!PTT_CAPABLE) {
+      tip(h, "Space 按住说话不可用（已降级）：请点麦克风控件开始/停止常听。");
+      return;
+    }
+    /* capable path reserved — not enabled on Gradio 6.20 streaming */
+  }
+  function onKeyUp(e) {
+    if (!voiceOn()) return;
+    if (e.code !== "Space" && e.key !== " ") return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (isEditable(e.target)) return;
+    e.preventDefault();
+    var cancel = document.getElementById("ptt-cancel-btn");
+    if (cancel) cancel.click();
+  }
+  function bind() {
+    var btn = document.getElementById("voice-mode-btn");
+    if (btn && !btn.dataset.lingxiBound) {
+      btn.dataset.lingxiBound = "1";
+      btn.addEventListener("click", onVoiceClick);
+      btn.setAttribute("aria-pressed", "false");
+    }
+    if (!window.__lingxiPttGuards) {
+      window.__lingxiPttGuards = true;
+      window.addEventListener("keydown", onKeyDown, true);
+      window.addEventListener("keyup", onKeyUp, true);
+    }
+  }
+  if (document.readyState === "loading")
+    document.addEventListener("DOMContentLoaded", bind);
+  else bind();
+  setInterval(bind, 1500);
+})();
+</script>
+"""
+
+
 def build_app(seed: int = 42) -> gr.Blocks:
     # Blocks 创建前显式安装；import 本模块不会改 gradio.route_utils
     install_gradio_delete_cache_patch()
     app = LingxiApp(seed=seed)
-    with gr.Blocks(title="灵犀机器人", delete_cache=DELETE_CACHE) as demo:
-        with gr.Row(equal_height=True):
-            gr.Markdown("## 灵犀机器人\n交互自然 · 行为透明 · 灵性互动的全场景智能机器人",
-                        scale=1)
-            scene_dd = gr.Dropdown(choices=[sp.cn_name for sp in SCENES.values()],
-                                   value=app.spec.cn_name, label="场景",
-                                   scale=0, min_width=200)
-        # ---- 画面优先：全局视角 + RGBD 感知并排，状态侧栏 ----
-        with gr.Row(equal_height=True):
-            camera = gr.Image(value=app.camera_frame(), label="全局视角",
-                              format=UI_IMAGE_FORMAT, interactive=False, scale=2)
-            percep = gr.Image(value=app.percep_frame(), format=UI_IMAGE_FORMAT,
-                              interactive=False, scale=4,
-                              label="RGBD 感知（左：检测叠加｜右：深度）")
-            with gr.Column(scale=1, min_width=180):
-                status = gr.Markdown(app.status_text())
-                hint_md = gr.Markdown(app.spec.ui_hint)
-        # 暂停/继续/取消已由语音（或打字）随时下达——按钮只留演示工具
-        with gr.Row():
-            b_fault = gr.Button("💥 注入失败", scale=0, min_width=140)
-            b_reset = gr.Button("🔄 重置场景", scale=0, min_width=140)
-            b_enroll = gr.Button("📷 开始采集", scale=0, min_width=140)
-            b_enroll_cancel = gr.Button("⏹ 取消采集", scale=0, min_width=140)
-        with gr.Row(equal_height=True):
-            wrist_img = gr.Image(label="腕部相机（采集）", format=UI_IMAGE_FORMAT,
-                                 interactive=False, scale=2)
-            cloud_img = gr.Image(label="融合点云快照", format=UI_IMAGE_FORMAT,
-                                 interactive=False, scale=2)
-        # ---- 语音输入 → 播报 → 文本输入（回落）→ 对话记录（可折叠） ----
-        mic = gr.Audio(sources=["microphone"], type="numpy", streaming=True,
-                       label="🎤 点一次开启常听模式：直接说话，停顿约 1 秒自动发送")
-        reply_audio = gr.Audio(label="灵犀播报", autoplay=True, interactive=False)
-        box = gr.Textbox(placeholder="或打字：对灵犀说…（回车发送）", show_label=False)
-        with gr.Accordion("对话记录", open=True):
-            chat = gr.Chatbot(label="对话")
+    with gr.Blocks(
+        title=APP_TITLE,
+        delete_cache=DELETE_CACHE,
+    ) as demo:
+        with gr.Row(elem_classes=["title-row"], equal_height=True):
+            gr.Markdown(f"# {APP_TITLE}", elem_id="app-title", scale=1)
+            with gr.Row(elem_classes=["scene-switch"], equal_height=True):
+                gr.HTML('<span class="scene-label">场景</span>', elem_id="scene-label")
+                scene_dd = gr.Dropdown(
+                    choices=[sp.cn_name for sp in SCENES.values()],
+                    value=app.spec.cn_name,
+                    label="场景",
+                    show_label=False,
+                    elem_id="scene-dropdown",
+                    container=False,
+                    scale=0,
+                    min_width=160,
+                )
+        # 主预览 Grid：全局 | 单辅助预览（等高+2/3 定宽） | 状态卡
+        with gr.Row(equal_height=True, elem_classes=["lingxi-main-row"],
+                    elem_id="main-preview"):
+            camera = gr.Image(
+                value=app.camera_frame(), label="全局视角",
+                format=UI_IMAGE_FORMAT, interactive=False, scale=6,
+                elem_id="global-view",
+            )
+            with gr.Column(scale=0, elem_id="aux-preview-col",
+                           elem_classes=["lingxi-aux-col"]):
+                aux_mode = gr.Dropdown(
+                    choices=list(AUX_MODE_CHOICES),
+                    value=app.aux_choice(),
+                    label="辅助预览",
+                    show_label=False,
+                    elem_id="aux-mode-switch",
+                    container=False,
+                    filterable=False,
+                    allow_custom_value=False,
+                    scale=0,
+                    min_width=0,
+                )
+                aux_img = gr.Image(
+                    value=app.aux_frame(), format=UI_IMAGE_FORMAT,
+                    interactive=False, scale=1, min_width=0,
+                    label=app.aux_label(),
+                    elem_id="aux-preview",
+                    buttons=[],
+                )
+            with gr.Column(scale=2, elem_id="status-panel",
+                           elem_classes=["lingxi-info-card"]):
+                gr.Markdown("### 状态与对象", elem_id="status-card-title")
+                status = gr.Markdown(app.status_text(), elem_id="status-md")
+                hint_md = gr.Markdown(app.spec.ui_hint, elem_id="scene-hint")
+
+        # 通讯行：声波图标 | 文本 | 重置/采集（大屏同行；窄屏整组换行）
+        with gr.Row(elem_classes=["lingxi-compose"], elem_id="compose-row"):
+            gr.Button(
+                "〰", elem_id="voice-mode-btn",
+                elem_classes=["voice-icon-btn"],
+                scale=0, min_width=40,
+            )
+            box = gr.Textbox(
+                placeholder="发消息…", show_label=False,
+                elem_id="compose-box", container=False, scale=4,
+                lines=1, max_lines=1,
+            )
+            with gr.Row(elem_classes=["compose-actions"], scale=0):
+                b_reset = gr.Button("重置场景", scale=0,
+                                    elem_id="btn-reset")
+                b_enroll = gr.Button("开始采集", scale=0,
+                                     elem_id="btn-enroll")
+                b_enroll_cancel = gr.Button("取消采集", scale=0,
+                                            elem_id="btn-enroll-cancel")
+
+        gr.HTML(
+            '<div id="ptt-hint" data-ptt-mode="degraded_mic_toggle"></div>',
+            elem_id="ptt-hint-wrap",
+        )
+        # 降级：语音模式开启后才强调露出的既有流式麦克风
+        with gr.Column(elem_id="mic-panel"):
+            mic = gr.Audio(
+                sources=["microphone"], type="numpy", streaming=True,
+                label="麦克风（常听：说完停顿约 1 秒自动发送）",
+                elem_id="mic-audio",
+            )
+        with gr.Row(elem_id="reply-row"):
+            reply_audio = gr.Audio(
+                label="播报", autoplay=True, interactive=False,
+                elem_id="reply-audio", show_label=True, scale=0,
+            )
+        b_ptt_cancel = gr.Button(
+            "ptt_cancel", elem_id="ptt-cancel-btn", visible=False)
+        with gr.Accordion("对话记录", open=False, elem_id="chat-accordion"):
+            chat = gr.Chatbot(label="对话", elem_id="chat-log")
 
         box.submit(app.user_message, box, [box, chat])
         mic.stream(app.voice_stream, mic, None, stream_every=0.3)
-        b_fault.click(app.btn_fault, None, chat)
+        b_ptt_cancel.click(app.voice_discard_incomplete, None, None)
         b_reset.click(app.btn_reset, None, chat)
         b_enroll.click(app.btn_enroll_start, None, chat)
         b_enroll_cancel.click(app.btn_enroll_cancel, None, chat)
         scene_dd.change(app.switch_scene, scene_dd, [chat, camera, status])
         scene_dd.change(lambda cn: next(sp.ui_hint for sp in SCENES.values()
                                         if sp.cn_name == cn), scene_dd, hint_md)
+
+        def _on_aux_mode(choice: str):
+            img, label, choice_out = app.set_aux_mode(choice)
+            return gr.update(value=img, label=label), choice_out
+
+        aux_mode.change(_on_aux_mode, aux_mode, [aux_img, aux_mode])
+
+        def _tick_ui():
+            hist, frame, status_txt, aux, tts, label, choice = app.tick()
+            return (
+                hist, frame, status_txt,
+                gr.update(value=aux, label=label),
+                tts, choice,
+            )
+
         timer = gr.Timer(TIMER_INTERVAL_S)  # 只读 latest-frame，不排队补旧帧
-        timer.tick(app.tick, None,
-                   [chat, camera, status, percep, reply_audio, wrist_img, cloud_img],
-                   queue=False)
+        timer.tick(
+            _tick_ui, None,
+            [chat, camera, status, aux_img, reply_audio, aux_mode],
+            queue=False)
     return demo
 
 
+def launch_kwargs() -> dict:
+    """供 run_ui / __main__ 显式传入 Gradio 6 launch 的 css/head（优先于 Blocks 弃用参数）。"""
+    return {"css": UI_CSS, "head": UI_HEAD}
+
+
 if __name__ == "__main__":
-    build_app().launch(server_name="0.0.0.0", server_port=7861)
+    build_app().launch(
+        server_name="0.0.0.0", server_port=7861, **launch_kwargs())
