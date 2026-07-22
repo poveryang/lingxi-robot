@@ -431,9 +431,24 @@ class PerceivedWorldModel(WorldModel):
         visualization_t0 = time.perf_counter()
         with self._viz_lock:
             from lingxi.perception.rgbd import annotate_depth
+            from lingxi.scene.catalog import (
+                detection_display_label,
+                display_names_for_ids,
+            )
+            name_by_oid = display_names_for_ids(list(assigned.keys()))
+            id_of = {id(det): oid for oid, det in assigned.items()}
+            viz_tags = {
+                id(d): detection_display_label(
+                    d.shape, getattr(d, "confidence", 1.0),
+                    bound_oid=id_of.get(id(d)),
+                    name_by_oid=name_by_oid)
+                for d in frame.detections
+            }
             self._viz = np.concatenate(
-                [annotate(frame, assigned, header=self._viz_header()),
-                annotate_depth(depth_colormap(frame.depth_m), frame, assigned)],
+                [annotate(frame, assigned, header=self._viz_header(),
+                          tags=viz_tags),
+                 annotate_depth(depth_colormap(frame.depth_m), frame, assigned,
+                                tags=viz_tags)],
                 axis=1)
         self.last_stage_timing_ms["visualization"] = (
             time.perf_counter() - visualization_t0) * 1000.0

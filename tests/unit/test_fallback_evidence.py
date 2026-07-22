@@ -113,12 +113,13 @@ def patch_viz(monkeypatch):
 
     monkeypatch.setattr(
         world_mod, "annotate",
-        lambda frame, assigned, header="": np.zeros((48, 64, 3), dtype=np.uint8))
+        lambda frame, assigned, header="", **kw: np.zeros(
+            (48, 64, 3), dtype=np.uint8))
     monkeypatch.setattr(
         world_mod, "depth_colormap",
         lambda d: np.zeros((48, 64, 3), dtype=np.uint8))
 
-    def _fake_annotate_depth(depth_img, frame, assigned):
+    def _fake_annotate_depth(depth_img, frame, assigned, **kw):
         return np.zeros((48, 64, 3), dtype=np.uint8)
 
     import lingxi.perception.rgbd as rgbd

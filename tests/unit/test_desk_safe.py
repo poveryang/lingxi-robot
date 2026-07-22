@@ -25,6 +25,12 @@ from lingxi.ui.app import LingxiApp
 
 
 def test_desk_v4_frozen_layout_and_closed_set():
+    from lingxi.simulation.desk_scene import (
+        BIN_CAVITY_Y_HALF_GAP,
+        BIN_INNER_EXTENTS,
+        BIN_INNER_HALF,
+        HOME_TCP_XY,
+    )
     assert OBJECT_LAYOUT == {
         "plate_01": (0.05, 0.0),
         "safe_can_01": (-0.13, -0.19),
@@ -32,8 +38,16 @@ def test_desk_v4_frozen_layout_and_closed_set():
         "banana_01": (0.16, 0.18),
         "apple_01": (-0.16, 0.18),
     }
-    assert BIN_LAYOUT == {"left_bin_01": (-0.02, -0.45),
-                          "right_bin_01": (-0.02, 0.45)}
+    # UI-SEM-01-R4：料盒锚点由异极开口 + home TCP 推导（非旧对称 ±0.45）
+    h = BIN_INNER_HALF
+    assert BIN_INNER_EXTENTS["left_bin_01"] == (2 * h, h, h, 2 * h)
+    assert BIN_INNER_EXTENTS["right_bin_01"] == (h, 2 * h, h, 2 * h)
+    hx, hy = HOME_TCP_XY
+    g = BIN_CAVITY_Y_HALF_GAP
+    assert BIN_LAYOUT["left_bin_01"] == pytest.approx(
+        (hx - 0.5 * (h - 2 * h), hy - g - 0.5 * (2 * h - h)))
+    assert BIN_LAYOUT["right_bin_01"] == pytest.approx(
+        (hx - 0.5 * (2 * h - h), hy + g - 0.5 * (2 * h - h)))
     assert CLASS_NAMES == [
         "gelatin_box", "banana", "apple", "potted_meat_can", "plate"]
     assert ACTOR_TO_CLASS["safe_can_01"] == 3
@@ -85,7 +99,8 @@ def test_concave_plate_stability_rejects_each_failed_criterion(
 
 def test_ui_status_shows_real_mass_and_capacity():
     snapshot = [
-        {"id": "safe_can_01", "attributes": {"mass_kg": 0.4085278809},
+        {"id": "safe_can_01",
+         "attributes": {"weight": "heavy", "mass_kg": 0.4085278809},
          "state": {"grasped": False, "inside": None}},
         {"id": "plate_01",
          "attributes": {"mass_kg": 0.5680516958,
@@ -97,5 +112,8 @@ def test_ui_status_shows_real_mass_and_capacity():
         state=SimpleNamespace(value="idle"), _queue=[], standing_rules=[],
         snapshot=lambda: snapshot)
     text = LingxiApp._status_from_orch(object(), orch)
-    assert "safe_can_01  ⚠质量 0.409kg" in text
-    assert "plate_01  ⚠易碎/质量 0.568kg/承重上限 0.300kg" in text
+    # UI-SEM-01-R4：短中文名 + ⚠风险；盘子=易碎；不展示质量/承重数值
+    assert "- 罐头：⚠重" in text
+    assert "- 盘子：⚠易碎" in text
+    assert "safe_can_01" not in text and "plate_01" not in text
+    assert "质量" not in text and "承重" not in text and "kg" not in text

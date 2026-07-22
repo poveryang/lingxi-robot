@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 
 class IntentType(str, Enum):
     TASK = "task"                      # 新任务：抓取/放置类
-    CLARIFY_ANSWER = "clarify_answer"  # 对澄清问题的回答
+    CLARIFY_ANSWER = "clarify_answer"  # 对澄清问题的回答（含 OVD yes/no；运行时优先关键词）
     CONTROL = "control"                # 暂停/继续/取消/修改
     TEACH = "teach"                    # 教属性（"这个盘子很脆弱"）
     CORRECT = "correct"                # 纠错（"那个不是苹果/你认错了"）
@@ -77,7 +77,8 @@ class TaskSpec(BaseModel):
 
 class TaughtAttributes(BaseModel):
     """对话中教给机器人的物理属性（全部可选）。"""
-    fragile: Optional[bool] = None
+    fragile: Optional[bool] = None       # 易碎（如陶瓷盘）
+    breakable: Optional[bool] = None     # 易破（如果冻/香蕉）
     weight: Optional[Literal["light", "heavy"]] = None
     material: Optional[Literal["glass", "ceramic", "metal", "wood", "plastic"]] = None
     stackable: Optional[bool] = None

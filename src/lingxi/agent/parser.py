@@ -42,9 +42,10 @@ tasks 只列新规则（旧规则由程序原子清除，不要同时再输出 s
 - 用户说"所有/全部/每个东西"→ 对应子任务 all_matching=true；
 - 超出能力的请求（搬桌子、倒水、开灯等）→ intent=unsupported，并在 reply_text 里\
 说明能力边界、给出可行的替代建议；
-- 用户告知物体的物理属性（"X 是易碎的/里面装了鸡蛋/是玻璃做的/很重"）→ intent=teach，\
-object_query 指明对象，taught 给出属性（fragile/weight=light|heavy/\
-material=glass|ceramic|metal|wood|plastic/stackable）；这不是任务，不移动物体；
+- 用户告知物体的物理属性（"X 是易碎的/易破的/里面装了鸡蛋/是玻璃做的/很重"）→ intent=teach，\
+object_query 指明对象，taught 给出属性（fragile=易碎/breakable=易破/\
+weight=light|heavy/material=glass|ceramic|metal|wood|plastic/stackable）；\
+这不是任务，不移动物体；
 - 用户纠正识别错误（"那不是苹果/你认错了/那个其实是网球"）→ intent=correct，\
 object_query 指被纠正的对象（若能解析），correct_label 填用户给出的正确名称（可空）；
 - 问候/闲聊/询问能力 → intent=chitchat，reply_text 里友好回应；

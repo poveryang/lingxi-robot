@@ -202,30 +202,112 @@ def associate(detections: list[Detection], truth: dict[str, np.ndarray],
     return assigned
 
 
+_UI_FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+)
+_ui_font_cache: dict[int, object] = {}
+
+
+def _ui_font(size: int):
+    """懒加载中文字体（RGBD 面板）；失败则返回 None 走英文 ASCII 回退。"""
+    cached = _ui_font_cache.get(size)
+    if cached is not None or size in _ui_font_cache:
+        return _ui_font_cache.get(size)
+    try:
+        from PIL import ImageFont
+    except ImportError:
+        _ui_font_cache[size] = None
+        return None
+    for path in _UI_FONT_CANDIDATES:
+        try:
+            font = ImageFont.truetype(path, size=size)
+            _ui_font_cache[size] = font
+            return font
+        except (OSError, ValueError):
+            continue
+    _ui_font_cache[size] = None
+    return None
+
+
+def put_text_ui(img: np.ndarray, text: str, org: tuple[int, int],
+                *, font_scale: float = 0.45, color=(0, 255, 0),
+                thickness: int = 1, outline: tuple | None = None) -> None:
+    """UI 标注文字：含非 ASCII 时用 Pillow 中文字体；否则 cv2。"""
+    if not text:
+        return
+    needs_cjk = any(ord(c) > 127 for c in text)
+    font = _ui_font(max(12, int(round(16 * font_scale / 0.45)))) if needs_cjk else None
+    if font is None:
+        if outline is not None:
+            cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, font_scale,
+                        outline, max(thickness + 2, 3), cv2.LINE_AA)
+        cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, font_scale,
+                    color, thickness, cv2.LINE_AA)
+        return
+    from PIL import Image, ImageDraw
+    pil = Image.fromarray(img)
+    draw = ImageDraw.Draw(pil)
+    x, y = int(org[0]), int(org[1])
+    # PIL 原点在字形左上；cv2 近似基线——上移使观感接近原 putText
+    y_top = max(0, y - int(font.size * 0.85))
+    if outline is not None:
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1),
+                       (-1, -1), (1, 1), (-1, 1), (1, -1)):
+            draw.text((x + dx, y_top + dy), text, font=font, fill=outline)
+    draw.text((x, y_top), text, font=font, fill=tuple(int(c) for c in color))
+    img[:] = np.asarray(pil)
+
+
+def _default_det_tag(det: Detection, bound_oid: str | None) -> str:
+    """无 tags 覆盖时的人可读标签（仍禁止直接暴露下划线内部 ID）。"""
+    from lingxi.scene.catalog import detection_display_label
+    return detection_display_label(
+        det.shape, getattr(det, "confidence", 1.0), bound_oid=bound_oid)
+
+
 def annotate(frame: PerceptionFrame,
              labels: dict[str, Detection] | None = None,
-             header: str | None = None) -> np.ndarray:
-    """RGB + 检测框叠加（UI/报告用）。labels: {object_id: Detection} 反查显示 ID。"""
+             header: str | None = None,
+             tags: dict[int, str] | None = None) -> np.ndarray:
+    """RGB + 检测框叠加（UI/报告用）。
+
+    labels: {object_id: Detection} 反查绑定；
+    tags: {id(det): 展示文案} 优先（中文/低置信门由调用方经 catalog 生成）。
+    conf<0.90：框与文字黄色；≥0.90：原绿色。
+    """
+    from lingxi.scene.catalog import (
+        DETECTION_DISPLAY_CONF,
+        DETECTION_HIGH_CONF_COLOR,
+        DETECTION_LOW_CONF_COLOR,
+    )
     img = frame.rgb.copy()
     if header:
-        cv2.putText(img, header, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
-                    (255, 220, 0), 2, cv2.LINE_AA)
+        put_text_ui(img, header, (8, 22), font_scale=0.55,
+                    color=(255, 220, 0), thickness=2)
     id_of = {}
     if labels:
         id_of = {id(det): oid for oid, det in labels.items()}
     for d in frame.detections:
         x, y, w, h = d.bbox
-        cv2.rectangle(img, (x, y), (x + w, y + h), (0, 255, 0), 2)
+        conf = float(getattr(d, "confidence", 1.0) or 1.0)
+        color = (DETECTION_LOW_CONF_COLOR if conf < DETECTION_DISPLAY_CONF
+                 else DETECTION_HIGH_CONF_COLOR)
+        cv2.rectangle(img, (x, y), (x + w, y + h), color, 2)
         # RGB 侧只标检测身份，空间坐标显示在深度图侧（annotate_depth）
-        tag = id_of.get(id(d), f"{d.color}/{d.shape}")
-        cv2.putText(img, tag, (x, max(12, y - 6)), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45, (0, 255, 0), 1, cv2.LINE_AA)
+        if tags is not None and id(d) in tags:
+            tag = tags[id(d)]
+        else:
+            tag = _default_det_tag(d, id_of.get(id(d)))
+        put_text_ui(img, tag, (x, max(12, y - 6)), font_scale=0.45,
+                    color=color, thickness=1)
     return img
 
 
 def annotate_depth(depth_img: np.ndarray, frame: PerceptionFrame,
-                   labels: dict[str, Detection] | None = None) -> np.ndarray:
-    """深度伪彩图 + 世界系坐标叠加：每个检测在其像素位置标 id 与 (x,y,z) 米。
+                   labels: dict[str, Detection] | None = None,
+                   tags: dict[int, str] | None = None) -> np.ndarray:
+    """深度伪彩图 + 世界系坐标叠加：每个检测标人可读名与 (x,y,z) 米。
     白字黑描边保证在伪彩背景上可读。"""
     img = depth_img.copy()
     id_of = {id(det): oid for oid, det in (labels or {}).items()}
@@ -233,14 +315,16 @@ def annotate_depth(depth_img: np.ndarray, frame: PerceptionFrame,
         x, y, w, h = d.bbox
         cx, cy = x + w // 2, y + h // 2
         p = d.position
-        tag = id_of.get(id(d), f"{d.color or ''}{d.shape}")
+        if tags is not None and id(d) in tags:
+            tag = tags[id(d)]
+        else:
+            tag = _default_det_tag(d, id_of.get(id(d)))
         lines = (tag, f"({p[0]:+.3f},{p[1]:+.3f},{p[2]:.3f})m")
         for i, text in enumerate(lines):
             org = (max(2, cx - 55), max(14, cy - 6 + i * 15))
-            cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.42,
-                        (0, 0, 0), 3, cv2.LINE_AA)
-            cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.42,
-                        (255, 255, 255), 1, cv2.LINE_AA)
+            put_text_ui(img, text, org, font_scale=0.42,
+                        color=(255, 255, 255), thickness=1,
+                        outline=(0, 0, 0))
         cv2.circle(img, (cx, cy), 3, (255, 255, 255), -1)
     return img
 

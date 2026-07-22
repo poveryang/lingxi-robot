@@ -35,6 +35,39 @@ BIN_INNER_HALF = 0.065
 BIN_WALL_HALF_T = 0.005
 BIN_FLOOR_HALF_H = 0.005
 BIN_WALL_HALF_H = 0.02
+# UI-SEM-01-R4：相对内侧边固定，仅扩指定平面方向；开口延伸量 = 原 BIN_INNER_HALF ×2。
+# 元组 (x_neg, x_pos, y_neg, y_pos)；z/墙高/底高不变。
+# 左：x负/y正；右：x正/y正；内腔中心 x=home TCP 投影、y 镜像。
+BIN_INNER_EXTENTS: dict[str, tuple[float, float, float, float]] = {
+    # 左盒：仅 -x / +y
+    "left_bin_01": (
+        BIN_INNER_HALF * 2, BIN_INNER_HALF, BIN_INNER_HALF, BIN_INNER_HALF * 2),
+    # 右盒：仅 +x / +y
+    "right_bin_01": (
+        BIN_INNER_HALF, BIN_INNER_HALF * 2, BIN_INNER_HALF, BIN_INNER_HALF * 2),
+}
+
+# 机械臂 reset/home 末端 TCP 桌面投影（seed=42 实测）；料盒开口内腔中心对齐此 x，
+# 并在 y 向以该投影点镜像。仅调平面锚点，不改相机/OBJECT_LAYOUT。
+HOME_TCP_XY = (0.012009174562990665, 0.014067091979086399)
+# 开口内腔中心相对 home 的 |Δy|（保持与旧 ±0.45 锚点同量级间距）
+BIN_CAVITY_Y_HALF_GAP = 0.45
+
+
+def _bin_layout_aligned_to_home() -> dict[str, tuple[float, float]]:
+    """由异极 extents + home TCP 推导锚点，使内腔中心 x 对齐、y 镜像。"""
+    hx, hy = HOME_TCP_XY
+    g = BIN_CAVITY_Y_HALF_GAP
+    out: dict[str, tuple[float, float]] = {}
+    for bid, (xn, xp, yn, yp) in BIN_INNER_EXTENTS.items():
+        off_x = 0.5 * (xp - xn)
+        off_y = 0.5 * (yp - yn)
+        cy = hy - g if bid.startswith("left") else hy + g
+        out[bid] = (hx - off_x, cy - off_y)
+    return out
+
+
+BIN_LAYOUT = _bin_layout_aligned_to_home()
 
 # 固定布局（x, y）；不含客座（客座由 guest_object 另摆）
 OBJECT_LAYOUT = {
@@ -44,7 +77,10 @@ OBJECT_LAYOUT = {
     "banana_01": (0.16, 0.18),
     "apple_01": (-0.16, 0.18),
 }
-GUEST_LAYOUT = {"rubiks_01": (-0.18, 0.0)}
+# OVD-01-A：离线枚举选定（闭集误检最低且 YOLOE raw rank≤2）；不改相机/主布局。
+# 证据：artifacts/logs/ovd-01-a/{enum_summary.json,repeat5.json}；演示 seed=33。
+GUEST_LAYOUT = {"rubiks_01": (-0.02, 0.18)}
+GUEST_DEMO_SEED = 33
 
 YCB_IDS = {
     # 003 饼干盒体积过大抓取不稳；009 果冻盒同属食品包装且可稳定抓取
@@ -54,10 +90,6 @@ YCB_IDS = {
     "rubiks_01": "077_rubiks_cube",
     "safe_can_01": "010_potted_meat_can",
     "plate_01": "029_plate",
-}
-BIN_LAYOUT = {
-    "left_bin_01": (-0.02, -0.45),
-    "right_bin_01": (-0.02, 0.45),
 }
 
 # DESK-SAFE-01 冻结相机；同时作为生产配置与采集域的单一事实来源。
@@ -256,7 +288,8 @@ class DeskCollaborationEnv(BaseEnv):
                             f"{oid} {key}={actual} 与 catalog mass_kg={expected_mass} 不一致")
         for bin_id, (bx, by) in BIN_LAYOUT.items():
             self.objects[bin_id] = self._build_bin(
-                bin_id, COLOR_RGBA[OBJECT_META[bin_id]["color"]], (bx, by))
+                bin_id, COLOR_RGBA[OBJECT_META[bin_id]["color"]], (bx, by),
+                extents=BIN_INNER_EXTENTS[bin_id])
 
     def _apply_floor(self):
         """铺居家木地板地面（盖住默认灰格子，抬高 1mm 防 z-fighting）。"""
@@ -269,19 +302,37 @@ class DeskCollaborationEnv(BaseEnv):
 
     def _build_bin(self, name: str, color, xy,
                    inner_half: float | None = None,
-                   wall_half_h: float | None = None):
+                   wall_half_h: float | None = None,
+                   extents: tuple[float, float, float, float] | None = None):
+        """构建料盒。extents=(x_neg,x_pos,y_neg,y_pos) 为相对锚点的内侧开口；
+        未传时退回对称 inner_half（流水线复用）。碰撞与视觉同尺寸，禁止仅缩放视觉。"""
         builder = self.scene.create_actor_builder()
-        inner = BIN_INNER_HALF if inner_half is None else inner_half
+        if extents is None:
+            inner = BIN_INNER_HALF if inner_half is None else inner_half
+            xn = xp = yn = yp = float(inner)
+        else:
+            xn, xp, yn, yp = (float(v) for v in extents)
         t, fh = BIN_WALL_HALF_T, BIN_FLOOR_HALF_H
         wh = BIN_WALL_HALF_H if wall_half_h is None else wall_half_h
         mat = sapien.render.RenderMaterial(base_color=color)
-        parts = [([inner + 2 * t, inner + 2 * t, fh], [0, 0, fh])]
+        # 底面覆盖四墙外沿；墙/底 z 半高保持常量
+        outer_xmin, outer_xmax = -(xn + 2 * t), xp + 2 * t
+        outer_ymin, outer_ymax = -(yn + 2 * t), yp + 2 * t
+        floor_cx = 0.5 * (outer_xmin + outer_xmax)
+        floor_cy = 0.5 * (outer_ymin + outer_ymax)
+        floor_hx = 0.5 * (outer_xmax - outer_xmin)
+        floor_hy = 0.5 * (outer_ymax - outer_ymin)
         wall_z = 2 * fh + wh
-        parts += [
-            ([t, inner + 2 * t, wh], [inner + t, 0, wall_z]),
-            ([t, inner + 2 * t, wh], [-(inner + t), 0, wall_z]),
-            ([inner, t, wh], [0, inner + t, wall_z]),
-            ([inner, t, wh], [0, -(inner + t), wall_z]),
+        y_span_half = 0.5 * (yn + yp) + 2 * t
+        y_span_cy = 0.5 * (yp - yn)
+        x_span_half = 0.5 * (xn + xp)
+        x_span_cx = 0.5 * (xp - xn)
+        parts = [
+            ([floor_hx, floor_hy, fh], [floor_cx, floor_cy, fh]),
+            ([t, y_span_half, wh], [xp + t, y_span_cy, wall_z]),
+            ([t, y_span_half, wh], [-(xn + t), y_span_cy, wall_z]),
+            ([x_span_half, t, wh], [x_span_cx, yp + t, wall_z]),
+            ([x_span_half, t, wh], [x_span_cx, -(yn + t), wall_z]),
         ]
         for half_size, pos in parts:
             builder.add_box_collision(sapien.Pose(p=pos), half_size=half_size)

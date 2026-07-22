@@ -15,6 +15,7 @@ import numpy as np
 from lingxi.scene.catalog import OBJECT_META
 from lingxi.simulation.desk_scene import (
     BIN_FLOOR_HALF_H,
+    BIN_INNER_EXTENTS,
     BIN_INNER_HALF,
     BIN_WALL_HALF_H,
 )
@@ -31,22 +32,42 @@ CONVEYOR_BIN_IDS = frozenset({"defect_bin_01", "good_bin_01"})
 
 
 def bin_geom(bin_id: str, inner_half: float | None = None) -> tuple[float, float]:
-    """返回 (inner_half, top_z)。流水线可传入 env.bin_inner_half。"""
+    """返回 (inner_half, top_z)。流水线可传入 env.bin_inner_half。
+    桌面异形盒：返回 max(extents) 供释放网格上界；精确归属见 bin_inner_extents。"""
     if bin_id in CONVEYOR_BIN_IDS:
         half = CONVEYOR_BIN_INNER_HALF if inner_half is None else float(inner_half)
         return half, CONVEYOR_BIN_TOP_Z
+    if bin_id in BIN_INNER_EXTENTS:
+        return max(BIN_INNER_EXTENTS[bin_id]), BIN_TOP_Z
     return BIN_INNER_HALF, BIN_TOP_Z
+
+
+def bin_inner_extents(
+    bin_id: str, inner_half: float | None = None,
+) -> tuple[float, float, float, float]:
+    """相对盒锚点的内侧开口 (x_neg, x_pos, y_neg, y_pos)。"""
+    if bin_id in BIN_INNER_EXTENTS:
+        return BIN_INNER_EXTENTS[bin_id]
+    half, _ = bin_geom(bin_id, inner_half=inner_half)
+    return (half, half, half, half)
 
 
 def is_point_in_bin(point: np.ndarray, bin_pos: np.ndarray,
                     inner_half: float = BIN_INNER_HALF,
-                    top_z: float = BIN_TOP_Z) -> bool:
+                    top_z: float = BIN_TOP_Z,
+                    extents: tuple[float, float, float, float] | None = None,
+                    ) -> bool:
     """纯几何判定：点是否在容器内腔中（xy 在内腔、z 不高于叠放允许高度）。
 
     z 上界 top_z+0.08：容纳"物体落在盒内另一物体上"的情形（如圆柱立在方块顶，
     中心 ≈0.08）——语义上它仍在盒子里；携带高度（≥0.2）不会误判。"""
-    dx, dy = abs(point[0] - bin_pos[0]), abs(point[1] - bin_pos[1])
-    return bool(dx <= inner_half and dy <= inner_half and point[2] <= top_z + 0.08)
+    dx = float(point[0] - bin_pos[0])
+    dy = float(point[1] - bin_pos[1])
+    if extents is None:
+        xn = xp = yn = yp = float(inner_half)
+    else:
+        xn, xp, yn, yp = (float(v) for v in extents)
+    return bool(-xn <= dx <= xp and -yn <= dy <= yp and point[2] <= top_z + 0.08)
 
 
 def containment_of(obj_pos: np.ndarray, bin_positions: dict[str, np.ndarray],
@@ -54,8 +75,9 @@ def containment_of(obj_pos: np.ndarray, bin_positions: dict[str, np.ndarray],
     """几何归属。conveyor_inner_half=None → 流水线用 v1 默认 0.12。"""
     for bin_id, bpos in bin_positions.items():
         half = (conveyor_inner_half if bin_id in CONVEYOR_BIN_IDS else None)
-        inner, top_z = bin_geom(bin_id, inner_half=half)
-        if is_point_in_bin(obj_pos, bpos, inner_half=inner, top_z=top_z):
+        _inner, top_z = bin_geom(bin_id, inner_half=half)
+        extents = bin_inner_extents(bin_id, inner_half=half)
+        if is_point_in_bin(obj_pos, bpos, top_z=top_z, extents=extents):
             return bin_id
     return None
 
@@ -171,7 +193,7 @@ def build_snapshot(positions: dict[str, np.ndarray],
         entry = {
             "id": obj_id,
             "category": meta["category"],
-            # 物理属性 = 静态目录 + 对话教的覆盖层（fragile/weight/material/stackable）
+            # 物理属性 = 静态目录 + 对话教的覆盖层（fragile/breakable/weight/…）
             "attributes": {"color": meta.get("color"), "shape": meta["shape"],
                            **physical_attributes(obj_id)},
             "affordances": list(meta["affordances"]),

@@ -24,7 +24,9 @@ from lingxi.skills.base import SkillCancelled, SkillErrorCode, SkillResult
 LIFT_Z = 0.25       # 抓取后提升的绝对高度
 CARRY_Z = 0.20      # 携带物体移动的高度
 RELEASE_Z = 0.10    # 释放高度（壁沿 0.05 + 余量）
-GENTLE_RELEASE_Z = 0.075   # 轻放释放高度（易碎品：贴近壁沿释放，落差减半）
+GENTLE_RELEASE_Z = 0.075   # 轻放释放高度（易破/重物：贴近壁沿，落差减半）
+GENTLE_SLOW = 3            # 轻柔轨迹：每轨迹点保持仿真步数（慢接近/慢移动）
+GENTLE_SETTLE = 30         # 轻放后稳定步数
 FINGER_LENGTH = 0.025
 
 
@@ -82,7 +84,8 @@ def _compute_detection_grasp_pose(session, target_position) -> sapien.Pose:
 
 @_guard
 def pick(session, object_id: str, max_retries: int = 1,
-         target_position=None, perception_source: str | None = None) -> SkillResult:
+         target_position=None, perception_source: str | None = None,
+         gentle: bool = False) -> SkillResult:
     # ---- PRE_CHECK ----
     if object_id not in session.base_env.objects:
         return _fail("pick", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
@@ -111,29 +114,32 @@ def pick(session, object_id: str, max_retries: int = 1,
     result = None
     for attempt in range(max_retries + 1):
         result = _pick_once(session, object_id, attempt,
-                            target_position=target_position)
+                            target_position=target_position, gentle=gentle)
         if result.success or result.error_code != SkillErrorCode.GRASP_MISSED:
             return result
     return result
 
 
-def _pick_once(session, object_id: str, attempt: int, target_position=None) -> SkillResult:
+def _pick_once(session, object_id: str, attempt: int, target_position=None,
+               gentle: bool = False) -> SkillResult:
     actor = session.base_env.objects[object_id]
     # 模型直驱时，平移与顶抓朝向均由检测位置和场景已知抓取参数生成；
     # actor 只在传统（桌面/显式 GT）路径使用。
     grasp_pose = (_compute_detection_grasp_pose(session, target_position)
                   if target_position is not None
                   else _compute_grasp_pose(session, actor))
+    slow = GENTLE_SLOW if gentle else 1
+    lift_z = LIFT_Z
 
-    # ---- APPROACH：物体上方 5cm（安全停止点）----
+    # ---- APPROACH：物体上方 5cm（安全停止点）；轻柔=慢接近 ----
     session.open_gripper()
     reach_pose = grasp_pose * sapien.Pose([0, 0, -0.05])
-    if not session.move_to_pose(reach_pose):
+    if not session.move_to_pose(reach_pose, slow=slow):
         return _fail("pick", "approach", SkillErrorCode.PLAN_FAILED,
                      f"无法规划到 {_cn(object_id)} 上方的接近位姿")
 
-    # ---- DESCEND + GRASP（不可中断段之前的最后控制点在此）----
-    if not session.move_to_pose(grasp_pose):
+    # ---- DESCEND + GRASP（夹爪仅位置开合，无力控/无力矩伪称）----
+    if not session.move_to_pose(grasp_pose, slow=slow):
         return _fail("pick", "descend", SkillErrorCode.PLAN_FAILED, "下降段规划失败")
     session.close_gripper()
 
@@ -143,13 +149,13 @@ def _pick_once(session, object_id: str, attempt: int, target_position=None) -> S
     if not grasp_ok:
         # 夹空：抬回接近位姿，把重试的决定留给调用方
         session.open_gripper()
-        session.move_to_pose(reach_pose)
+        session.move_to_pose(reach_pose, slow=slow)
         return _fail("pick", "grasp", SkillErrorCode.GRASP_MISSED,
                      f"第 {attempt + 1} 次抓取 {_cn(object_id)} 未成功")
 
-    # ---- LIFT（安全停止点）----
-    lift_pose = sapien.Pose([*grasp_pose.p[:2], LIFT_Z], grasp_pose.q)
-    if not session.move_to_pose(lift_pose):
+    # ---- LIFT（安全停止点）；轻柔=慢抬升 ----
+    lift_pose = sapien.Pose([*grasp_pose.p[:2], lift_z], grasp_pose.q)
+    if not session.move_to_pose(lift_pose, slow=slow):
         return _fail("pick", "lift", SkillErrorCode.PLAN_FAILED, "提升段规划失败")
     if not session.world.is_grasped(object_id):
         return _fail("pick", "lift", SkillErrorCode.OBJECT_DROPPED,
@@ -161,21 +167,23 @@ def _pick_once(session, object_id: str, attempt: int, target_position=None) -> S
 
 def _free_spot_in_bin(session, object_id: str, target_id: str, bin_pos) -> tuple:
     """在容器内腔找一个未被占用的释放点；全占则退回中心。"""
-    from lingxi.scene.world_model import bin_geom
+    from lingxi.scene.world_model import bin_geom, bin_inner_extents, is_point_in_bin
     from lingxi.simulation.conveyor_layout import bin_release_grid
 
     env_half = getattr(session.base_env, "bin_inner_half", None)
     inner, top_z = bin_geom(target_id, inner_half=env_half)
+    extents = bin_inner_extents(target_id, inner_half=env_half)
     spots = bin_release_grid(inner)
     occupied = []
     for oid, p in session.world.positions().items():
         if oid == object_id or oid == target_id:
             continue
-        if (abs(p[0] - bin_pos[0]) < inner + 0.02
-                and abs(p[1] - bin_pos[1]) < inner + 0.02
-                and p[2] < top_z + 0.08):
+        if is_point_in_bin(p, bin_pos, top_z=top_z, extents=extents):
             occupied.append(p)
+    xn, xp, yn, yp = extents
     for dx, dy in spots:
+        if not (-xn <= dx <= xp and -yn <= dy <= yp):
+            continue
         x, y = bin_pos[0] + dx, bin_pos[1] + dy
         if all(np.hypot(x - p[0], y - p[1]) > 0.045 for p in occupied):
             return x, y
@@ -201,24 +209,25 @@ def place_in(session, object_id: str, target_id: str,
     rx, ry = _free_spot_in_bin(session, object_id, target_id, bin_pos)
 
     # ---- MOVE_OVER：容器上方（安全停止点）----
+    slow = GENTLE_SLOW if gentle else 1
     over_pose = sapien.Pose([rx, ry, CARRY_Z], tcp_q)
-    if not session.move_to_pose(over_pose):
+    if not session.move_to_pose(over_pose, slow=slow):
         return _fail("place_in", "move_over", SkillErrorCode.PLAN_FAILED,
                      f"无法规划到 {_cn(target_id)} 上方")
     if not session.world.is_grasped(object_id):
         return _fail("place_in", "move_over", SkillErrorCode.OBJECT_DROPPED,
                      f"{_cn(object_id)} 在移动过程中掉落")
 
-    # ---- DESCEND + RELEASE ----（轻放：3 倍慢速下放 + 更低释放高度 + 延长稳定）
+    # ---- DESCEND + RELEASE ----（轻放：慢速下放 + 更低释放高度；夹爪仅开合）
     release_z = GENTLE_RELEASE_Z if gentle else RELEASE_Z
     release_pose = sapien.Pose([rx, ry, release_z], tcp_q)
-    if not session.move_to_pose(release_pose, slow=3 if gentle else 1):
+    if not session.move_to_pose(release_pose, slow=slow):
         return _fail("place_in", "descend", SkillErrorCode.PLAN_FAILED, "下降段规划失败")
     session.open_gripper()
 
     # ---- RETREAT + SETTLE ----
-    session.move_to_pose(over_pose)
-    session.settle(30 if gentle else 15)
+    session.move_to_pose(over_pose, slow=slow)
+    session.settle(GENTLE_SETTLE if gentle else 15)
 
     # ---- POST_CHECK：真值几何判定 ----
     if session.world.containment(object_id) != target_id:
@@ -248,9 +257,10 @@ def place_on(session, object_id: str, target_id: str,
 
     tgt_p = session.base_env.objects[target_id].pose.sp.p
     tcp_q = session.base_env.agent.tcp.pose.sp.q
+    slow = GENTLE_SLOW if gentle else 1
 
     over_pose = sapien.Pose([tgt_p[0], tgt_p[1], CARRY_Z], tcp_q)
-    if not session.move_to_pose(over_pose):
+    if not session.move_to_pose(over_pose, slow=slow):
         return _fail("place_on", "move_over", SkillErrorCode.PLAN_FAILED,
                      f"无法规划到 {_cn(target_id)} 上方")
     if not session.world.is_grasped(object_id):
@@ -259,11 +269,11 @@ def place_on(session, object_id: str, target_id: str,
 
     release_z = tgt_p[2] + half_height(target_id) + half_height(object_id) + 0.012
     release_pose = sapien.Pose([tgt_p[0], tgt_p[1], release_z], tcp_q)
-    if not session.move_to_pose(release_pose, slow=3 if gentle else 1):
+    if not session.move_to_pose(release_pose, slow=slow):
         return _fail("place_on", "descend", SkillErrorCode.PLAN_FAILED, "下降段规划失败")
     session.open_gripper()
-    session.move_to_pose(over_pose)
-    session.settle(30 if gentle else 15)
+    session.move_to_pose(over_pose, slow=slow)
+    session.settle(GENTLE_SETTLE if gentle else 15)
 
     if not session.world.is_object_on(object_id, target_id):
         return _fail("place_on", "post_check", SkillErrorCode.VERIFY_FAILED,
@@ -312,19 +322,20 @@ def place_next_to(session, object_id: str, target_id: str,
                      f"{_cn(target_id)} 旁边没有合适的空位")
 
     tcp_q = session.base_env.agent.tcp.pose.sp.q
+    slow = GENTLE_SLOW if gentle else 1
     over_pose = sapien.Pose([spot[0], spot[1], CARRY_Z], tcp_q)
-    if not session.move_to_pose(over_pose):
+    if not session.move_to_pose(over_pose, slow=slow):
         return _fail("place_next_to", "move_over", SkillErrorCode.PLAN_FAILED, "移动段规划失败")
     if not session.world.is_grasped(object_id):
         return _fail("place_next_to", "move_over", SkillErrorCode.OBJECT_DROPPED,
                      f"{_cn(object_id)} 在移动过程中掉落")
 
     release_pose = sapien.Pose([spot[0], spot[1], half_height(object_id) + 0.015], tcp_q)
-    if not session.move_to_pose(release_pose, slow=3 if gentle else 1):
+    if not session.move_to_pose(release_pose, slow=slow):
         return _fail("place_next_to", "descend", SkillErrorCode.PLAN_FAILED, "下降段规划失败")
     session.open_gripper()
-    session.move_to_pose(over_pose)
-    session.settle(30 if gentle else 15)
+    session.move_to_pose(over_pose, slow=slow)
+    session.settle(GENTLE_SETTLE if gentle else 15)
 
     if not session.world.is_object_next_to(object_id, target_id):
         return _fail("place_next_to", "post_check", SkillErrorCode.VERIFY_FAILED,
@@ -388,9 +399,10 @@ def place_on_table(session, object_id: str, gentle: bool = False) -> SkillResult
                      f"夹爪当前未持有 {_cn(object_id)}")
     tx, ty = _free_spot_on_table(session, object_id)
     tcp_q = session.base_env.agent.tcp.pose.sp.q
+    slow = GENTLE_SLOW if gentle else 1
 
     over_pose = sapien.Pose([tx, ty, CARRY_Z], tcp_q)
-    if not session.move_to_pose(over_pose):
+    if not session.move_to_pose(over_pose, slow=slow):
         return _fail("place_on_table", "move_over", SkillErrorCode.PLAN_FAILED,
                      "无法规划到桌面空位上方")
     if not session.world.is_grasped(object_id):
@@ -398,12 +410,12 @@ def place_on_table(session, object_id: str, gentle: bool = False) -> SkillResult
                      f"{_cn(object_id)} 在移动过程中掉落")
 
     release_pose = sapien.Pose([tx, ty, 0.06 if gentle else 0.08], tcp_q)
-    if not session.move_to_pose(release_pose, slow=3 if gentle else 1):
+    if not session.move_to_pose(release_pose, slow=slow):
         return _fail("place_on_table", "descend", SkillErrorCode.PLAN_FAILED,
                      "下降段规划失败")
     session.open_gripper()
-    session.move_to_pose(over_pose)
-    session.settle(30 if gentle else 15)
+    session.move_to_pose(over_pose, slow=slow)
+    session.settle(GENTLE_SETTLE if gentle else 15)
 
     if session.world.containment(object_id) is not None \
             or session.world.is_grasped(object_id):

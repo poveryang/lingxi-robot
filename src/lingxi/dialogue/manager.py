@@ -3,10 +3,13 @@
 支持：
 - 复合指令（一句话多个子任务，按顺序解析成 TaskGoal 列表）；
 - "所有/全部"展开（all_matching）与澄清时"都要"（select_all）；
-- 歧义逐个澄清：队列中前面的任务先问，已解析的任务先交付执行。
+- 歧义逐个澄清：队列中前面的任务先问，已解析的任务先交付执行；
+- OVD-01-A：客座魔方 NOT_FOUND → 事件 YOLOE → 最多三次 yes/no 确认 →
+  绑定预加载 rubiks_01；再问是否学习（仅待采集，不伪称已训练）。
 
 状态：
-  IDLE / WAITING_CLARIFICATION / READY_TO_EXECUTE
+  IDLE / WAITING_CLARIFICATION / READY_TO_EXECUTE /
+  WAITING_OVD_CONFIRM / WAITING_LEARN_CONFIRM
 """
 
 from __future__ import annotations
@@ -30,6 +33,15 @@ from lingxi.dialogue.resolver import (
     resolve_reference,
     resolve_target,
 )
+from lingxi.perception.ovd import (
+    OVDCandidate,
+    confirm_question,
+    is_guest_object_query,
+    learning_ack_declined,
+    learning_ack_requested,
+    learning_question,
+    parse_yes_no,
+)
 
 # 澄清时用户说"都要/都移…"的关键词（不依赖 LLM 是否正确置 select_all）
 _SELECT_ALL_MARKERS = ("都移", "都要", "两个都", "全都", "全部都", "所有都", "都放过去", "都过去")
@@ -51,6 +63,12 @@ class DialogueState(str, Enum):
     IDLE = "idle"
     WAITING_CLARIFICATION = "waiting_clarification"
     READY_TO_EXECUTE = "ready_to_execute"
+    WAITING_OVD_CONFIRM = "waiting_ovd_confirm"
+    WAITING_LEARN_CONFIRM = "waiting_learn_confirm"
+
+
+# 桌面单 guest 演示绑定：确认后只绑预加载 actor（非通用 data association）
+GUEST_BIND_ID = "rubiks_01"
 
 
 @dataclass
@@ -72,6 +90,8 @@ class DialogueTurn:
     standing_rules: list = field(default_factory=list)  # StandingRule 列表（可一句话多条）
     standing_replace: bool = False  # True=原子替换整套规则；False=append
     rule_query: Optional[object] = None     # ObjectQuery：control=stop_rule 时指明停哪一类
+    need_ovd: bool = False  # UI：在所有者线程事件触发一次已预热 YOLOE
+    ovd_ui: Optional[dict] = None  # UI 只读：OVD/未学会、相对位置、学习状态
 
     @property
     def standing_rule(self):
@@ -111,6 +131,17 @@ class DialogueManager:
         self.robot_busy: bool = False   # UI 每轮喂入：是否有执行中任务（modify 门限）
         from collections import deque
         self.history = deque(maxlen=self.HISTORY_TURNS)
+        # ---- OVD 确认状态（拒绝/超时/reset/切场景必须 clear_ovd）----
+        self._ovd_candidates: list[OVDCandidate] = []
+        self._ovd_index: int = 0
+        self._ovd_pending: Optional[_PendingTask] = None
+        self.confirmed_guest_id: Optional[str] = None
+        self.confirmed_guest_position: Optional[list[float]] = None
+        self.learning_requested: bool = False
+        self._ovd_relative: str = ""
+        self._ovd_conflict: str = ""
+        self._ovd_conflict_definite: bool = False
+        self._deferred_goals: list[TaskGoal] = []
 
     def handle(self, user_text: str, snapshot: list[dict]) -> DialogueTurn:
         import time as _time
@@ -143,8 +174,20 @@ class DialogueManager:
         from lingxi.agent.llm_client import LLMCacheMiss
         from lingxi.agent.parser import ParseError
 
+        # OVD yes/no：优先确定性关键词，避免 LLM 覆盖确认门
+        if self.state in (DialogueState.WAITING_OVD_CONFIRM,
+                         DialogueState.WAITING_LEARN_CONFIRM):
+            yn = parse_yes_no(user_text)
+            if yn is not None:
+                if self.state == DialogueState.WAITING_OVD_CONFIRM:
+                    return self._handle_ovd_yes_no(yn, snapshot)
+                return self._handle_learn_yes_no(yn, snapshot)
+
         awaiting = (self._last_question
-                    if self.state == DialogueState.WAITING_CLARIFICATION else None)
+                    if self.state in (DialogueState.WAITING_CLARIFICATION,
+                                    DialogueState.WAITING_OVD_CONFIRM,
+                                    DialogueState.WAITING_LEARN_CONFIRM)
+                    else None)
         try:
             intent = self.parser.parse(user_text, snapshot, awaiting_clarification=awaiting,
                                        history=list(self.history),
@@ -155,26 +198,43 @@ class DialogueManager:
             if self.logger:
                 self.logger.log("dialogue", "parse_error", user_text=user_text, error=str(e))
             return DialogueTurn(reply="抱歉，这句话我没有理解，能换一种说法吗？",
-                                state=self.state)
+                                state=self.state, ovd_ui=self.ovd_ui_status())
         except LLMCacheMiss:
             return DialogueTurn(reply="（离线模式下没有这句话的缓存，请换用已彩排的话术）",
-                                state=self.state)
+                                state=self.state, ovd_ui=self.ovd_ui_status())
         intent = self._coerce_clarification(user_text, intent)
 
         if intent.intent == IntentType.CONTROL and intent.control:
+            # 取消/重置类控制清 OVD（切场景由 UI 调 clear_ovd）
+            if intent.control.value in ("cancel",):
+                self.clear_ovd()
             return self._handle_control(intent, snapshot)
         if intent.intent == IntentType.TEACH and intent.taught:
             return self._handle_teach(intent, snapshot)
         if intent.intent == IntentType.CORRECT:
             return self._handle_correct(intent, snapshot)
         if intent.intent in (IntentType.CHITCHAT, IntentType.UNSUPPORTED):
-            return DialogueTurn(reply=intent.reply_text or "好的。", state=self.state)
+            return DialogueTurn(reply=intent.reply_text or "好的。", state=self.state,
+                                ovd_ui=self.ovd_ui_status())
+        if (intent.intent == IntentType.CLARIFY_ANSWER
+                and self.state == DialogueState.WAITING_OVD_CONFIRM):
+            yn = parse_yes_no(user_text)
+            if yn is None and intent.reply_text:
+                yn = parse_yes_no(intent.reply_text)
+            if yn is not None:
+                return self._handle_ovd_yes_no(yn, snapshot)
+        if (intent.intent == IntentType.CLARIFY_ANSWER
+                and self.state == DialogueState.WAITING_LEARN_CONFIRM):
+            yn = parse_yes_no(user_text)
+            if yn is not None:
+                return self._handle_learn_yes_no(yn, snapshot)
         if intent.intent == IntentType.CLARIFY_ANSWER and self._queue:
             self._apply_clarification(intent)
             return self._resolve_queue(snapshot)
         if intent.intent == IntentType.TASK:
             if not intent.tasks:
-                return DialogueTurn(reply="你想让我抓取哪个物体？", state=self.state)
+                return DialogueTurn(reply="你想让我抓取哪个物体？", state=self.state,
+                                    ovd_ui=self.ovd_ui_status())
             standing = [t for t in intent.tasks if t.standing]
             if standing:
                 return self._start_standing(standing, snapshot, user_text=user_text,
@@ -190,7 +250,7 @@ class DialogueManager:
             ]
             return self._resolve_queue(snapshot)
         return DialogueTurn(reply="我没太理解，你可以说：把苹果放进左边盒子。",
-                            state=self.state)
+                            state=self.state, ovd_ui=self.ovd_ui_status())
 
     def ask_low_conf(self, position, snapshot: list[dict],
                      guessed_label: str | None = None) -> DialogueTurn:
@@ -299,11 +359,14 @@ class DialogueManager:
             notes.append(f"{self._MATERIAL_CN.get(merged['material'], '')}材质")
         if merged.get("fragile"):
             notes.append("易碎")
+        if merged.get("breakable"):
+            notes.append("易破")
         if merged.get("weight") == "heavy":
             notes.append("比较重")
         consequences = []
-        if merged.get("fragile"):
-            consequences.append("我会轻拿轻放，也不会往它上面叠东西")
+        # 如实：轻柔轨迹话术；不宣称力控/调夹爪力度
+        if merged.get("fragile") or merged.get("breakable"):
+            consequences.append("我会轻柔夹取、轻拿轻放，较重的物体不会往它上面放")
         if merged.get("weight") == "heavy":
             consequences.append("我不会把它叠到别的物体上")
         reply = (f"记住了，{describe(res.matched_id)}是{('、'.join(notes) or '特殊物品')}。"
@@ -422,6 +485,16 @@ class DialogueManager:
                     self._queue = expanded + self._queue[1:]
                     continue
                 if res.status == ResolutionStatus.NOT_FOUND:
+                    # 客座魔方/彩色方块：闭集 NOT_FOUND → 事件触发 OVD（确认前不抓取）
+                    if is_guest_object_query(p.object_query):
+                        self._ovd_pending = p
+                        self._queue.pop(0)
+                        self.state = DialogueState.WAITING_OVD_CONFIRM
+                        self._last_question = "正在用开放词汇检测查找彩色方块…"
+                        return DialogueTurn(
+                            reply="闭集里没有登记这个物体。我用开放词汇检测看一下…",
+                            state=self.state, need_ovd=True,
+                            ovd_ui=self.ovd_ui_status())
                     notes.append("我没有找到符合描述的物体，先跳过这一项")
                     self._queue.pop(0)
                     continue
@@ -503,7 +576,176 @@ class DialogueManager:
             self.state = (DialogueState.READY_TO_EXECUTE if goals else DialogueState.IDLE)
             self._last_question = ""
         reply = "。".join(x.rstrip("。") for x in parts) + "。" if parts else "好的。"
-        return DialogueTurn(reply=reply, state=self.state, goals=goals)
+        return DialogueTurn(reply=reply, state=self.state, goals=goals,
+                            ovd_ui=self.ovd_ui_status())
+
+    # ---------------- OVD 确认 ----------------
+    def _set_ovd_conflict(self, overlap) -> str:
+        """写入冲突话术与展示门标志；永不合成已知实例 ID。"""
+        from lingxi.perception.ovd import conflict_phrase, is_definite_known_overlap
+
+        self._ovd_conflict = conflict_phrase(overlap)
+        self._ovd_conflict_definite = is_definite_known_overlap(overlap)
+        return self._ovd_conflict
+
+    def ovd_ui_status(self) -> dict:
+        """UI 只读状态：确认前不暴露 guest；确认后明示 OVD/未学会。
+
+        冲突字段仅为展示门产出的话术；低置信不得当作已知实例绑定。
+        """
+        conflict_bits = {
+            "conflict": self._ovd_conflict,
+            "conflict_definite_known": self._ovd_conflict_definite,
+            "known_instance_id": None,  # 禁止合成 apple_2 等
+        }
+        if self.confirmed_guest_id:
+            learn = ("learning_requested/待采集" if self.learning_requested
+                     else "未请求学习")
+            return {
+                "label": "OVD/未学会",
+                "object_id": self.confirmed_guest_id,
+                "relative": self._ovd_relative,
+                "learning": learn,
+                "learning_requested": self.learning_requested,
+                "bind_note": "桌面单 guest 演示绑定预加载 rubiks_01，非通用新物体关联",
+                **conflict_bits,
+            }
+        if self.state == DialogueState.WAITING_OVD_CONFIRM and self._ovd_candidates:
+            return {
+                "label": "OVD确认中",
+                "index": self._ovd_index,
+                "total": len(self._ovd_candidates),
+                "relative": self._ovd_relative,
+                "learning_requested": False,
+                **conflict_bits,
+            }
+        return {"label": None, "learning_requested": self.learning_requested,
+                "known_instance_id": None}
+
+    def clear_ovd(self):
+        """拒绝/超时/reset/切场景：清候选与确认，不产生动作。"""
+        self._ovd_candidates = []
+        self._ovd_index = 0
+        self._ovd_pending = None
+        self.confirmed_guest_id = None
+        self.confirmed_guest_position = None
+        self.learning_requested = False
+        self._ovd_relative = ""
+        self._ovd_conflict = ""
+        self._ovd_conflict_definite = False
+        self._deferred_goals = []
+        if self.state in (DialogueState.WAITING_OVD_CONFIRM,
+                         DialogueState.WAITING_LEARN_CONFIRM):
+            self.state = DialogueState.IDLE
+            self._last_question = ""
+
+    def ingest_ovd_candidates(self, candidates: list[OVDCandidate],
+                              snapshot: list[dict]) -> DialogueTurn:
+        """所有者线程跑完 YOLOE 后由 UI 喂入；最多展示 top-3。"""
+        from lingxi.dialogue.spatial import relative_phrase
+
+        self._ovd_candidates = list(candidates[:3])
+        self._ovd_index = 0
+        if not self._ovd_candidates:
+            self.clear_ovd()
+            self.state = DialogueState.IDLE
+            return DialogueTurn(
+                reply="开放词汇检测没有找到可靠的彩色方块候选。",
+                state=self.state, ovd_ui=self.ovd_ui_status())
+        c0 = self._ovd_candidates[0]
+        where = "桌上某个位置"
+        if c0.position is not None:
+            where = relative_phrase(c0.position, snapshot)
+        self._ovd_relative = where
+        self._set_ovd_conflict(c0.closed_overlap)
+        q = confirm_question(where, c0.closed_overlap, 0, len(self._ovd_candidates))
+        self.state = DialogueState.WAITING_OVD_CONFIRM
+        self._last_question = q
+        return DialogueTurn(reply=q, state=self.state, ovd_ui=self.ovd_ui_status())
+
+    def _handle_ovd_yes_no(self, yn: str, snapshot: list[dict]) -> DialogueTurn:
+        if yn == "no":
+            self._ovd_index += 1
+            if self._ovd_index >= len(self._ovd_candidates) or self._ovd_index >= 3:
+                self.clear_ovd()
+                return DialogueTurn(
+                    reply="好的，已清除开放词汇候选，不会执行抓取。",
+                    state=self.state, ovd_ui=self.ovd_ui_status())
+            from lingxi.dialogue.spatial import relative_phrase
+            c = self._ovd_candidates[self._ovd_index]
+            where = ("桌上某个位置" if c.position is None
+                     else relative_phrase(c.position, snapshot))
+            self._ovd_relative = where
+            self._set_ovd_conflict(c.closed_overlap)
+            q = confirm_question(where, c.closed_overlap, self._ovd_index,
+                                 len(self._ovd_candidates))
+            self._last_question = q
+            return DialogueTurn(reply=q, state=self.state, ovd_ui=self.ovd_ui_status())
+
+        # yes：绑定预加载 rubiks_01；确认前不产生 goals；学习问完再放行执行
+        confirmed = self._ovd_candidates[self._ovd_index]
+        self.confirmed_guest_id = GUEST_BIND_ID
+        self.confirmed_guest_position = (
+            list(confirmed.position) if confirmed.position is not None else None)
+        pending = self._ovd_pending
+        self._ovd_pending = None
+        self._ovd_candidates = []
+        self._ovd_index = 0
+        goals: list[TaskGoal] = []
+        if pending is not None:
+            target_id = pending.target_id
+            if (pending.action == ActionType.PLACE_IN and target_id is None
+                    and pending.target_query is not None):
+                tres = resolve_target(pending.target_query, snapshot)
+                if tres.status == ResolutionStatus.RESOLVED:
+                    target_id = tres.matched_id
+            if pending.action in (ActionType.PLACE_ON, ActionType.PLACE_NEXT_TO):
+                if pending.reference_query is not None:
+                    rres = resolve_reference(
+                        pending.reference_query, snapshot, exclude_id=GUEST_BIND_ID)
+                    if rres.status == ResolutionStatus.RESOLVED:
+                        target_id = rres.matched_id
+            goals = [TaskGoal(pending.action, GUEST_BIND_ID, target_id)]
+        self._deferred_goals = goals
+        learn_q = learning_question()
+        self.state = DialogueState.WAITING_LEARN_CONFIRM
+        self._last_question = learn_q
+        bind_note = (
+            f"已确认：将视觉候选绑定到预加载客座 {GUEST_BIND_ID}（OVD/未学会，"
+            f"{self._ovd_relative or '桌上'}）。"
+            "这是桌面单 guest 演示绑定，不是通用新物体关联。"
+        )
+        if self._ovd_conflict:
+            bind_note += f"此前{self._ovd_conflict}。"
+        return DialogueTurn(
+            reply=bind_note + learn_q, state=self.state, goals=[],
+            ovd_ui=self.ovd_ui_status())
+
+    def _handle_learn_yes_no(self, yn: str, snapshot: list[dict]) -> DialogueTurn:
+        goals = list(getattr(self, "_deferred_goals", []) or [])
+        self._deferred_goals = []
+        if yn == "yes":
+            self.learning_requested = True
+            ack = learning_ack_requested()
+        else:
+            self.learning_requested = False
+            ack = learning_ack_declined()
+        if goals:
+            self.state = DialogueState.READY_TO_EXECUTE
+            self._last_question = ""
+            descs = []
+            for g in goals:
+                if g.target_id:
+                    descs.append(f"把{describe(g.object_id)}放入{describe(g.target_id)}")
+                else:
+                    descs.append(f"抓取{describe(g.object_id)}")
+            act = ("好的。我将" + "，然后".join(descs)) if descs else ""
+            reply = ack + (act if act else "")
+            return DialogueTurn(reply=reply, state=self.state, goals=goals,
+                                ovd_ui=self.ovd_ui_status())
+        self.state = DialogueState.IDLE
+        self._last_question = ""
+        return DialogueTurn(reply=ack, state=self.state, ovd_ui=self.ovd_ui_status())
 
     # ---------------- 控制 ----------------
     def _handle_control(self, intent: UserIntent, snapshot: list[dict]) -> DialogueTurn:
@@ -535,6 +777,8 @@ class DialogueManager:
         self.state = DialogueState.IDLE
         self._queue = []
         self._last_question = ""
+        self.clear_ovd()
+        self._deferred_goals = []
 
     def clear_history(self):
         """场景重置时调用：历史里的场景事实已失效，一并清除。"""

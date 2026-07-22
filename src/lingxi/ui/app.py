@@ -422,6 +422,13 @@ class LingxiApp:
 
     def switch_scene(self, scene_cn: str):
         key = next((k for k, sp in SCENES.items() if sp.cn_name == scene_cn), "desk")
+        # 切场景清 OVD（不动作）
+        dm = getattr(self, "dm", None)
+        if dm is not None and hasattr(dm, "clear_ovd"):
+            dm.clear_ovd()
+        orch = getattr(self, "orch", None)
+        if orch is not None and hasattr(orch, "clear_ovd_runtime"):
+            orch.clear_ovd_runtime()
         self.logger.log("ui", "switch_scene", scene=key)
         with self._switch_lock:
             self._switching = True
@@ -469,25 +476,40 @@ class LingxiApp:
         rules = orch.standing_rules
         if rules:
             blocks.append("**持续任务**：" + "；".join(r.description for r in rules))
+        from lingxi.scene.catalog import (
+            UI_STATUS_HIDDEN_IDS,
+            display_names_for_ids,
+            object_display_tags,
+        )
+        snap = orch.snapshot()
+        # 编号仅按面板可见对象；料盒不进列表；不展示位置/inside/grasped
+        visible = [e for e in snap if e["id"] not in UI_STATUS_HIDDEN_IDS]
+        name_by_oid = display_names_for_ids([e["id"] for e in visible])
         obj_lines = ["**场景对象**："]
-        for e in orch.snapshot():
-            mark = ""
-            if e["state"].get("grasped"):
-                mark = "（夹爪中）"
-            elif e["state"].get("inside"):
-                mark = f"（在 {e['state']['inside']} 内）"
-            a = e["attributes"]
-            tags = [t for t, on in (("易碎", a.get("fragile")),
-                                    ("重", a.get("weight") == "heavy")) if on]
-            if a.get("mass_kg") is not None:
-                tags.append(f"质量 {float(a['mass_kg']):.3f}kg")
-            if a.get("max_supported_mass_kg") is not None:
-                tags.append(
-                    f"承重上限 {float(a['max_supported_mass_kg']):.3f}kg")
+        for e in visible:
+            tags = object_display_tags(e["id"], e.get("attributes") or {})
+            name = name_by_oid.get(e["id"], e["id"])
             if tags:
-                mark += " ⚠" + "/".join(tags)
-            obj_lines.append(f"- {e['id']} {mark}")
+                obj_lines.append(f"- {name}：{'｜'.join(tags)}")
+            else:
+                obj_lines.append(f"- {name}")
         blocks.append("\n".join(obj_lines))
+        # OVD UI 只读条（确认后相对位置 / 待采集；不触发推理）
+        dm = getattr(self, "dm", None)
+        status_fn = getattr(dm, "ovd_ui_status", None) if dm is not None else None
+        if callable(status_fn):
+            st = status_fn() or {}
+            if st.get("label"):
+                bits = [f"**开放词汇**：{st['label']}"]
+                if st.get("relative"):
+                    bits.append(f"位置：{st['relative']}")
+                if st.get("conflict"):
+                    bits.append(st["conflict"])
+                if st.get("learning"):
+                    bits.append(st["learning"])
+                if st.get("bind_note"):
+                    bits.append(st["bind_note"])
+                blocks.append("；".join(bits))
         return "\n\n".join(blocks)
 
     def _read_view_bundle(self) -> tuple[object, str, object]:
@@ -556,6 +578,30 @@ class LingxiApp:
             standing_replace = bool(getattr(turn, "standing_replace", False))
             goals = list(turn.goals)
             turn_state = turn.state
+            need_ovd = bool(getattr(turn, "need_ovd", False))
+
+            # OVD：所有者线程事件触发一次已预热 YOLOE，再喂回对话状态机
+            if need_ovd:
+                cands_box: list = []
+
+                def _ovd_owner():
+                    cands_box.extend(orch.run_ovd_once())
+
+                try:
+                    self._run_on_owner(_ovd_owner, name="lingxi-ovd", timeout=60.0)
+                except Exception as e:  # noqa: BLE001
+                    self.logger.log("ui", "ovd_failed", error=repr(e))
+                    dm.clear_ovd()
+                    replies = ["开放词汇检测失败，已清除候选，未执行抓取。"]
+                    need_ovd = False
+                if need_ovd:
+                    turn = dm.ingest_ovd_candidates(cands_box, snap)
+                    replies = [turn.reply]
+                    dm.amend_last_reply(turn.reply)
+                    goals = list(turn.goals)
+                    turn_state = turn.state
+                    if dm.confirmed_guest_id:
+                        orch.set_confirmed_guest(dm.confirmed_guest_id)
 
             def _apply(o):
                 local_replies = []
@@ -586,12 +632,34 @@ class LingxiApp:
                                 local_replies.append(
                                     "我正在忙，请先说'取消'再下达持续任务。")
                                 break
+                # 同步 OVD 确认态（抓取几何仍由技能读 actor 真值位姿）
+                o.set_confirmed_guest(dm.confirmed_guest_id)
                 if goals:
+                    if turn_state.value in ("waiting_ovd_confirm", "waiting_learn_confirm"):
+                        return ("extend", local_replies)
+                    plan_snap = list(snap)
+                    gid = dm.confirmed_guest_id
+                    if gid and not any(e["id"] == gid for e in plan_snap):
+                        pos = dm.confirmed_guest_position or [0.0, 0.0, 0.03]
+                        plan_snap.append({
+                            "id": gid,
+                            "category": "cube",
+                            "attributes": {
+                                "color": None, "shape": "rubiks",
+                                "ovd": True, "learned": False,
+                                "ui_label": "OVD/未学会",
+                            },
+                            "affordances": ["pickable"],
+                            "state": {
+                                "visible": True, "grasped": False,
+                                "position": list(pos),
+                                "inside": None,
+                            },
+                        })
                     errs, nok = [], 0
                     for goal in goals:
                         try:
-                            # 计划基于 begin 时快照；仅当 gen 未变才 submit
-                            plan = make_plan(goal, snap)
+                            plan = make_plan(goal, plan_snap)
                             o.submit(plan)
                             nok += 1
                         except PlanError as e:
@@ -599,8 +667,11 @@ class LingxiApp:
                     if errs and nok == 0:
                         return ("replace", errs)
                     local_replies.extend(errs)
-                    if turn_state.value != "waiting_clarification":
-                        dm.reset()
+                    if turn_state.value == "ready_to_execute":
+                        from lingxi.dialogue.manager import DialogueState
+                        dm._queue = []
+                        dm.state = DialogueState.IDLE
+                        dm._last_question = ""
                 return ("extend", local_replies)
 
             committed, payload = self._try_commit_control(gen, _apply)
@@ -717,6 +788,12 @@ class LingxiApp:
         return self._ctl(lambda o: o.resume(), "继续")
 
     def btn_cancel(self):
+        dm = getattr(self, "dm", None)
+        if dm is not None and hasattr(dm, "clear_ovd"):
+            dm.clear_ovd()
+        orch = getattr(self, "orch", None)
+        if orch is not None and hasattr(orch, "clear_ovd_runtime"):
+            orch.clear_ovd_runtime()
         return self._ctl(lambda o: o.cancel(), "取消")
 
     def btn_fault(self):

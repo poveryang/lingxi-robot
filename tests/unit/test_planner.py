@@ -101,10 +101,16 @@ class TestGraspedObject:
 
 
 class TestAttributeRules:
-    def test_place_on_fragile_rejected_with_alternative(self):
+    def test_place_on_fragile_allows_light_object(self):
+        """UI-SEM-01-R4：易碎/易破目标不再一律禁放，轻物可叠。"""
         goal = TaskGoal(ActionType.PLACE_ON, "apple_01", "plate_01")
-        with pytest.raises(PlanError, match="易碎"):
-            make_plan(goal, _snapshot())
+        plan = make_plan(goal, _snapshot())
+        assert [s.skill for s in plan.steps] == ["pick", "place_on", "verify"]
+
+    def test_place_on_breakable_rejects_heavy(self):
+        with pytest.raises(PlanError, match="易破"):
+            make_plan(TaskGoal(ActionType.PLACE_ON, "safe_can_01", "gelatin_box_01"),
+                      _snapshot())
 
     def test_real_mass_exceeds_plate_capacity_rejected_with_numbers(self):
         goal = TaskGoal(ActionType.PLACE_ON, "safe_can_01", "plate_01")
@@ -112,13 +118,17 @@ class TestAttributeRules:
                 PlanError, match=r"0\.408528kg.*0\.30kg.*旁边或盒子"):
             make_plan(goal, _snapshot())
 
-    def test_taught_fragile_takes_effect(self):
+    def test_taught_fragile_rejects_heavy_only(self):
         from lingxi.scene.catalog import clear_taught_attributes, teach_attributes
         try:
-            teach_attributes("banana_01", {"fragile": True})
+            teach_attributes("apple_01", {"fragile": True})
             with pytest.raises(PlanError, match="易碎"):
-                make_plan(TaskGoal(ActionType.PLACE_ON, "apple_01", "banana_01"),
+                make_plan(TaskGoal(ActionType.PLACE_ON, "safe_can_01", "apple_01"),
                           _snapshot())
+            plan = make_plan(
+                TaskGoal(ActionType.PLACE_ON, "gelatin_box_01", "apple_01"),
+                _snapshot())
+            assert [s.skill for s in plan.steps] == ["pick", "place_on", "verify"]
         finally:
             clear_taught_attributes()
 

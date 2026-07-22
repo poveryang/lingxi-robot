@@ -30,9 +30,11 @@ SCENES: dict[str, SceneSpec] = {
         cn_name="桌面协作",
         description=(
             "桌面场景：果冻盒、香蕉、苹果、午餐肉罐头和不可抓取的易碎盘，"
-            "左边灰色盒子和右边黄色盒子。"),
-        ui_hint="试试：把香蕉放进左边盒子；把罐头放到易碎盘上会怎样？",
+            "左边灰色盒子和右边黄色盒子；另有未学会的客座魔方（需 OVD 确认后才能操作，"
+            "演示绑定预加载 rubiks_01，非通用新物体关联）。"),
+        ui_hint="试试：把香蕉放进左边盒子；或说「把魔方/彩色方块放进右边盒子」触发 OVD 确认。",
         perception="rgbd_model",
+        env_kwargs={"guest_object": True},
     ),
     "conveyor": SceneSpec(
         key="conveyor",

@@ -18,3 +18,6 @@ def test_guest_spawn_flag_in_scene_kwargs():
     assert "rubiks_01" not in ds.OBJECT_LAYOUT
     assert "safe_can_01" in ds.OBJECT_LAYOUT
     assert "plate_01" in ds.OBJECT_LAYOUT
+    # OVD-01-A：离线枚举选定；不得改 front_camera/主布局
+    assert ds.GUEST_LAYOUT["rubiks_01"] == (-0.02, 0.18)
+    assert ds.GUEST_DEMO_SEED == 33

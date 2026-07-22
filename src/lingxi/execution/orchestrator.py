@@ -122,15 +122,35 @@ class Orchestrator:
         self._snap_counter = 0
         self._owner_tid: Optional[int] = None
         self._started = False
+        # OVD：已确认才放行的 guest id；未确认不进闭集 snapshot
+        self._confirmed_guest_ids: set[str] = set()
+        self._ovd_detector = None
+        self._ovd_ui: dict = {}
         session.step_listeners.append(self._refresh_snapshot)
         if auto_start:
             self.start()
 
     # ---------------- 快照（跨线程安全读） ----------------
+    def _filter_snapshot(self, snap: list[dict]) -> list[dict]:
+        from lingxi.perception.ovd import filter_unconfirmed_guests
+        filtered = filter_unconfirmed_guests(snap, self._confirmed_guest_ids)
+        # 确认后的 guest 打上 OVD/未学会 标记（UI 只读）
+        out = []
+        for e in filtered:
+            if e["id"] in self._confirmed_guest_ids:
+                e = dict(e)
+                attrs = dict(e.get("attributes") or {})
+                attrs["ovd"] = True
+                attrs["learned"] = False
+                attrs["ui_label"] = "OVD/未学会"
+                e["attributes"] = attrs
+            out.append(e)
+        return out
+
     def _refresh_snapshot(self):
         self._snap_counter += 1
         if self._snap_counter % 10 == 0:
-            snap = self.session.world.snapshot()
+            snap = self._filter_snapshot(self.session.world.snapshot())
             with self._lock:
                 self._snapshot = snap
                 self._owner_tid = threading.get_ident()
@@ -141,7 +161,7 @@ class Orchestrator:
         self.session.capture_frame()
         if not self.session.recording:
             self.session.frames.clear()
-        snap = self.session.world.snapshot()
+        snap = self._filter_snapshot(self.session.world.snapshot())
         with self._lock:
             self._snapshot = snap
 
@@ -150,6 +170,7 @@ class Orchestrator:
         if self._started:
             return
         self.publish_view()
+        self._warmup_ovd_if_guest()
         self._started = True
         if self._continuous:
             self._start_monitor()
@@ -158,6 +179,73 @@ class Orchestrator:
         """任意线程只读带锁缓存——永不触发 world.snapshot / RGBD / YOLO。"""
         with self._lock:
             return list(self._snapshot)
+
+    def set_confirmed_guest(self, object_id: str | None):
+        """对话确认/清理后同步；仅影响 snapshot 过滤。"""
+        with self._lock:
+            if object_id:
+                self._confirmed_guest_ids = {object_id}
+            else:
+                self._confirmed_guest_ids = set()
+
+    def clear_ovd_runtime(self):
+        """reset/切场景：清确认 guest 与 UI 态。"""
+        with self._lock:
+            self._confirmed_guest_ids = set()
+            self._ovd_ui = {}
+
+    def _warmup_ovd_if_guest(self):
+        """桌面 guest 场景：启动时预热一次 YOLOE（事件触发路径）。"""
+        base = getattr(self.session, "base_env", None)
+        if base is None or not getattr(base, "guest_object", False):
+            return
+        try:
+            from lingxi.perception.ovd import OpenWorldDetector
+            det = OpenWorldDetector()
+            ms = det.warmup()
+            self._ovd_detector = det
+            self._emit("say", f"开放词汇检测已预热（{ms:.0f} ms）。", chatter=True)
+        except Exception as e:  # noqa: BLE001
+            self._ovd_detector = None
+            if self.logger:
+                self.logger.log("ovd", "warmup_failed", error=repr(e))
+
+    def run_ovd_once(self) -> list:
+        """所有者线程事件触发：取 RGBD → YOLOE raw top-3 + 闭集冲突附带。
+
+        不使用 GT/actor ID 排序或选择。
+        """
+        if threading.get_ident() != self._owner_tid and self._owner_tid is not None:
+            # 允许在尚未记录 owner 时由当前生命周期线程调用
+            pass
+        from lingxi.perception.ovd import OpenWorldDetector, run_ovd_on_rgb
+        from lingxi.perception.rgbd import capture_rgbd
+
+        if self._ovd_detector is None:
+            self._ovd_detector = OpenWorldDetector()
+            self._ovd_detector.warmup()
+        rgb, depth_m, E, K = capture_rgbd(self.session.env, "front_camera")
+        closed_model = None
+        world = self.session.world
+        model = getattr(world, "_model", None)
+        if model is not None:
+            try:
+                model._ensure_model()
+                closed_model = model._model
+            except Exception:  # noqa: BLE001
+                closed_model = None
+        cands = run_ovd_on_rgb(
+            self._ovd_detector, closed_model, rgb,
+            depth_m=depth_m, K=K, E=E)
+        if self.logger:
+            from lingxi.perception.ovd import candidate_to_public_dict
+            self.logger.log(
+                "ovd", "event_detect",
+                n=len(cands),
+                candidates=[candidate_to_public_dict(c) for c in cands],
+                uses_gt=False,
+            )
+        return cands
 
     def force_snapshot_refresh(self):
         """丢弃陈旧缓存并重采。仅限所有者线程（或已停监控的生命周期窗口）。"""
