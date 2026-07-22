@@ -509,7 +509,23 @@ class LingxiApp:
                     bits.append(st["learning"])
                 if st.get("bind_note"):
                     bits.append(st["bind_note"])
+                if st.get("enroll_ready"):
+                    bits.append("可点「开始采集」")
                 blocks.append("；".join(bits))
+        # ENROLL 进度（只读带锁快照）
+        ep_fn = getattr(orch, "enrollment_progress", None)
+        if callable(ep_fn):
+            ep = ep_fn() or {}
+            if ep.get("state") and ep.get("state") != "idle":
+                faces = ep.get("n_faces", 0)
+                blocks.append(
+                    f"**在线采集**：{ep.get('state')}｜"
+                    f"轮次 {ep.get('round_idx', 0)+1}/{ep.get('n_rounds', 0)}｜"
+                    f"视点 {ep.get('view_idx', 0)+1}/{ep.get('n_views', 0)}｜"
+                    f"有效 {ep.get('valid_frames', 0)} / 丢弃 {ep.get('discarded_frames', 0)}｜"
+                    f"holdout {ep.get('holdout_frames', 0)}｜面 {faces}｜"
+                    f"{ep.get('message', '')}"
+                )
         return "\n\n".join(blocks)
 
     def _read_view_bundle(self) -> tuple[object, str, object]:
@@ -792,9 +808,56 @@ class LingxiApp:
         if dm is not None and hasattr(dm, "clear_ovd"):
             dm.clear_ovd()
         orch = getattr(self, "orch", None)
-        if orch is not None and hasattr(orch, "clear_ovd_runtime"):
-            orch.clear_ovd_runtime()
+        if orch is not None:
+            ep = getattr(orch, "enrollment_progress", lambda: {})()
+            if ep.get("state") in ("running", "cancelling"):
+                return self._ctl(lambda o: o.cancel_enrollment(), "取消采集")
+            if hasattr(orch, "clear_ovd_runtime"):
+                orch.clear_ovd_runtime()
         return self._ctl(lambda o: o.cancel(), "取消")
+
+    def btn_enroll_start(self):
+        """学习待采集后启动腕部环拍；UI 不直接 render。"""
+        ok, gen, orch, dm, _snap = self._try_begin_control()
+        if not ok:
+            self._append("assistant", "场景不可用，无法开始采集。")
+            return self.history()
+        if dm is None or not getattr(dm, "learning_requested", False):
+            self._append("assistant", "尚未进入待采集状态（请先 OVD 确认并同意学习）。")
+            return self.history()
+        name = getattr(dm, "enroll_display_name", None) or "魔方"
+        try:
+            slug = dm.set_enroll_name(name)
+        except ValueError as e:
+            self._append("assistant", f"采集名称非法：{e}")
+            return self.history()
+
+        def _start(o):
+            return o.start_enrollment(slug, name)
+
+        committed, payload = self._try_commit_control(gen, _start)
+        if not committed:
+            self._append("assistant", str(payload))
+            return self.history()
+        success, msg = payload if isinstance(payload, tuple) else (False, str(payload))
+        self._append("assistant", msg if success else f"无法开始采集：{msg}")
+        return self.history()
+
+    def btn_enroll_cancel(self):
+        return self._ctl(lambda o: o.cancel_enrollment(), "取消采集")
+
+    def enroll_panels(self):
+        """只读腕相机 / 点云快照；永不 render。"""
+        mode, gen, session, orch, _ = self._capture_read_refs()
+        if mode != "ok" or orch is None:
+            return None, None
+        imgs_fn = getattr(orch, "enrollment_images", None)
+        if not callable(imgs_fn):
+            return None, None
+        wrist, cloud = imgs_fn()
+        if not self._read_still_current(gen, session, orch):
+            return None, None
+        return wrist, cloud
 
     def btn_fault(self):
         ok, gen, orch, dm, snap = self._try_begin_control()
@@ -915,10 +978,10 @@ class LingxiApp:
         mode, gen, session, orch, events = self._capture_read_refs()
         if mode == "switching":
             return (self.history(), None, "**机器人状态**：场景切换中……", None,
-                    gr.skip())
+                    gr.skip(), None, None)
         if mode != "ok":
             return (self.history(), None, "**机器人状态**：场景不可用，请重新切换", None,
-                    gr.skip())
+                    gr.skip(), None, None)
         # 事件搬运用捕获的 events 引用；若已换代则跳过
         if events is not None and self._read_still_current(gen, session, orch):
             while events:
@@ -930,8 +993,9 @@ class LingxiApp:
                                          daemon=True).start()
         self._maybe_ask_low_conf()
         frame, status, percep = self._read_view_bundle()
+        wrist, cloud = self.enroll_panels()
         tts = self._tts_out.popleft() if self._tts_out else gr.skip()
-        return (self.history(), frame, status, percep, tts)
+        return (self.history(), frame, status, percep, tts, wrist, cloud)
 
     def _maybe_ask_low_conf(self):
         """O1：空闲且感知有低置信检测时，用相对空间话术主动问询（每会话最多一次）。"""
@@ -995,6 +1059,13 @@ def build_app(seed: int = 42) -> gr.Blocks:
         with gr.Row():
             b_fault = gr.Button("💥 注入失败", scale=0, min_width=140)
             b_reset = gr.Button("🔄 重置场景", scale=0, min_width=140)
+            b_enroll = gr.Button("📷 开始采集", scale=0, min_width=140)
+            b_enroll_cancel = gr.Button("⏹ 取消采集", scale=0, min_width=140)
+        with gr.Row(equal_height=True):
+            wrist_img = gr.Image(label="腕部相机（采集）", format=UI_IMAGE_FORMAT,
+                                 interactive=False, scale=2)
+            cloud_img = gr.Image(label="融合点云快照", format=UI_IMAGE_FORMAT,
+                                 interactive=False, scale=2)
         # ---- 语音输入 → 播报 → 文本输入（回落）→ 对话记录（可折叠） ----
         mic = gr.Audio(sources=["microphone"], type="numpy", streaming=True,
                        label="🎤 点一次开启常听模式：直接说话，停顿约 1 秒自动发送")
@@ -1007,11 +1078,14 @@ def build_app(seed: int = 42) -> gr.Blocks:
         mic.stream(app.voice_stream, mic, None, stream_every=0.3)
         b_fault.click(app.btn_fault, None, chat)
         b_reset.click(app.btn_reset, None, chat)
+        b_enroll.click(app.btn_enroll_start, None, chat)
+        b_enroll_cancel.click(app.btn_enroll_cancel, None, chat)
         scene_dd.change(app.switch_scene, scene_dd, [chat, camera, status])
         scene_dd.change(lambda cn: next(sp.ui_hint for sp in SCENES.values()
                                         if sp.cn_name == cn), scene_dd, hint_md)
         timer = gr.Timer(TIMER_INTERVAL_S)  # 只读 latest-frame，不排队补旧帧
-        timer.tick(app.tick, None, [chat, camera, status, percep, reply_audio],
+        timer.tick(app.tick, None,
+                   [chat, camera, status, percep, reply_audio, wrist_img, cloud_img],
                    queue=False)
     return demo
 

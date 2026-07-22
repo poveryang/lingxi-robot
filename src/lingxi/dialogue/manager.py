@@ -138,6 +138,8 @@ class DialogueManager:
         self.confirmed_guest_id: Optional[str] = None
         self.confirmed_guest_position: Optional[list[float]] = None
         self.learning_requested: bool = False
+        self.enroll_display_name: Optional[str] = None
+        self.enroll_slug: Optional[str] = None
         self._ovd_relative: str = ""
         self._ovd_conflict: str = ""
         self._ovd_conflict_definite: bool = False
@@ -607,6 +609,9 @@ class DialogueManager:
                 "relative": self._ovd_relative,
                 "learning": learn,
                 "learning_requested": self.learning_requested,
+                "enroll_ready": bool(self.learning_requested),
+                "enroll_display_name": self.enroll_display_name or "魔方",
+                "enroll_slug": self.enroll_slug or "rubiks",
                 "bind_note": "桌面单 guest 演示绑定预加载 rubiks_01，非通用新物体关联",
                 **conflict_bits,
             }
@@ -617,9 +622,11 @@ class DialogueManager:
                 "total": len(self._ovd_candidates),
                 "relative": self._ovd_relative,
                 "learning_requested": False,
+                "enroll_ready": False,
                 **conflict_bits,
             }
         return {"label": None, "learning_requested": self.learning_requested,
+                "enroll_ready": bool(self.learning_requested),
                 "known_instance_id": None}
 
     def clear_ovd(self):
@@ -630,6 +637,8 @@ class DialogueManager:
         self.confirmed_guest_id = None
         self.confirmed_guest_position = None
         self.learning_requested = False
+        self.enroll_display_name = None
+        self.enroll_slug = None
         self._ovd_relative = ""
         self._ovd_conflict = ""
         self._ovd_conflict_definite = False
@@ -726,9 +735,15 @@ class DialogueManager:
         self._deferred_goals = []
         if yn == "yes":
             self.learning_requested = True
+            # 名称/slug 走程序侧白名单，不把任意用户字符串写进路径
+            from lingxi.perception.enrollment import sanitize_enroll_slug
+            self.enroll_display_name = "魔方"
+            self.enroll_slug = sanitize_enroll_slug("魔方")
             ack = learning_ack_requested()
         else:
             self.learning_requested = False
+            self.enroll_display_name = None
+            self.enroll_slug = None
             ack = learning_ack_declined()
         if goals:
             self.state = DialogueState.READY_TO_EXECUTE
@@ -746,6 +761,14 @@ class DialogueManager:
         self.state = DialogueState.IDLE
         self._last_question = ""
         return DialogueTurn(reply=ack, state=self.state, ovd_ui=self.ovd_ui_status())
+
+    def set_enroll_name(self, display_name: str) -> str:
+        """UI 侧选名：仅白名单 alias；返回 slug。"""
+        from lingxi.perception.enrollment import sanitize_enroll_slug
+        slug = sanitize_enroll_slug(display_name)
+        self.enroll_display_name = display_name.strip() or "魔方"
+        self.enroll_slug = slug
+        return slug
 
     # ---------------- 控制 ----------------
     def _handle_control(self, intent: UserIntent, snapshot: list[dict]) -> DialogueTurn:

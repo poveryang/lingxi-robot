@@ -175,12 +175,14 @@ def confirm_question(relative_where: str, overlap: ClosedOverlap | None,
 
 
 def learning_question() -> str:
-    return "要作为新物体学习吗？（采集与训练尚未实现；选「是」仅进入待采集状态）"
+    return ("要作为新物体学习吗？"
+            "选「是」后请在界面点「开始采集」；训练/热载入仍须下一卡 TRAIN-LITE。")
 
 
 def learning_ack_requested() -> str:
-    return ("已记下学习请求（待采集）。"
-            "采集与增量训练尚未实现，当前仅标记待采集，不会加载新检测类。")
+    return ("已记下学习请求（learning_requested/待采集）。"
+            "请点界面「开始采集」启动腕部环拍+翻面采集；"
+            "本步不会训练或热载入新检测类。")
 
 
 def learning_ack_declined() -> str:

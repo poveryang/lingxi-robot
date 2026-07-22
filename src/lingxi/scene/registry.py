@@ -34,7 +34,8 @@ SCENES: dict[str, SceneSpec] = {
             "演示绑定预加载 rubiks_01，非通用新物体关联）。"),
         ui_hint="试试：把香蕉放进左边盒子；或说「把魔方/彩色方块放进右边盒子」触发 OVD 确认。",
         perception="rgbd_model",
-        env_kwargs={"guest_object": True},
+        # guest + 腕部相机：ENROLL-CAP 环拍需要 hand_camera；不改 front/灯光域
+        env_kwargs={"guest_object": True, "wrist_camera": True},
     ),
     "conveyor": SceneSpec(
         key="conveyor",

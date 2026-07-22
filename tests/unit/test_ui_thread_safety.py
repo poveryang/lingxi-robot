@@ -192,7 +192,7 @@ def test_t4_switching_tick_returns_status_without_env():
     session.env.render_calls.clear()
     session.world.snapshot_calls.clear()
     app._switching = True
-    hist, frame, status, percep, tts = app.tick()
+    hist, frame, status, percep, tts, *_rest = app.tick()
     assert frame is None
     assert "场景切换中" in status
     assert percep is None
@@ -512,7 +512,7 @@ def test_t6_blocks_delete_cache_and_timer_queue_false():
     assert demo.delete_cache == (60, 120)
     assert recorded["timer_queue"] is False
     assert recorded["timer_interval"] == 0.04
-    assert image_mock.call_count == 2
+    assert image_mock.call_count == 4  # 全局 + RGBD + 腕相机 + 点云快照
     assert all(call.kwargs["format"] == "jpeg" for call in image_mock.call_args_list)
 
 

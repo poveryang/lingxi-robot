@@ -126,6 +126,11 @@ class Orchestrator:
         self._confirmed_guest_ids: set[str] = set()
         self._ovd_detector = None
         self._ovd_ui: dict = {}
+        # ENROLL-CAP：采集进度带锁；动作只在所有者线程
+        from lingxi.perception.enrollment import EnrollmentStateStore
+        self._enroll_store = EnrollmentStateStore()
+        self._enroll_thread: Optional[threading.Thread] = None
+        self._enroll_cancel = threading.Event()
         session.step_listeners.append(self._refresh_snapshot)
         if auto_start:
             self.start()
@@ -193,6 +198,98 @@ class Orchestrator:
         with self._lock:
             self._confirmed_guest_ids = set()
             self._ovd_ui = {}
+        self._enroll_cancel.set()
+        self._enroll_store.reset()
+
+    def enrollment_progress(self) -> dict:
+        """任意线程只读采集进度（不含大图）。"""
+        return self._enroll_store.get()
+
+    def enrollment_images(self) -> tuple:
+        """任意线程只读腕相机/点云快照副本。"""
+        return self._enroll_store.get_images()
+
+    def start_enrollment(self, slug: str, display_name: str = "魔方") -> tuple[bool, str]:
+        """UI 发开始：所有者线程跑采集；不开启任务录像缓冲。"""
+        from lingxi.perception.enrollment import (
+            EnrollmentConfig,
+            run_enrollment,
+            sanitize_enroll_slug,
+        )
+        try:
+            slug = sanitize_enroll_slug(slug)
+        except ValueError as e:
+            return False, str(e)
+        with self._lock:
+            if self.state in (RobotState.EXECUTING, RobotState.PAUSED,
+                            RobotState.CANCELLING):
+                return False, "机器人正忙，请先完成或取消当前任务再采集。"
+            if self._enroll_thread is not None and self._enroll_thread.is_alive():
+                return False, "采集已在进行中。"
+            self.state = RobotState.EXECUTING
+            self._enroll_cancel.clear()
+            self.control.reset()
+        self._emit("say", f"开始采集新物体「{display_name}」（slug={slug}）…")
+
+        def _run():
+            self._owner_tid = threading.get_ident()
+            self.session.recording = False
+            self.session.external_recording = False
+            try:
+                result = run_enrollment(
+                    self.session,
+                    slug=slug,
+                    display_name=display_name,
+                    store=self._enroll_store,
+                    config=EnrollmentConfig(),
+                    cancel_check=lambda: self._enroll_cancel.is_set(),
+                )
+                if result.get("cancelled"):
+                    self._emit("say", "采集已取消并安全放回。")
+                elif result.get("ok"):
+                    m = result.get("manifest") or {}
+                    self._emit(
+                        "say",
+                        f"采集完成：有效 {m.get('valid_frames')} 帧，"
+                        f"holdout {m.get('holdout_frames')}，"
+                        f"面 {m.get('n_faces')}，"
+                        f"标签来源 {m.get('training_label_source')}。"
+                        f"目录 {result.get('dataset_dir')}",
+                    )
+                else:
+                    err = result.get("error") or "指标未完全达标"
+                    self._emit("say", f"采集结束但未完全达标：{err}")
+            except Exception as e:  # noqa: BLE001
+                self._enroll_store.update(
+                    state="failed", error=repr(e), message=f"采集异常: {e}")
+                self._emit("say", f"采集失败：{e}")
+            finally:
+                self.session.recording = False
+                self.session.external_recording = False
+                with self._lock:
+                    self.state = RobotState.IDLE
+                    self._enroll_thread = None
+                if self._continuous and not self._monitor_alive:
+                    self._start_monitor()
+
+        self._enroll_thread = threading.Thread(
+            target=_run, name="lingxi-enroll", daemon=True)
+        self._enroll_thread.start()
+        return True, "采集已启动"
+
+    def cancel_enrollment(self) -> bool:
+        """UI 发取消：置位取消并走 control.cancel；放回由 run_enrollment 收尾。"""
+        with self._lock:
+            alive = (self._enroll_thread is not None
+                     and self._enroll_thread.is_alive())
+            if not alive:
+                return self.cancel()
+            self.state = RobotState.CANCELLING
+            self._enroll_cancel.set()
+        self.control.request_cancel()
+        self._enroll_store.update(state="cancelling", message="取消请求已发送")
+        self._emit("say", "正在取消采集并安全放回…")
+        return True
 
     def _warmup_ovd_if_guest(self):
         """桌面 guest 场景：启动时预热一次 YOLOE（事件触发路径）。"""
@@ -937,6 +1034,10 @@ class Orchestrator:
 
     def close(self):
         # 常开监控线程必须先停再关（否则 env.close 时线程还在步进仿真）
+        self._enroll_cancel.set()
+        if self._enroll_thread is not None and self._enroll_thread.is_alive():
+            self.control.request_cancel()
+            self._enroll_thread.join(60)
         self._continuous = False
         if self._monitor_alive:
             self.control.request_cancel()

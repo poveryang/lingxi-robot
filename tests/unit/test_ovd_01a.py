@@ -150,14 +150,16 @@ def test_confirm_then_learning_requested_no_fake_train():
     t2 = dm.handle("是", snap)
     assert dm.learning_requested is True
     ack = learning_ack_requested()
-    assert "尚未实现" in ack
-    assert "尚未实现" in t2.reply
+    assert "待采集" in ack
+    assert "开始采集" in ack
     assert "待采集" in t2.reply
+    assert "开始采集" in t2.reply
     # 禁止伪称训练/热载入完成
     assert "训练完成" not in t2.reply
     assert "已经学会" not in t2.reply
     assert "已热载入" not in t2.reply
-    assert "加载新检测类" in t2.reply  # 明示「不会加载」
+    assert "不会训练" in t2.reply or "不会训练或热载入" in t2.reply
+    assert dm.enroll_slug == "rubiks"
     # 学习答完才放行 goals
     assert len(t2.goals) == 1
     assert t2.goals[0].object_id == GUEST_BIND_ID

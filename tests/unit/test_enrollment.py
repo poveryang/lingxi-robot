@@ -1,0 +1,207 @@
+"""ENROLL-CAP-01：slug 白名单、影子质量门、取消路径、线程只读边界。"""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+from lingxi.perception.enrollment import (
+    ENROLL_NAME_ALIASES,
+    EnrollmentProgress,
+    EnrollmentStateStore,
+    OccupancyVolume,
+    binary_mask_to_yolo_line,
+    depth_crop_mask,
+    enroll_dataset_dir,
+    estimate_occupancy_volume,
+    exclude_robot_from_mask,
+    face_up_index,
+    fuse_point_clouds,
+    mask_iou,
+    project_points_hidden_surface,
+    quality_gate_recon,
+    sanitize_enroll_slug,
+)
+
+
+def test_sanitize_slug_whitelist_and_traversal():
+    assert sanitize_enroll_slug("魔方") == "rubiks"
+    assert sanitize_enroll_slug("星际魔方") == "star_rubiks"
+    assert sanitize_enroll_slug("rubiks") == "rubiks"
+    with pytest.raises(ValueError):
+        sanitize_enroll_slug("../etc/passwd")
+    with pytest.raises(ValueError):
+        sanitize_enroll_slug("foo/bar")
+    with pytest.raises(ValueError):
+        sanitize_enroll_slug("未知物品名XYZ")
+    # 所有 alias 值均合法
+    for slug in set(ENROLL_NAME_ALIASES.values()):
+        assert sanitize_enroll_slug(slug) == slug
+
+
+def test_enroll_dataset_dir_no_escape(tmp_path):
+    d = enroll_dataset_dir(tmp_path, "rubiks")
+    assert d.name == "enroll_rubiks"
+    assert d.parent == tmp_path
+    with pytest.raises(ValueError):
+        enroll_dataset_dir(tmp_path, "../x")
+
+
+def test_occupancy_and_depth_crop_roundtrip():
+    h, w = 48, 64
+    depth = np.full((h, w), 0.5, dtype=np.float32)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[20:30, 25:40] = 255
+    K = np.array([[100.0, 0, 32], [0, 100.0, 24], [0, 0, 1]], dtype=np.float64)
+    E = np.eye(4, dtype=np.float64)
+    # 相机在 z=0 看 +z；构造使世界点 z>desk
+    E[:3, 3] = [0, 0, 0]
+    vol = estimate_occupancy_volume(depth, mask, K, E, desk_z=-1.0, desk_eps=0.0)
+    assert vol is not None
+    crop = depth_crop_mask(depth, K, E, vol, desk_z=-1.0, desk_eps=0.0)
+    assert crop.shape == (h, w)
+    assert int((crop > 0).sum()) > 0
+
+
+def test_fuse_and_project_hidden_surface():
+    pts = np.array([[0.0, 0.0, 0.05], [0.01, 0.0, 0.05], [0.0, 0.01, 0.06]],
+                   dtype=np.float64)
+    fused = fuse_point_clouds([pts, pts + 0.001])
+    assert len(fused) >= 3
+    K = np.array([[200.0, 0, 32], [0, 200.0, 24], [0, 0, 1]], dtype=np.float64)
+    E = np.eye(4, dtype=np.float64)
+    mask = project_points_hidden_surface(fused, K, E, (48, 64))
+    assert mask.shape == (48, 64)
+
+
+def test_quality_gate_and_iou():
+    a = np.zeros((20, 20), dtype=np.uint8)
+    b = np.zeros((20, 20), dtype=np.uint8)
+    a[5:15, 5:15] = 255
+    b[5:15, 5:15] = 255
+    assert mask_iou(a, b) == 1.0
+    ok, st = quality_gate_recon([0.9, 0.88, 0.86, 0.92])
+    assert ok and st["pass"]
+    ok2, st2 = quality_gate_recon([0.9, 0.5, 0.5, 0.5])
+    assert not ok2
+
+
+def test_exclude_robot_pixels_from_gt_mask():
+    seg = np.zeros((10, 10), dtype=np.int32)
+    seg[2:8, 2:8] = 7  # target
+    seg[0:3, 0:3] = 99  # robot overlap corner
+    m = exclude_robot_from_mask(seg, 7, {99})
+    assert m[1, 1] == 0
+    assert m[5, 5] == 255
+    lines = binary_mask_to_yolo_line(m, 0, min_pixels=4)
+    assert lines and lines[0].startswith("0 ")
+
+
+def test_face_up_index_stable():
+    # identity → +z up → index 0
+    assert face_up_index([1, 0, 0, 0]) == 0
+
+
+def test_progress_store_thread_safe_read():
+    store = EnrollmentStateStore()
+    store.update(state="running", valid_frames=3, wrist_rgb=np.zeros((4, 4, 3), np.uint8))
+    errs = []
+
+    def reader():
+        for _ in range(50):
+            d = store.get()
+            wr, cp = store.get_images()
+            if d["valid_frames"] < 0:
+                errs.append("bad")
+            if wr is not None and wr.shape != (4, 4, 3):
+                errs.append("shape")
+
+    threads = [threading.Thread(target=reader) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for i in range(20):
+        store.update(valid_frames=i, message=f"m{i}")
+    for t in threads:
+        t.join()
+    assert not errs
+
+
+def test_orchestrator_start_enrollment_rejects_bad_slug_and_busy():
+    from lingxi.execution.orchestrator import Orchestrator, RobotState
+
+    session = MagicMock()
+    session.control = MagicMock()
+    session.control.reset = MagicMock()
+    session.control.request_cancel = MagicMock()
+    session.step_listeners = []
+    session.recording = False
+    session.external_recording = False
+    session.world = MagicMock()
+    session.world.snapshot = MagicMock(return_value=[])
+    session.capture_frame = MagicMock()
+    session.get_frame_generation = MagicMock(return_value=0)
+    session.frames = MagicMock()
+    session.frames.clear = MagicMock()
+
+    orch = Orchestrator(session, auto_start=False, continuous=False)
+    orch._started = True
+    orch.state = RobotState.IDLE
+    ok, msg = orch.start_enrollment("../bad", "x")
+    assert not ok
+    assert "路径" in msg or "非法" in msg or "未注册" in msg
+
+    orch.state = RobotState.EXECUTING
+    ok2, msg2 = orch.start_enrollment("rubiks", "魔方")
+    assert not ok2
+    assert "忙" in msg2
+
+
+def test_cancel_enrollment_sets_flags():
+    from lingxi.execution.orchestrator import Orchestrator, RobotState
+
+    session = MagicMock()
+    session.control = MagicMock()
+    session.control.request_cancel = MagicMock()
+    session.step_listeners = []
+    session.recording = False
+    session.world = MagicMock()
+    session.world.snapshot = MagicMock(return_value=[])
+    session.capture_frame = MagicMock()
+    session.get_frame_generation = MagicMock(return_value=0)
+    session.frames = MagicMock()
+    session.frames.clear = MagicMock()
+
+    orch = Orchestrator(session, auto_start=False)
+    orch._started = True
+    orch.state = RobotState.EXECUTING
+    # 伪造活着的采集线程
+    fake = threading.Thread(target=lambda: None)
+    orch._enroll_thread = fake
+    # thread not started → is_alive False；直接置位测试 cancel 路径的 Event
+    orch._enroll_cancel.clear()
+    # 手动模拟 alive
+    class _T:
+        def is_alive(self):
+            return True
+    orch._enroll_thread = _T()
+    assert orch.cancel_enrollment() is True
+    assert orch._enroll_cancel.is_set()
+    session.control.request_cancel.assert_called()
+    assert orch.enrollment_progress()["state"] == "cancelling"
+
+
+def test_ui_enroll_start_requires_learning_requested():
+    from lingxi.ui.app import LingxiApp
+
+    app = LingxiApp.__new__(LingxiApp)
+    app._append = lambda role, content: setattr(app, "_last", content)
+    app.history = lambda: [{"role": "assistant", "content": getattr(app, "_last", "")}]
+    app._try_begin_control = lambda: (
+        True, 1, MagicMock(), SimpleNamespace(learning_requested=False), [])
+    out = LingxiApp.btn_enroll_start(app)
+    assert "待采集" in app._last
