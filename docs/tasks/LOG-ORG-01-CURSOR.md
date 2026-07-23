@@ -57,5 +57,11 @@
 ## 交付段（Cursor 回写）
 
 - 实现摘要 / 实际涉及文件：
+- `src/lingxi/obs.py`：`new_session_logger` 改为默认写入 `LOG_DIR/"sessions"`，新增 `base_dir: Path | None = None` 注入参数；文件名改为 `{prefix}_{YYYYMMDD_HHMMSS}_{uid}.jsonl`（`uid` 为 6 位 hex），保持 `JsonlLogger` 与 JSONL 记录结构不变。
+- `src/lingxi/obs.py`：新增 `migrate_legacy_session_logs(root, dest) -> int`，仅迁移 `root` 顶层 `ui_*.jsonl` / `session_*.jsonl` 到 `dest`，已存在目标文件时跳过，支持重复调用（幂等）。
+- `tests/unit/test_obs_sessions.py`（新增）：覆盖 T1-T5（注入目录、JSONL 字段兼容、同目录多实例唯一命名、legacy 迁移幂等、默认目录落点）。
 - 测试结果（新增 + 回归）：
+- `uv run pytest -q tests/unit/test_obs_sessions.py`：`5 passed`。
+- `uv run pytest -q`：`351 passed, 56 deselected`（全绿）。
 - 遗留/待 Fable5 决策：
+- 无。当前未在启动流程自动触发迁移函数；如需“启动即迁移（失败不阻断）”可由后续任务明确接入点。

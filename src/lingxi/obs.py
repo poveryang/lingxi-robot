@@ -11,8 +11,10 @@
 from __future__ import annotations
 
 import json
+import secrets
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -39,8 +41,31 @@ class JsonlLogger:
             self._f.close()
 
 
-def new_session_logger(prefix: str = "session") -> JsonlLogger:
-    return JsonlLogger(LOG_DIR / f"{prefix}_{int(time.time())}.jsonl")
+def migrate_legacy_session_logs(root: Path, dest: Path) -> int:
+    """迁移散落在根目录的 legacy 会话日志到独立目录（幂等）。"""
+    root = Path(root)
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+
+    moved = 0
+    for pattern in ("ui_*.jsonl", "session_*.jsonl"):
+        for src in root.glob(pattern):
+            if not src.is_file():
+                continue
+            target = dest / src.name
+            if target.exists():
+                continue
+            src.replace(target)
+            moved += 1
+    return moved
+
+
+def new_session_logger(prefix: str = "session", base_dir: Path | None = None) -> JsonlLogger:
+    if base_dir is None:
+        base_dir = LOG_DIR / "sessions"
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    uid = secrets.token_hex(3)
+    return JsonlLogger(Path(base_dir) / f"{prefix}_{ts}_{uid}.jsonl")
 
 
 class NullLogger:
