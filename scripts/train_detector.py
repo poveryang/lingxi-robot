@@ -122,8 +122,16 @@ def train_model(
     """ultralytics 微调 YOLO11s-seg。"""
     from ultralytics import YOLO
 
+    from lingxi.perception.runtime_assets import (
+        YOLO11S_SEG_WEIGHTS,
+        ensure_ultralytics_runtime_assets,
+    )
+
     out_dir.mkdir(parents=True, exist_ok=True)
-    model = YOLO("yolo11s-seg.pt")
+    ensure_ultralytics_runtime_assets()
+    if not YOLO11S_SEG_WEIGHTS.is_file():
+        raise FileNotFoundError(f"缺少基础权重: {YOLO11S_SEG_WEIGHTS}")
+    model = YOLO(str(YOLO11S_SEG_WEIGHTS))
     model.train(
         data=str(data_yaml),
         epochs=epochs,

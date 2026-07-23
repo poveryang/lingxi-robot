@@ -9,7 +9,8 @@
 执行过程中用户可以随时打断、修改或取消任务，系统通过显式状态机安全地
 暂停、调整计划、重新规划并验证结果。
 
-完整规划见 [docs/planning.md](docs/planning.md)。
+完整规划见 [docs/planning.md](docs/planning.md)；当前交接与文档索引见
+[docs/handoff.md](docs/handoff.md)、[docs/README.md](docs/README.md)。
 
 ## 技术栈
 
@@ -41,12 +42,15 @@ LLM 相关配置复制 `.env.example` 为 `.env` 后填写。
 ## 仓库结构
 
 ```text
-configs/            # 应用与场景配置
-src/lingxi/         # 主包：dialogue / agent / scene / skills / simulation / execution / ui
-tests/              # unit / integration / scenarios
-scripts/            # 环境检查、示例运行、演示入口
-artifacts/          # 视频、图像、结构化日志（不入库）
-docs/               # 规划书、架构、交互设计、开发日志
+configs/                      # 应用与场景配置
+src/lingxi/                   # 主包：dialogue / agent / scene / skills / simulation / execution / ui
+tests/                        # unit / integration / scenarios
+scripts/                      # 环境检查、示例运行、演示入口
+artifacts/
+  models/                     # 场景闭集 / 增量权重（desk_v4、conveyor_hw_v2、desk_v4_rubiks…）
+  runtime-assets/             # 根级预训练权重（YOLOE / MobileCLIP / yolo11s-seg…）
+  incremental/ dataset/ logs/ videos/ submission/
+docs/                         # 见 docs/README.md 索引；历史归档 docs/archive/
 ```
 
 ## 开发阶段

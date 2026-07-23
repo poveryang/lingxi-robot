@@ -22,6 +22,11 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 
+from lingxi.perception.runtime_assets import (
+    YOLOE_WEIGHTS,
+    ensure_ultralytics_runtime_assets,
+)
+
 PROMPT = "colored cube"  # 冻结；不得在本卡改提示词刷分
 CONF_KEEP = 0.01         # 原始召回下限（排序用）；确认交互取 top-k
 TOP_K = 3
@@ -31,9 +36,10 @@ CLOSED_ATTACH_INTER_PX = 20
 CLOSED_CONF = 0.25
 # OVD 冲突展示门：仅话术/语义；不改 ModelDetector / predict_closed_dets 推理阈值
 CLOSED_KNOWN_DISPLAY_CONF = 0.90
-YOLOE_WEIGHTS = Path(__file__).resolve().parents[3] / "yoloe-11s-seg.pt"
 DEVICE = 0
 MAX_DET = 30
+
+ensure_ultralytics_runtime_assets()
 
 
 @dataclass
@@ -252,6 +258,7 @@ class OpenWorldDetector:
             return
         if not self.weights.is_file():
             raise FileNotFoundError(f"YOLOE weights missing: {self.weights}")
+        ensure_ultralytics_runtime_assets()
         from ultralytics import YOLO
         self._model = YOLO(str(self.weights))
         pe = self._model.get_text_pe([self.prompt])

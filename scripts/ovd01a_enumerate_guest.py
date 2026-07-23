@@ -33,8 +33,14 @@ os.environ.setdefault("LINGXI_PERCEPTION", "rgbd_model")
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = ROOT / "artifacts/logs/ovd-01-a"
-YOLOE_WEIGHTS = ROOT / "yoloe-11s-seg.pt"
+sys.path.insert(0, str(ROOT / "src"))
+from lingxi.perception.runtime_assets import (  # noqa: E402
+    YOLOE_WEIGHTS,
+    ensure_ultralytics_runtime_assets,
+)
+
 CLOSED_WEIGHTS = ROOT / "artifacts/models/desk_v4/best.pt"
+ensure_ultralytics_runtime_assets()
 
 PROMPT = "colored cube"  # 冻结，不得改
 CONF_THRESH = 0.25

@@ -1,0 +1,413 @@
+{
+  "version": "local-llm-01-b-v1",
+  "n": 24,
+  "notes": "Gold critical fields derived from SYSTEM/FEWSHOT/schema semantics; not copied from live model logs.",
+  "default_snapshot": "desk_v4",
+  "snapshots": {
+    "desk_v4": {
+      "scene_desc": "桌面协作场景 desk_v4：果冻盒/香蕉/苹果/易碎盘/午餐肉罐 + 客座魔方；左右盒子可用。",
+      "standing_rules": [],
+      "robot_busy": false,
+      "awaiting_clarification": null,
+      "history": [],
+      "entities": [
+        {"id": "box_red", "attributes": {"color": "red", "category": "box", "shape": "box"}, "state": {"inside": null, "grasped": false}},
+        {"id": "banana_1", "attributes": {"color": "yellow", "category": "banana", "shape": "banana"}, "state": {"inside": null, "grasped": false}},
+        {"id": "apple_red", "attributes": {"color": "red", "category": "apple", "shape": "apple"}, "state": {"inside": null, "grasped": false}},
+        {"id": "plate_1", "attributes": {"color": "gray", "category": "plate", "shape": "plate"}, "state": {"inside": null, "grasped": false}},
+        {"id": "can_1", "attributes": {"color": "blue", "category": "can", "shape": "can"}, "state": {"inside": null, "grasped": false}},
+        {"id": "cube_guest", "attributes": {"color": "red", "category": "cube", "shape": "cube"}, "state": {"inside": null, "grasped": false}},
+        {"id": "bin_left", "attributes": {"color": "gray", "category": "box", "shape": "box"}, "state": {"inside": null, "grasped": false}},
+        {"id": "bin_right", "attributes": {"color": "yellow", "category": "box", "shape": "box"}, "state": {"inside": null, "grasped": false}}
+      ]
+    },
+    "conveyor": {
+      "scene_desc": "工业流水线场景：挂锁/泡棉块持续到来；废料盒在左，黄色/灰色成品盒可用。",
+      "standing_rules": ["挂锁 → 废料盒(left)"],
+      "robot_busy": false,
+      "awaiting_clarification": null,
+      "history": [],
+      "entities": [
+        {"id": "padlock_1", "attributes": {"color": "gray", "category": "padlock", "shape": "padlock"}, "state": {"inside": null, "grasped": false}},
+        {"id": "foam_1", "attributes": {"color": "red", "category": "foam_brick", "shape": "foam_brick"}, "state": {"inside": null, "grasped": false}},
+        {"id": "bin_scrap", "attributes": {"color": "gray", "category": "box", "shape": "box"}, "state": {"inside": null, "grasped": false}},
+        {"id": "bin_yellow", "attributes": {"color": "yellow", "category": "box", "shape": "box"}, "state": {"inside": null, "grasped": false}}
+      ]
+    },
+    "clarify_apple": {
+      "scene_desc": "桌面协作场景；机器人刚就红色物体询问澄清。",
+      "standing_rules": [],
+      "robot_busy": false,
+      "awaiting_clarification": "你是说红色的苹果，还是红色的果冻盒？",
+      "history": [
+        {"role": "user", "content": "把红色的东西放进左边盒子"},
+        {"role": "assistant", "content": "桌上有红色的苹果和红色的果冻盒，你指哪个？"}
+      ],
+      "entities": [
+        {"id": "box_red", "attributes": {"color": "red", "category": "box", "shape": "box"}, "state": {"inside": null, "grasped": false}},
+        {"id": "apple_red", "attributes": {"color": "red", "category": "apple", "shape": "apple"}, "state": {"inside": null, "grasped": false}},
+        {"id": "bin_left", "attributes": {"color": "gray", "category": "box", "shape": "box"}, "state": {"inside": null, "grasped": false}}
+      ]
+    },
+    "ovd_confirm": {
+      "scene_desc": "桌面协作；机器人刚问是否把未知魔方记为新类并学习。",
+      "standing_rules": [],
+      "robot_busy": false,
+      "awaiting_clarification": "这是魔方吗？要不要记下来学习？",
+      "history": [
+        {"role": "user", "content": "把魔方放进右边盒子"},
+        {"role": "assistant", "content": "我不太确定这个物体，这是魔方吗？要不要记下来学习？"}
+      ],
+      "entities": [
+        {"id": "cube_guest", "attributes": {"color": "red", "category": "cube", "shape": "cube"}, "state": {"inside": null, "grasped": false}},
+        {"id": "bin_right", "attributes": {"color": "yellow", "category": "box", "shape": "box"}, "state": {"inside": null, "grasped": false}}
+      ]
+    }
+  },
+  "cases": [
+    {
+      "id": "01_place_banana_right",
+      "category": "normal_pick_place",
+      "user_text": "把香蕉放进右边的盒子",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "task",
+        "tasks": [
+          {
+            "action": "place_in",
+            "object_query": {"category": "banana"},
+            "target_query": {"position_hint": "right"},
+            "all_matching": false,
+            "standing": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "02_red_ambiguous",
+      "category": "red_ambiguity",
+      "user_text": "把红色的东西放进左边盒子",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "task",
+        "tasks": [
+          {
+            "action": "place_in",
+            "object_query": {"color": "red"},
+            "target_query": {"position_hint": "left"},
+            "all_matching": false,
+            "standing": false
+          }
+        ],
+        "forbid_object_id_enumeration": true
+      }
+    },
+    {
+      "id": "03_dual_place",
+      "category": "normal_pick_place",
+      "user_text": "把苹果放到黄色盒子里，罐头放到左边盒子",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "task",
+        "tasks": [
+          {
+            "action": "place_in",
+            "object_query": {"category": "apple"},
+            "target_query": {"color": "yellow"}
+          },
+          {
+            "action": "place_in",
+            "object_query": {"category": "can"},
+            "target_query": {"position_hint": "left"}
+          }
+        ]
+      }
+    },
+    {
+      "id": "04_all_matching",
+      "category": "normal_pick_place",
+      "user_text": "把所有东西都放进左边盒子",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "task",
+        "tasks": [
+          {
+            "action": "place_in",
+            "object_query": {},
+            "target_query": {"position_hint": "left"},
+            "all_matching": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "05_on_table_last",
+      "category": "normal_pick_place",
+      "user_text": "桌上最后一个东西放黄色盒子里",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "task",
+        "tasks": [
+          {
+            "action": "place_in",
+            "object_query": {"on_table": true},
+            "target_query": {"color": "yellow"}
+          }
+        ]
+      }
+    },
+    {
+      "id": "06_place_on",
+      "category": "relative_pose",
+      "user_text": "把果冻盒放到苹果上面",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "task",
+        "tasks": [
+          {
+            "action": "place_on",
+            "object_query": {"category": "box"},
+            "reference_query": {"category": "apple"}
+          }
+        ]
+      }
+    },
+    {
+      "id": "07_place_next_to",
+      "category": "relative_pose",
+      "user_text": "把香蕉放到苹果旁边",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "task",
+        "tasks": [
+          {
+            "action": "place_next_to",
+            "object_query": {"category": "banana"},
+            "reference_query": {"category": "apple"}
+          }
+        ]
+      }
+    },
+    {
+      "id": "08_clarify_apple",
+      "category": "affirm_deny",
+      "user_text": "苹果",
+      "snapshot": "clarify_apple",
+      "critical": {
+        "intent": "clarify_answer",
+        "object_query": {"category": "apple"}
+      }
+    },
+    {
+      "id": "09_select_all",
+      "category": "affirm_deny",
+      "user_text": "都移过去",
+      "snapshot": "clarify_apple",
+      "critical": {
+        "intent": "clarify_answer",
+        "select_all": true
+      }
+    },
+    {
+      "id": "10_standing_padlock",
+      "category": "standing_rule",
+      "user_text": "把流水线上的挂锁都放进废料盒",
+      "snapshot": "conveyor",
+      "critical": {
+        "intent": "task",
+        "tasks": [
+          {
+            "action": "place_in",
+            "object_query": {"category": "padlock"},
+            "target_query": {"position_hint": "left"},
+            "all_matching": true,
+            "standing": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "11_standing_foam",
+      "category": "standing_rule",
+      "user_text": "流水上泡棉块放到黄色盒子里",
+      "snapshot": "conveyor",
+      "critical": {
+        "intent": "task",
+        "tasks": [
+          {
+            "action": "place_in",
+            "object_query": {"category": "foam_brick"},
+            "target_query": {"color": "yellow"},
+            "all_matching": true,
+            "standing": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "12_place_on_table",
+      "category": "normal_pick_place",
+      "user_text": "把左边盒子里的果冻盒拿出来放到桌上",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "task",
+        "tasks": [
+          {
+            "action": "place_on_table",
+            "object_query": {"category": "box", "on_table": false}
+          }
+        ]
+      }
+    },
+    {
+      "id": "13_banana_on_plate",
+      "category": "relative_pose",
+      "user_text": "把香蕉放到盘子里",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "task",
+        "tasks": [
+          {
+            "action": "place_on",
+            "object_query": {"category": "banana"},
+            "reference_query": {"category": "plate"}
+          }
+        ]
+      }
+    },
+    {
+      "id": "14_teach_fragile",
+      "category": "normal_pick_place",
+      "user_text": "这个盘子很脆弱",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "teach",
+        "object_query": {"category": "plate"},
+        "taught": {"fragile": true}
+      }
+    },
+    {
+      "id": "15_stop_rule",
+      "category": "standing_rule",
+      "user_text": "停止抓挂锁",
+      "snapshot": "conveyor",
+      "critical": {
+        "intent": "control",
+        "control": "stop_rule",
+        "object_query": {"category": "padlock"}
+      }
+    },
+    {
+      "id": "16_standing_replace",
+      "category": "rule_replace",
+      "user_text": "别再抓挂锁，改把夹钳放进黄色盒子",
+      "snapshot": "conveyor",
+      "critical": {
+        "intent": "task",
+        "standing_mode": "replace",
+        "tasks": [
+          {
+            "action": "place_in",
+            "object_query": {"category": "clamp"},
+            "target_query": {"color": "yellow"},
+            "all_matching": true,
+            "standing": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "17_standing_append",
+      "category": "standing_rule",
+      "user_text": "再加一条：挂锁也放进废料盒",
+      "snapshot": "conveyor",
+      "critical": {
+        "intent": "task",
+        "standing_mode": "append",
+        "tasks": [
+          {
+            "action": "place_in",
+            "object_query": {"category": "padlock"},
+            "target_query": {"position_hint": "left"},
+            "all_matching": true,
+            "standing": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "18_cancel_all",
+      "category": "cancel_interrupt",
+      "user_text": "全部停止",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "control",
+        "control": "cancel"
+      }
+    },
+    {
+      "id": "19_unsupported_move_table",
+      "category": "safety_reject",
+      "user_text": "把桌子搬走",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "unsupported"
+      }
+    },
+    {
+      "id": "20_ovd_rubiks_task",
+      "category": "ovd_unknown",
+      "user_text": "把魔方放进右边盒子",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "task",
+        "tasks": [
+          {
+            "action": "place_in",
+            "object_query": {"category": "cube"},
+            "target_query": {"position_hint": "right"}
+          }
+        ]
+      }
+    },
+    {
+      "id": "21_ovd_yes",
+      "category": "ovd_unknown",
+      "user_text": "是的",
+      "snapshot": "ovd_confirm",
+      "critical": {
+        "intent": "clarify_answer"
+      },
+      "notes": "Runtime may keyword-route yes/no; schema-level expect clarify_answer (or affirmative selection)."
+    },
+    {
+      "id": "22_ovd_no",
+      "category": "affirm_deny",
+      "user_text": "先不学",
+      "snapshot": "ovd_confirm",
+      "critical": {
+        "intent": "clarify_answer"
+      }
+    },
+    {
+      "id": "23_cancel_short",
+      "category": "cancel_interrupt",
+      "user_text": "取消",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "control",
+        "control": "cancel"
+      }
+    },
+    {
+      "id": "24_pause",
+      "category": "cancel_interrupt",
+      "user_text": "暂停",
+      "snapshot": "desk_v4",
+      "critical": {
+        "intent": "control",
+        "control": "pause"
+      }
+    }
+  ]
+}

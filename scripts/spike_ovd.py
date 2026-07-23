@@ -35,8 +35,14 @@ os.environ.setdefault("LINGXI_PERCEPTION", "rgbd_model")
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = ROOT / "artifacts/logs/ovd-00-r"
-YOLOE_WEIGHTS = ROOT / "yoloe-11s-seg.pt"
+sys.path.insert(0, str(ROOT / "src"))
+from lingxi.perception.runtime_assets import (  # noqa: E402
+    YOLOE_WEIGHTS,
+    ensure_ultralytics_runtime_assets,
+)
+
 CLOSED_WEIGHTS = ROOT / "artifacts/models/desk_v4/best.pt"
+ensure_ultralytics_runtime_assets()
 
 # 冻结候选（本 spike 一次跑完即写进文档；失败不静默重跑）
 PROMPT = "colored cube"
@@ -362,7 +368,7 @@ def run() -> int:
         _log(log, f"yoloe={YOLOE_WEIGHTS} closed={CLOSED_WEIGHTS}")
 
         if not YOLOE_WEIGHTS.is_file():
-            _log(log, "FAIL: missing local yoloe-11s-seg.pt")
+            _log(log, f"FAIL: missing local YOLOE weights: {YOLOE_WEIGHTS}")
             return 2
         if not CLOSED_WEIGHTS.is_file():
             _log(log, "FAIL: missing desk_v4/best.pt")

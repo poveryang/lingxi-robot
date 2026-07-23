@@ -14,7 +14,14 @@ artifacts/videos/*
 artifacts/images/*
 artifacts/logs/*
 artifacts/dataset/*
+artifacts/incremental/
+artifacts/models/
+artifacts/runtime-assets/
+artifacts/submission/
 !artifacts/**/.gitkeep
+
+# Local training/validation runs (evidence is retained locally, never versioned)
+runs/segment/
 
 # Misc
 .DS_Store
