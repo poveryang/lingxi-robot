@@ -9,11 +9,12 @@ from __future__ import annotations
 import json
 import math
 import re
+import shutil
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -76,6 +77,21 @@ def enroll_dataset_dir(root: Path | str, slug: str) -> Path:
     return out
 
 
+def archive_enroll_dataset(root: Path | str, slug: str) -> Path | None:
+    """可恢复地归档现有采集目录；无数据返回 None，绝不直接删除。"""
+    out_dir = enroll_dataset_dir(root, slug)
+    if not out_dir.exists() or not any(out_dir.iterdir()):
+        return None
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    backup_dir = out_dir.with_name(f"{out_dir.name}.backup_{stamp}")
+    suffix = 1
+    while backup_dir.exists():
+        backup_dir = out_dir.with_name(f"{out_dir.name}.backup_{stamp}_{suffix}")
+        suffix += 1
+    shutil.move(str(out_dir), str(backup_dir))
+    return backup_dir
+
+
 # --------------- 几何 / 影子管线纯函数 ---------------
 
 DESK_PLANE_Z = 0.0
@@ -96,7 +112,20 @@ SAFE_WRIST_VIEWS: list[tuple[float, float, float]] = [
 ]
 
 TARGET_OBJECT_ID = "rubiks_01"
-ENROLL_CLASS_NAMES = ["rubiks"]
+# 采集数据直接使用最终 6 类编号。固定前置全景不能只标魔方，否则画面中
+# 未标注的旧物体会被训练器当成背景，造成盘子等旧类置信度下降。
+ENROLL_CLASS_NAMES = [
+    "gelatin_box", "banana", "apple", "potted_meat_can", "plate", "rubiks",
+]
+ENROLL_OBJECT_CLASS_IDS = {
+    "gelatin_box_01": 0,
+    "banana_01": 1,
+    "apple_01": 2,
+    "safe_can_01": 3,
+    "plate_01": 4,
+    "rubiks_01": 5,
+}
+RUBIKS_CLASS_ID = 5
 ENROLL_ACTOR_TO_CLASS = {TARGET_OBJECT_ID: 0}
 
 
@@ -421,6 +450,168 @@ def plot_iou_histogram(ious: list[float], out_path: Path) -> Path:
     return out_path
 
 
+# --------------- 方案 B：逐视点真实点云预览 ---------------
+
+LIVE_CLOUD_PREVIEW_SIZE = (384, 384)
+LIVE_CLOUD_MAX_POINTS = 80_000
+LIVE_CLOUD_MIN_POINTS = 8
+_LIVE_DONE_RGB = (46, 204, 113)      # 完成视点绿
+_LIVE_PENDING_RGB = (120, 120, 120)  # 未完成灰
+_LIVE_EMPTY_TEXT = "Waiting for a valid view"
+
+
+def render_live_cloud_preview(
+    points: np.ndarray | None,
+    planned_views: Sequence[tuple[float, float, float]] | None = None,
+    *,
+    completed_view_indices: Sequence[int] | set[int] | frozenset | None = None,
+    target: np.ndarray | None = None,
+    size: tuple[int, int] = LIVE_CLOUD_PREVIEW_SIZE,
+) -> np.ndarray:
+    """方案 B 纯渲染：真实累计点云为主体 + 外围覆盖轨道视点 → RGB uint8。
+
+    - 深色背景；点云按高度着色，占画面主体。
+    - 计划视点画在点云外围：已完成绿色、未完成灰色。
+    - 无点/少点时返回明确空态，不伪造物体轮廓。
+    - 使用 matplotlib Agg 无窗口后端；调用方拿到副本后即可丢弃返回值外的资源。
+    """
+    h, w = int(size[0]), int(size[1])
+    if h < 32 or w < 32:
+        h, w = LIVE_CLOUD_PREVIEW_SIZE
+    pts = np.empty((0, 3), dtype=np.float64)
+    if points is not None:
+        arr = np.asarray(points, dtype=np.float64)
+        if arr.ndim == 2 and arr.shape[1] >= 3 and len(arr) > 0:
+            pts = arr[:, :3]
+    done = set(int(i) for i in (completed_view_indices or ()))
+    tgt = np.asarray(target if target is not None else [0.0, 0.0, 0.05],
+                     dtype=np.float64).reshape(3)
+
+    view_xy: list[tuple[float, float, bool]] = []
+    if planned_views:
+        for i, spec in enumerate(planned_views):
+            az, el, dist = float(spec[0]), float(spec[1]), float(spec[2])
+            eye, _ = viewpoint_eye_target(tgt, az, el, dist)
+            view_xy.append((float(eye[0]), float(eye[1]), i in done))
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import PathCollection
+
+    fig_w = max(w / 100.0, 2.0)
+    fig_h = max(h / 100.0, 2.0)
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=100)
+    fig.patch.set_facecolor("#0b0f14")
+    ax.set_facecolor("#0b0f14")
+    ax.set_aspect("equal", adjustable="box")
+    ax.axis("off")
+
+    has_cloud = len(pts) >= LIVE_CLOUD_MIN_POINTS
+    xs: list[float] = []
+    ys: list[float] = []
+
+    if has_cloud:
+        # 俯视 XY，高度 Z 着色；点云为主体
+        c = pts.mean(axis=0)
+        local = pts - c
+        sc = ax.scatter(
+            local[:, 0], local[:, 1],
+            c=pts[:, 2], cmap="viridis", s=4.0, linewidths=0, alpha=0.95,
+            zorder=2,
+        )
+        assert isinstance(sc, PathCollection)
+        xs.extend(local[:, 0].tolist())
+        ys.extend(local[:, 1].tolist())
+        origin = c[:2]
+    else:
+        origin = tgt[:2]
+        ax.text(
+            0.5, 0.52, _LIVE_EMPTY_TEXT,
+            transform=ax.transAxes, ha="center", va="center",
+            color="#6b7280", fontsize=11, zorder=1,
+        )
+
+    # 覆盖轨道：视点相对目标的 XY，再平移到与点云同一原点
+    orbit_xy: list[tuple[float, float, bool]] = []
+    for vx, vy, is_done in view_xy:
+        lx, ly = vx - float(origin[0]), vy - float(origin[1])
+        orbit_xy.append((lx, ly, is_done))
+        xs.append(lx)
+        ys.append(ly)
+
+    if orbit_xy:
+        # 轨道折线（闭合）
+        ring = orbit_xy + [orbit_xy[0]]
+        ax.plot(
+            [p[0] for p in ring], [p[1] for p in ring],
+            color="#374151", linewidth=1.0, alpha=0.85, zorder=3,
+        )
+        for lx, ly, is_done in orbit_xy:
+            color = "#2ecc71" if is_done else "#787878"
+            ax.scatter(
+                [lx], [ly], c=color, s=42, linewidths=0.6,
+                edgecolors="#111827", zorder=4,
+            )
+
+    if xs and ys:
+        pad = 0.04
+        xmin, xmax = min(xs), max(xs)
+        ymin, ymax = min(ys), max(ys)
+        span = max(xmax - xmin, ymax - ymin, 0.08)
+        cx = 0.5 * (xmin + xmax)
+        cy = 0.5 * (ymin + ymax)
+        # 点云主体：略放大视点半径，使轨道落在外围
+        half = 0.55 * span + pad
+        ax.set_xlim(cx - half, cx + half)
+        ax.set_ylim(cy - half, cy + half)
+    else:
+        ax.set_xlim(-0.2, 0.2)
+        ax.set_ylim(-0.2, 0.2)
+
+    fig.subplots_adjust(left=0, right=1, top=1, bottom=0)
+    fig.canvas.draw()
+    buf = np.asarray(fig.canvas.buffer_rgba(), dtype=np.uint8)
+    rgb = np.ascontiguousarray(buf[:, :, :3])
+    plt.close(fig)
+    if rgb.shape[0] != h or rgb.shape[1] != w:
+        rgb = cv2.resize(rgb, (w, h), interpolation=cv2.INTER_AREA)
+    return rgb.astype(np.uint8, copy=False)
+
+
+def merge_and_publish_live_cloud(
+    store: "EnrollmentStateStore",
+    accum: np.ndarray | None,
+    new_points: np.ndarray | None,
+    *,
+    planned_views: Sequence[tuple[float, float, float]],
+    completed_view_indices: Sequence[int] | set[int] | frozenset,
+    target: np.ndarray,
+    views_done: int,
+    views_total: int,
+    max_points: int = LIVE_CLOUD_MAX_POINTS,
+) -> np.ndarray:
+    """合并本视点真实点 → 渲染预览 → 写回 store；返回封顶后的累计点云。"""
+    parts: list[np.ndarray] = []
+    if accum is not None and len(accum) > 0:
+        parts.append(np.asarray(accum, dtype=np.float64))
+    if new_points is not None and len(new_points) > 0:
+        parts.append(np.asarray(new_points, dtype=np.float64))
+    fused = fuse_point_clouds(parts, max_points=max_points)
+    preview = render_live_cloud_preview(
+        fused,
+        planned_views,
+        completed_view_indices=completed_view_indices,
+        target=target,
+    )
+    store.update(
+        cloud_preview=preview,
+        views_done=int(views_done),
+        views_total=int(views_total),
+    )
+    return fused
+
+
 def viewpoint_eye_target(
     target: np.ndarray,
     azim_deg: float,
@@ -460,6 +651,8 @@ class EnrollmentProgress:
     n_rounds: int = 0
     view_idx: int = 0
     n_views: int = 0
+    views_done: int = 0  # 仅有效视点完成后递增
+    views_total: int = 0  # 计划总视点（轮数 × 每轮视点数）
     valid_frames: int = 0
     discarded_frames: int = 0
     holdout_frames: int = 0
@@ -482,6 +675,8 @@ class EnrollmentProgress:
             "n_rounds": self.n_rounds,
             "view_idx": self.view_idx,
             "n_views": self.n_views,
+            "views_done": self.views_done,
+            "views_total": self.views_total,
             "valid_frames": self.valid_frames,
             "discarded_frames": self.discarded_frames,
             "holdout_frames": self.holdout_frames,
@@ -553,10 +748,62 @@ def _hand_to_tcp(base):
     return hand.inv() * tcp
 
 
-def _capture_hand_rgbd_seg(env, camera_name: str = "hand_camera"):
-    """腕部 RGB + 深度 + 分割 + K/E（所有者线程）。"""
-    base = env.unwrapped
-    sensor = base.scene.sensors[camera_name]
+def _hand_sensor_or_none(env, camera_name: str = "hand_camera"):
+    """安全取腕部传感器；无挂载返回 None，不抛错、不真值兜底。"""
+    base = getattr(env, "unwrapped", env)
+    scene = getattr(base, "scene", None)
+    sensors = getattr(scene, "sensors", None) or {}
+    if camera_name not in sensors:
+        return None, None
+    return base, sensors[camera_name]
+
+
+def capture_hand_rgb(env, camera_name: str = "hand_camera") -> Optional[np.ndarray]:
+    """腕部原始 RGB（所有者线程）。仅请求 RGB，无检测/分割/叠加。
+
+    无 ``hand_camera`` 时返回 ``None``。
+    """
+    base, sensor = _hand_sensor_or_none(env, camera_name)
+    if sensor is None:
+        return None
+    base.scene.update_render()
+    sensor.capture()
+    obs = sensor.get_obs(rgb=True, depth=False, position=False, segmentation=False)
+    rgb = obs["rgb"]
+    rgb = np.asarray(rgb[0].cpu() if hasattr(rgb, "cpu") else rgb[0], dtype=np.uint8)
+    return rgb
+
+
+def capture_hand_rgbd_preview(
+    env, camera_name: str = "hand_camera"
+) -> Optional[np.ndarray]:
+    """腕部 RGB-D 竖向预览（上彩色、下深度伪彩），仅所有者线程调用。"""
+    base, sensor = _hand_sensor_or_none(env, camera_name)
+    if sensor is None:
+        return None
+    base.scene.update_render()
+    sensor.capture()
+    obs = sensor.get_obs(rgb=True, depth=True, position=False, segmentation=False)
+
+    def _first_np(value):
+        first = value[0]
+        return np.asarray(first.cpu() if hasattr(first, "cpu") else first)
+
+    rgb = _first_np(obs["rgb"]).astype(np.uint8)
+    depth_m = _first_np(obs["depth"]).squeeze(-1).astype(np.float32) / 1000.0
+    from lingxi.perception.rgbd import depth_colormap
+    depth_rgb = depth_colormap(depth_m)
+    if depth_rgb.shape[:2] != rgb.shape[:2]:
+        depth_rgb = cv2.resize(
+            depth_rgb, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_NEAREST)
+    return np.concatenate([rgb, depth_rgb.astype(np.uint8)], axis=0)
+
+
+def _capture_camera_rgbd_seg(env, camera_name: str):
+    """指定相机 RGB + 深度 + 分割 + K/E（所有者线程）。"""
+    base, sensor = _hand_sensor_or_none(env, camera_name)
+    if sensor is None:
+        raise KeyError(f"{camera_name} 未挂载")
     base.scene.update_render()
     sensor.capture()
     obs = sensor.get_obs(rgb=True, depth=True, position=False, segmentation=True)
@@ -571,6 +818,11 @@ def _capture_hand_rgbd_seg(env, camera_name: str = "hand_camera"):
     K = sensor.camera.get_intrinsic_matrix()
     K = np.asarray(K[0].cpu() if hasattr(K, "cpu") else K[0], dtype=np.float64)
     return rgb, depth_m, seg, K, E
+
+
+def _capture_hand_rgbd_seg(env, camera_name: str = "hand_camera"):
+    """腕部 RGB + 深度 + 分割 + K/E（所有者线程）。"""
+    return _capture_camera_rgbd_seg(env, camera_name)
 
 
 def _robot_seg_ids(base) -> set[int]:
@@ -591,6 +843,30 @@ def _target_seg_id(base, object_id: str) -> int | None:
         if getattr(obj, "name", None) == object_id:
             return int(sid)
     return None
+
+
+def _complete_front_labels(
+    base, seg: np.ndarray, robot_ids: set[int]
+) -> tuple[list[str], dict[str, int], np.ndarray | None]:
+    """固定前置全景的完整 6 类标签；返回行、每类实例数、魔方 mask。"""
+    lines: list[str] = []
+    counts = {name: 0 for name in ENROLL_CLASS_NAMES}
+    rubiks_mask: np.ndarray | None = None
+    for object_id, class_id in ENROLL_OBJECT_CLASS_IDS.items():
+        sid = _target_seg_id(base, object_id)
+        if sid is None:
+            continue
+        mask = exclude_robot_from_mask(seg, sid, robot_ids)
+        if int((mask > 0).sum()) < MIN_MASK_PX:
+            continue
+        object_lines = binary_mask_to_yolo_line(mask, class_id)
+        if not object_lines:
+            continue
+        lines.extend(object_lines)
+        counts[ENROLL_CLASS_NAMES[class_id]] += len(object_lines)
+        if object_id == TARGET_OBJECT_ID:
+            rubiks_mask = mask
+    return lines, counts, rubiks_mask
 
 
 # 与 desk_scene hand_camera / collect_dataset.CAM_LOCAL 一致
@@ -832,20 +1108,31 @@ def run_enrollment(
         state="running", slug=slug, display_name=display_name,
         dataset_dir=str(out_dir), message="开始采集",
         n_rounds=1 + cfg.n_flip_rounds, n_views=min(cfg.n_views, len(SAFE_WRIST_VIEWS)),
+        views_done=0,
+        views_total=(1 + cfg.n_flip_rounds) * min(cfg.n_views, len(SAFE_WRIST_VIEWS)),
         valid_frames=0, discarded_frames=0, holdout_frames=0,
         faces_seen=[], wall_s=0.0, error="",
+        cloud_preview=None,
     )
-
-    # 准备目录
-    for sub in ("images", "labels", "overlays", "cameras",
-                "holdout/images", "holdout/labels", "holdout/cameras", "model"):
-        (out_dir / sub).mkdir(parents=True, exist_ok=True)
 
     base = session.base_env
     if "hand_camera" not in base.scene.sensors:
         store.update(state="failed", error="hand_camera 未挂载",
                      message="场景未启用腕部相机", wall_s=_wall())
         return {"ok": False, "error": "no_hand_camera", "dataset_dir": str(out_dir)}
+    if "front_camera" not in base.scene.sensors:
+        store.update(state="failed", error="front_camera 未挂载",
+                     message="场景未启用固定前置相机", wall_s=_wall())
+        return {"ok": False, "error": "no_front_camera", "dataset_dir": str(out_dir)}
+
+    # 每次主动采集生成全新数据集；旧数据可恢复地改名保存，避免腕部旧样本
+    # 被误认为本次固定前置相机部署域数据。绝不移动/修改相机位姿。
+    backup_dir = archive_enroll_dataset(cfg.dataset_root, slug)
+
+    # 准备目录
+    for sub in ("images", "labels", "overlays", "cameras",
+                "holdout/images", "holdout/labels", "holdout/cameras", "model"):
+        (out_dir / sub).mkdir(parents=True, exist_ok=True)
 
     # 确保不录像
     session.recording = False
@@ -859,6 +1146,9 @@ def run_enrollment(
     center_errs: list[float] = []
     face_set: set[int] = set()
     valid = 0
+    front_train_n = 0
+    front_holdout_n = 0
+    front_class_instances = {name: 0 for name in ENROLL_CLASS_NAMES}
     discarded = 0
     stem_i = 0
     overlay_paths: list[Path] = []
@@ -866,10 +1156,15 @@ def run_enrollment(
     use_recon_labels = False  # 最终由质量门决定；过程中先存双侧
     shadow_abandoned = False
     shadow_reason = ""
+    accum_cloud = np.empty((0, 3), dtype=np.float64)
+    views_done = 0
+    views_total = (1 + cfg.n_flip_rounds) * min(cfg.n_views, len(SAFE_WRIST_VIEWS))
 
-    def save_sample(rgb, lines, camera_meta, overlay=None, *, holdout=False) -> str:
+    def save_sample(
+        rgb, lines, camera_meta, overlay=None, *, holdout=False, prefix="wrist_"
+    ) -> str:
         nonlocal stem_i
-        stem = f"{stem_i:05d}"
+        stem = f"{prefix}{stem_i:05d}"
         stem_i += 1
         if holdout:
             root = out_dir / "holdout"
@@ -918,6 +1213,7 @@ def run_enrollment(
                 store.update(view_idx=vi, message=f"视点 {vi + 1}/{n_views}",
                              wall_s=_wall())
                 view_ok = False
+                view_live_clouds: list[np.ndarray] = []
                 for fi in range(cfg.frames_per_view):
                     if _cancelled():
                         raise SkillCancelled()
@@ -945,6 +1241,15 @@ def run_enrollment(
                         discarded += 1
                         store.update(discarded_frames=discarded)
                         continue
+
+                    # UI 方案 B 使用真实腕部深度反投影；目标区域来源为仿真分割，
+                    # 与训练标签来源一致并在演示说明中如实披露，不伪造物体轮廓。
+                    try:
+                        live_pts = world_points_from_mask(depth_m, K, E, gt_mask)
+                        if len(live_pts) > 0:
+                            view_live_clouds.append(live_pts)
+                    except Exception:  # 预览失败不影响数据主线
+                        pass
 
                     # 影子管线（可超时放弃）
                     recon_mask = None
@@ -991,7 +1296,7 @@ def run_enrollment(
                         "recon_iou": iou,
                     }
                     # 训练标签稍后按质量门回写；先存 GT（保证主线可训）
-                    gt_lines = binary_mask_to_yolo_line(gt_mask, 0)
+                    gt_lines = binary_mask_to_yolo_line(gt_mask, RUBIKS_CLASS_ID)
                     if not gt_lines:
                         discarded += 1
                         store.update(discarded_frames=discarded)
@@ -1005,7 +1310,7 @@ def run_enrollment(
                     if recon_mask is not None and int((recon_mask > 0).sum()) >= MIN_MASK_PX:
                         rdir = out_dir / "model" / "recon_labels_raw"
                         rdir.mkdir(parents=True, exist_ok=True)
-                        rlines = binary_mask_to_yolo_line(recon_mask, 0)
+                        rlines = binary_mask_to_yolo_line(recon_mask, RUBIKS_CLASS_ID)
                         (rdir / f"{stem}.txt").write_text(
                             "\n".join(rlines) + ("\n" if rlines else ""))
                         ov2 = rgb.copy()
@@ -1020,7 +1325,38 @@ def run_enrollment(
                     frames_meta.append({
                         "stem": stem, "split": "train", "round": round_i,
                         "view_idx": vi, "face_up": face, "recon_iou": iou,
+                        "camera_domain": "desk_hand_camera_moving",
                     })
+
+                    # 同一物体/机械臂状态下，从冻结的固定前置相机补充部署域样本。
+                    # 标签来自仿真分割并在 manifest 中明确披露。
+                    frgb, _fdepth, fseg, fK, fE = _capture_camera_rgbd_seg(
+                        session.env, "front_camera")
+                    flines, fcounts, fmask = _complete_front_labels(
+                        base, fseg, robot_ids
+                    )
+                    if flines and fmask is not None:
+                        fmeta = {
+                            "K": fK.tolist(), "E": fE.tolist(),
+                            "camera_domain": "desk_front_camera_fixed_calibration",
+                            "camera_pose_changed": False,
+                            "label_source": "simulation_gt",
+                            "split": "train",
+                            "object_pose": camera_meta["object_pose"],
+                            "paired_wrist_stem": stem,
+                        }
+                        fstem = save_sample(
+                            frgb, flines, fmeta, prefix="front_"
+                        )
+                        frames_meta.append({
+                            "stem": fstem, "split": "train", "round": round_i,
+                            "view_idx": vi, "face_up": face,
+                            "camera_domain": "desk_front_camera_fixed_calibration",
+                            "label_source": "simulation_gt",
+                        })
+                        front_train_n += 1
+                        for cname, count in fcounts.items():
+                            front_class_instances[cname] += count
                     valid += 1
                     view_ok = True
                     store.update(valid_frames=valid, discarded_frames=discarded,
@@ -1034,6 +1370,18 @@ def run_enrollment(
 
                 if view_ok:
                     round_info["views_ok"] += 1
+                    views_done += 1
+                    new_live = fuse_point_clouds(view_live_clouds)
+                    accum_cloud = merge_and_publish_live_cloud(
+                        store,
+                        accum_cloud,
+                        new_live,
+                        planned_views=views,
+                        completed_view_indices=range(vi + 1),
+                        target=target,
+                        views_done=views_done,
+                        views_total=views_total,
+                    )
 
             # 轮内融合 + 隐藏面消除反标（若影子仍可用）
             fused = fuse_point_clouds(round_clouds)
@@ -1042,18 +1390,14 @@ def run_enrollment(
             png = out_dir / "model" / f"turntable_round{round_i}.png"
             gif = out_dir / "model" / f"turntable_round{round_i}.gif"
             render_turntable_views(fused, png, gif)
-            # UI 点云快照
-            if png.exists():
-                try:
-                    store.update(cloud_preview=iio.imread(png))
-                except Exception:  # noqa: BLE001
-                    pass
+            # UI 保留逐有效视点累计的真实点云；不再用轮末静态转台图覆盖。
 
             if (not shadow_abandoned and fused is not None and len(fused) > 32
                     and volume is not None):
                 # 对本轮已存帧用融合模型重投影，覆盖 recon_labels_raw
                 for fm in frames_meta:
-                    if fm["round"] != round_i or fm.get("split") != "train":
+                    if (fm.get("round") != round_i or fm.get("split") != "train"
+                            or fm.get("camera_domain") != "desk_hand_camera_moving"):
                         continue
                     cam_p = out_dir / "cameras" / f"{fm['stem']}.json"
                     if not cam_p.exists():
@@ -1070,7 +1414,8 @@ def run_enrollment(
                     rdir = out_dir / "model" / "recon_labels_raw"
                     rdir.mkdir(parents=True, exist_ok=True)
                     (rdir / f"{fm['stem']}.txt").write_text(
-                        "\n".join(binary_mask_to_yolo_line(proj, 0)) + "\n")
+                        "\n".join(binary_mask_to_yolo_line(
+                            proj, RUBIKS_CLASS_ID)) + "\n")
 
             round_info["volume"] = volume.to_dict() if volume else None
             round_info["fused_points"] = int(len(fused))
@@ -1126,7 +1471,7 @@ def run_enrollment(
             if tid is None:
                 continue
             gt_mask = exclude_robot_from_mask(seg, tid, robot_ids)
-            lines = binary_mask_to_yolo_line(gt_mask, 0)
+            lines = binary_mask_to_yolo_line(gt_mask, RUBIKS_CLASS_ID)
             if not lines:
                 continue
             cam = {
@@ -1137,8 +1482,36 @@ def run_enrollment(
                     "q": [float(x) for x in actor.pose.sp.q],
                 },
             }
-            stem = save_sample(rgb, lines, cam, holdout=True)
-            frames_meta.append({"stem": stem, "split": "holdout", "seed": seed})
+            stem = save_sample(rgb, lines, cam, holdout=True, prefix="wrist_")
+            frames_meta.append({
+                "stem": stem, "split": "holdout", "seed": seed,
+                "camera_domain": "desk_hand_camera_moving",
+            })
+
+            frgb, _fdepth, fseg, fK, fE = _capture_camera_rgbd_seg(
+                session.env, "front_camera")
+            flines, fcounts, fmask = _complete_front_labels(base, fseg, robot_ids)
+            if flines and fmask is not None:
+                fcam = {
+                    "K": fK.tolist(), "E": fE.tolist(),
+                    "split": "holdout", "seed": seed,
+                    "camera_domain": "desk_front_camera_fixed_calibration",
+                    "camera_pose_changed": False,
+                    "label_source": "simulation_gt",
+                    "object_pose": cam["object_pose"],
+                    "paired_wrist_stem": stem,
+                }
+                fstem = save_sample(
+                    frgb, flines, fcam, holdout=True, prefix="front_"
+                )
+                frames_meta.append({
+                    "stem": fstem, "split": "holdout", "seed": seed,
+                    "camera_domain": "desk_front_camera_fixed_calibration",
+                    "label_source": "simulation_gt",
+                })
+                front_holdout_n += 1
+                for cname, count in fcounts.items():
+                    front_class_instances[cname] += count
             holdout_n += 1
             store.update(holdout_frames=holdout_n, wall_s=_wall())
             face_set.add(face_up_index(actor.pose.sp.q))
@@ -1191,6 +1564,8 @@ def run_enrollment(
             "valid_frames": valid,
             "discarded_frames": discarded,
             "holdout_frames": holdout_n,
+            "front_train_frames": front_train_n,
+            "front_holdout_frames": front_holdout_n,
             "faces_seen": sorted(face_set),
             "n_faces": len(face_set),
             "training_label_source": training_label_source,
@@ -1202,7 +1577,20 @@ def run_enrollment(
             "rounds": rounds_meta,
             "shadow_abandoned": shadow_abandoned,
             "shadow_reason": shadow_reason,
-            "camera_domain": "desk_hand_camera_fixed_lights",
+            "camera_domain": "mixed_wrist_and_fixed_front",
+            "camera_domains": [
+                "desk_hand_camera_moving",
+                "desk_front_camera_fixed_calibration",
+            ],
+            "front_camera_fixed": True,
+            "front_labels_complete": True,
+            "label_schema": "final_6_class_v2",
+            "front_class_instances": front_class_instances,
+            "label_sources": {
+                "wrist": training_label_source,
+                "front": "simulation_gt",
+            },
+            "previous_dataset_backup": str(backup_dir) if backup_dir else None,
             "notes": (
                 "GT masks exclude robot/gripper seg ids. "
                 "OVD boxes never enter training labels."

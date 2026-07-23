@@ -59,6 +59,29 @@ def _looks_like_standing_replace(text: str) -> bool:
     return has_stopish and has_new
 
 
+def _looks_like_explicit_task(text: str) -> bool:
+    """完整动作句不能被旧澄清状态吞掉；短名词/方位回答仍按澄清处理。"""
+    t = text.strip().replace(" ", "").replace("　", "")
+    return any(marker in t for marker in (
+        "放到", "放进", "放入", "拿起来", "拿起", "抓取", "抓起来",
+        "移到", "移动到", "搬到", "叠到", "放回", "捡起来",
+    ))
+
+
+def _parse_learning_yes_no(text: str) -> str | None:
+    """学习确认专用口令；不污染 OVD 候选位置的是/否确认。"""
+    t = (text or "").strip().lower().replace(" ", "").replace("　", "")
+    no_markers = ("不学习", "先不学", "不用学习", "不要学习", "不记住", "先不记",
+                  "不用了", "算了", "先这样", "暂时不", "下次再学")
+    if any(m in t for m in no_markers):
+        return "no"
+    yes_markers = ("学习", "开始学习", "要学习", "学一下", "学吧", "记住", "记下来",
+                   "记住它", "要记住", "可以学", "那就学")
+    if any(m in t for m in yes_markers):
+        return "yes"
+    return parse_yes_no(text)
+
+
 class DialogueState(str, Enum):
     IDLE = "idle"
     WAITING_CLARIFICATION = "waiting_clarification"
@@ -162,6 +185,18 @@ class DialogueManager:
                 goals=[(g.action.value, g.object_id, g.target_id) for g in turn.goals],
                 control=turn.control, patch_target=turn.patch_target_id,
                 pending_queue=len(self._queue),
+                clarify_kind=(self._queue[0].clarify_kind if self._queue else ""),
+                queue=[{
+                    "action": p.action.value,
+                    "object_query": p.object_query.model_dump(exclude_none=True),
+                    "target_query": (p.target_query.model_dump(exclude_none=True)
+                                     if p.target_query else None),
+                    "reference_query": (p.reference_query.model_dump(exclude_none=True)
+                                        if p.reference_query else None),
+                    "object_id": p.object_id,
+                    "target_id": p.target_id,
+                    "clarify_kind": p.clarify_kind,
+                } for p in self._queue],
                 latency_ms=int((_time.time() - t0) * 1000),
             )
         return turn
@@ -179,7 +214,9 @@ class DialogueManager:
         # OVD yes/no：优先确定性关键词，避免 LLM 覆盖确认门
         if self.state in (DialogueState.WAITING_OVD_CONFIRM,
                          DialogueState.WAITING_LEARN_CONFIRM):
-            yn = parse_yes_no(user_text)
+            yn = (_parse_learning_yes_no(user_text)
+                  if self.state == DialogueState.WAITING_LEARN_CONFIRM
+                  else parse_yes_no(user_text))
             if yn is not None:
                 if self.state == DialogueState.WAITING_OVD_CONFIRM:
                     return self._handle_ovd_yes_no(yn, snapshot)
@@ -205,6 +242,29 @@ class DialogueManager:
             return DialogueTurn(reply="（离线模式下没有这句话的缓存，请换用已彩排的话术）",
                                 state=self.state, ovd_ui=self.ovd_ui_status())
         intent = self._coerce_clarification(user_text, intent)
+        if self.logger:
+            self.logger.log(
+                "dialogue", "intent_normalized",
+                user_text=user_text,
+                state=self.state.value,
+                clarify_kind=(self._queue[0].clarify_kind if self._queue else ""),
+                intent=intent.model_dump(mode="json", exclude_none=True),
+            )
+
+        # 确认态中的模糊短句不应被 LLM 擅自改写成新任务。允许用户直接说完整新指令；
+        # 其余情况用自然选项重问，不要求背固定“是/不是”口令。
+        if (self.state in (DialogueState.WAITING_OVD_CONFIRM,
+                           DialogueState.WAITING_LEARN_CONFIRM)
+                and intent.intent not in (IntentType.CLARIFY_ANSWER, IntentType.CONTROL)
+                and not _looks_like_explicit_task(user_text)):
+            reply = (
+                "我没听清。这个位置对吗，还是看下一个？"
+                if self.state == DialogueState.WAITING_OVD_CONFIRM
+                else "你想让我记住这个魔方，还是先不学？"
+            )
+            self._last_question = reply
+            return DialogueTurn(reply=reply, state=self.state,
+                                ovd_ui=self.ovd_ui_status())
 
         if intent.intent == IntentType.CONTROL and intent.control:
             # 取消/重置类控制清 OVD（切场景由 UI 调 clear_ovd）
@@ -329,6 +389,9 @@ class DialogueManager:
                               tasks=extra)
         # 把"红色方块"这类回答误标成 task 时，当作澄清，保留后续排队任务
         if intent.intent == IntentType.TASK and intent.tasks:
+            if _looks_like_explicit_task(user_text):
+                # 用户给了完整的新动作句：后续 TASK 分支会原子替换旧队列。
+                return intent
             t0 = intent.tasks[0]
             return UserIntent(
                 intent=IntentType.CLARIFY_ANSWER,
@@ -410,11 +473,9 @@ class DialogueManager:
             replace = True
         summary = "；".join(r.description for r in rules)
         if replace:
-            reply = (f"收到，已停止旧规则并换成：{summary}。"
-                     f"新来的零件会按新规则处理，可以随时再说'再加一条'或'全部停止'。")
+            reply = f"好，规则已改为：{summary}。"
         else:
-            reply = (f"收到，持续规则已更新：{summary}。新来的零件会自动处理，"
-                     f"可以随时调整、追加，或说'全部停止'。")
+            reply = f"好，规则已更新：{summary}。"
         return DialogueTurn(reply=reply, state=self.state, standing_rules=rules,
                             standing_replace=replace)
 
@@ -423,6 +484,19 @@ class DialogueManager:
         p = self._queue[0] if self._queue else None
         return bool(p and task.object_query == p.object_query
                     and task.target_query == p.target_query)
+
+    def _log_resolution(self, role: str, query, result) -> None:
+        """记录确定性匹配证据，便于区分语言解析错与场景匹配错。"""
+        if not self.logger:
+            return
+        self.logger.log(
+            "dialogue", "resolution",
+            role=role,
+            query=query.model_dump(mode="json", exclude_none=True),
+            status=result.status.value,
+            matched_id=result.matched_id,
+            candidate_ids=[c.get("id") for c in result.candidates],
+        )
 
     # ---------------- 澄清回答 ----------------
     def _apply_clarification(self, intent: UserIntent):
@@ -474,6 +548,7 @@ class DialogueManager:
             if p.object_id is None:
                 res = resolve_object(p.object_query, snapshot, exclude_ids=claimed,
                                      prefer_grasped=p.action != ActionType.PICK)
+                self._log_resolution("object", p.object_query, res)
                 if p.all_matching and res.status != ResolutionStatus.NOT_FOUND:
                     hits = res.candidates or []
                     if res.matched_id:
@@ -494,7 +569,7 @@ class DialogueManager:
                         self.state = DialogueState.WAITING_OVD_CONFIRM
                         self._last_question = "正在用开放词汇检测查找彩色方块…"
                         return DialogueTurn(
-                            reply="闭集里没有登记这个物体。我用开放词汇检测看一下…",
+                            reply="我还不认识这个魔方，正在找它。",
                             state=self.state, need_ovd=True,
                             ovd_ui=self.ovd_ui_status())
                     notes.append("我没有找到符合描述的物体，先跳过这一项")
@@ -519,6 +594,7 @@ class DialogueManager:
                     break
                 res = resolve_reference(p.reference_query, snapshot,
                                         exclude_id=p.object_id)
+                self._log_resolution("reference", p.reference_query, res)
                 if res.status == ResolutionStatus.NOT_FOUND:
                     notes.append("我没有找到符合描述的参照物体，先跳过这一项")
                     self._queue.pop(0)
@@ -538,6 +614,7 @@ class DialogueManager:
                     question = "你希望我放进哪个盒子？左边的灰色盒子还是右边的黄色盒子？"
                     break
                 res = resolve_target(p.target_query, snapshot)
+                self._log_resolution("target", p.target_query, res)
                 if res.status == ResolutionStatus.NOT_FOUND:
                     notes.append("我没有找到符合描述的容器，先跳过这一项")
                     self._queue.pop(0)
@@ -567,8 +644,8 @@ class DialogueManager:
                 else:
                     d = f"抓取{describe(g.object_id)}"
                 descs.append(d)
-            parts.append("好的。我将依次" + "，然后".join(descs) if len(descs) > 1
-                         else f"好的。我将{descs[0]}")
+            parts.append("好，我依次" + "，再".join(descs) if len(descs) > 1
+                         else f"好，我来{descs[0]}")
         parts.extend(notes)
         if question:
             parts.append(question)
@@ -659,12 +736,12 @@ class DialogueManager:
             self.clear_ovd()
             self.state = DialogueState.IDLE
             return DialogueTurn(
-                reply="开放词汇检测没有找到可靠的彩色方块候选。",
+                reply="我没找到像魔方的物体。",
                 state=self.state, ovd_ui=self.ovd_ui_status())
         c0 = self._ovd_candidates[0]
         where = "桌上某个位置"
         if c0.position is not None:
-            where = relative_phrase(c0.position, snapshot)
+            where = relative_phrase(c0.position, snapshot, prefer_containers=True)
         self._ovd_relative = where
         self._set_ovd_conflict(c0.closed_overlap)
         q = confirm_question(where, c0.closed_overlap, 0, len(self._ovd_candidates))
@@ -678,12 +755,12 @@ class DialogueManager:
             if self._ovd_index >= len(self._ovd_candidates) or self._ovd_index >= 3:
                 self.clear_ovd()
                 return DialogueTurn(
-                    reply="好的，已清除开放词汇候选，不会执行抓取。",
+                    reply="都不是，我先不抓。",
                     state=self.state, ovd_ui=self.ovd_ui_status())
             from lingxi.dialogue.spatial import relative_phrase
             c = self._ovd_candidates[self._ovd_index]
             where = ("桌上某个位置" if c.position is None
-                     else relative_phrase(c.position, snapshot))
+                     else relative_phrase(c.position, snapshot, prefer_containers=True))
             self._ovd_relative = where
             self._set_ovd_conflict(c.closed_overlap)
             q = confirm_question(where, c.closed_overlap, self._ovd_index,
@@ -719,13 +796,10 @@ class DialogueManager:
         learn_q = learning_question()
         self.state = DialogueState.WAITING_LEARN_CONFIRM
         self._last_question = learn_q
-        bind_note = (
-            f"已确认：将视觉候选绑定到预加载客座 {GUEST_BIND_ID}（OVD/未学会，"
-            f"{self._ovd_relative or '桌上'}）。"
-            "这是桌面单 guest 演示绑定，不是通用新物体关联。"
-        )
+        bind_note = f"找到了，就是{self._ovd_relative or '桌上'}这个。"
         if self._ovd_conflict:
-            bind_note += f"此前{self._ovd_conflict}。"
+            conflict = self._ovd_conflict.replace("疑似", "")
+            bind_note += f"当前模型曾把它看成{conflict}。"
         return DialogueTurn(
             reply=bind_note + learn_q, state=self.state, goals=[],
             ovd_ui=self.ovd_ui_status())
@@ -739,7 +813,10 @@ class DialogueManager:
             from lingxi.perception.enrollment import sanitize_enroll_slug
             self.enroll_display_name = "魔方"
             self.enroll_slug = sanitize_enroll_slug("魔方")
-            ack = learning_ack_requested()
+            ack = learning_ack_requested() + "请在右侧选择它，再采集或训练。"
+            # 学习确认是流程分叉，不得继续执行此前暂存的抓取/放置目标。
+            # 否则物体会先被搬走，UI 随后只能看到历史数据并跳过采集。
+            goals = []
         else:
             self.learning_requested = False
             self.enroll_display_name = None

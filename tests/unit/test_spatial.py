@@ -32,6 +32,16 @@ def test_low_conf_question_mentions_anchor():
     assert "不太确定" in q and "什么" in q
 
 
+def test_ovd_uses_front_camera_direction_and_stable_yellow_bin_anchor():
+    """冻结演示位：魔方在主相机画面中应描述为黄色盒子左边，而非前面。"""
+    phrase = relative_phrase(
+        np.array([-0.02, 0.18, 0.03]),
+        _snapshot(),
+        prefer_containers=True,
+    )
+    assert phrase == "右边的黄色盒子左边"
+
+
 def test_ask_low_conf_sets_waiting():
     dm = DialogueManager(parser=object())  # type: ignore[arg-type]
     # 跳过 parser：直接 ask

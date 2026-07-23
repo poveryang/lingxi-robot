@@ -49,6 +49,9 @@ weight=light|heavy/material=glass|ceramic|metal|wood|plastic/stackable）；\
 - 用户纠正识别错误（"那不是苹果/你认错了/那个其实是网球"）→ intent=correct，\
 object_query 指被纠正的对象（若能解析），correct_label 填用户给出的正确名称（可空）；
 - 问候/闲聊/询问能力 → intent=chitchat，reply_text 里友好回应；
+- reply_text 使用自然口语，通常不超过两个短句、40 个汉字，不输出技术实现细节；
+- 回答确认问题时理解自然表达（如“就是它/找对了/换一个/先不学/记下来吧”），\
+不要要求用户必须回答固定的“是/不是”；
 - "暂停/等一下/先停一下"→ control=pause（可继续）；"继续"→ control=resume；\
 "取消/算了/停止/不用做了/结束/全部停止/停止分拣"→ control=cancel（终止任务与全部持续规则）；\
 "停止抓挂锁/别再分拣夹钳了"（指明了某一类）→ control=stop_rule 且 object_query 给出该类条件\
@@ -119,6 +122,9 @@ FEWSHOT = [
     ("把香蕉放进左边盒子",
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{"category":"banana"},'
      '"target_query":{"position_hint":"left"}}],"reply_text":""}'),
+    ("把香蕉放到盘子里",
+     '{"intent":"task","tasks":[{"action":"place_on","object_query":{"category":"banana"},'
+     '"reference_query":{"category":"plate"}}],"reply_text":""}'),
     ("这个盘子很脆弱",
      '{"intent":"teach","object_query":{"category":"plate"},'
      '"taught":{"fragile":true},"reply_text":""}'),
@@ -150,6 +156,49 @@ class ParseError(Exception):
     """两次尝试后仍无法得到合法意图。对话层应降级为友好答复，绝不向上抛。"""
 
 
+def normalize_intent_json(raw: str, user_text: str,
+                          awaiting_clarification: str | None = None) -> str:
+    """Schema 前的确定性纠偏；只修能由原文和当前问题唯一确定的字段错位。"""
+    try:
+        data = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return raw
+    if not isinstance(data, dict):
+        return raw
+
+    # 盘子是可承载参照物而非 container。此时原始 JSON 中的 category 尚未被
+    # TargetQuery schema 丢弃，可精确改写对应子任务。
+    if data.get("intent") == "task":
+        for task in data.get("tasks") or []:
+            if not isinstance(task, dict) or task.get("action") != "place_in":
+                continue
+            target = task.get("target_query")
+            if (isinstance(target, dict)
+                    and (target.get("category") == "plate"
+                         or target.get("shape") == "plate")):
+                task["action"] = "place_on"
+                task["reference_query"] = {"category": "plate"}
+                task.pop("target_query", None)
+
+    # 回答“左边那个”时模型偶尔把容器方位塞进 object_query；当前明确在问
+    # 盒子/容器时转成 target_query，防止 position_hint 被 schema 丢弃。
+    awaiting = awaiting_clarification or ""
+    if (data.get("intent") == "clarify_answer"
+            and any(word in awaiting for word in ("盒子", "容器"))
+            and not data.get("target_query")):
+        obj = data.get("object_query")
+        if isinstance(obj, dict):
+            target = {}
+            if obj.get("position_hint") in ("left", "right"):
+                target["position_hint"] = obj["position_hint"]
+            if obj.get("color") in ("gray", "yellow"):
+                target["color"] = obj["color"]
+            if target:
+                data["target_query"] = target
+                data.pop("object_query", None)
+    return json.dumps(data, ensure_ascii=False)
+
+
 class IntentParser:
     def __init__(self, llm: LLMClient | None = None):
         self.llm = llm or LLMClient()
@@ -172,15 +221,19 @@ class IntentParser:
             raw = self.llm.chat_json(messages)
         except LLMInvalidResponse as e:
             raise ParseError(str(e)) from e
+        normalized = normalize_intent_json(raw, user_text, awaiting_clarification)
         try:
-            return UserIntent.model_validate_json(raw)
+            return UserIntent.model_validate_json(normalized)
         except ValidationError as first_err:
             # 一次修复重试：把校验错误回喂给模型
             messages.append({"role": "assistant", "content": raw})
             messages.append({"role": "user",
                              "content": "上面的 JSON 不符合 Schema，请严格按 Schema 重新输出。"})
             try:
-                return UserIntent.model_validate_json(self.llm.chat_json(messages))
+                fixed = self.llm.chat_json(messages)
+                fixed = normalize_intent_json(
+                    fixed, user_text, awaiting_clarification)
+                return UserIntent.model_validate_json(fixed)
             except (ValidationError, LLMInvalidResponse) as e:
                 raise ParseError(f"意图解析两次失败: {e}") from first_err
 

@@ -16,6 +16,7 @@ from lingxi.perception.enrollment import (
     EnrollmentStateStore,
     OccupancyVolume,
     binary_mask_to_yolo_line,
+    archive_enroll_dataset,
     depth_crop_mask,
     enroll_dataset_dir,
     estimate_occupancy_volume,
@@ -23,9 +24,12 @@ from lingxi.perception.enrollment import (
     face_up_index,
     fuse_point_clouds,
     mask_iou,
+    merge_and_publish_live_cloud,
     project_points_hidden_surface,
     quality_gate_recon,
+    render_live_cloud_preview,
     sanitize_enroll_slug,
+    _complete_front_labels,
 )
 
 
@@ -50,6 +54,34 @@ def test_enroll_dataset_dir_no_escape(tmp_path):
     assert d.parent == tmp_path
     with pytest.raises(ValueError):
         enroll_dataset_dir(tmp_path, "../x")
+
+
+def test_archive_enroll_dataset_is_recoverable(tmp_path):
+    current = enroll_dataset_dir(tmp_path, "rubiks")
+    current.mkdir(parents=True)
+    (current / "manifest.json").write_text("{}", encoding="utf-8")
+    backup = archive_enroll_dataset(tmp_path, "rubiks")
+    assert backup is not None and backup.is_dir()
+    assert (backup / "manifest.json").is_file()
+    assert not current.exists()
+
+
+def test_complete_front_labels_contains_old_classes_and_rubiks():
+    names = [
+        "gelatin_box_01", "banana_01", "apple_01",
+        "safe_can_01", "plate_01", "rubiks_01",
+    ]
+    base = SimpleNamespace(segmentation_id_map={
+        i + 1: SimpleNamespace(name=name) for i, name in enumerate(names)
+    })
+    seg = np.zeros((80, 120), dtype=np.int32)
+    for i in range(6):
+        x = 2 + i * 19
+        seg[10:20, x:x + 10] = i + 1
+    lines, counts, rubiks_mask = _complete_front_labels(base, seg, set())
+    assert {int(line.split()[0]) for line in lines} == set(range(6))
+    assert all(counts[name] == 1 for name in counts)
+    assert rubiks_mask is not None and int((rubiks_mask > 0).sum()) == 100
 
 
 def test_occupancy_and_depth_crop_roundtrip():
@@ -77,6 +109,48 @@ def test_fuse_and_project_hidden_surface():
     E = np.eye(4, dtype=np.float64)
     mask = project_points_hidden_surface(fused, K, E, (48, 64))
     assert mask.shape == (48, 64)
+
+
+def test_live_cloud_preview_is_fixed_rgb_and_marks_done_view():
+    views = [(0.0, 30.0, 0.3), (180.0, 30.0, 0.3)]
+    empty = render_live_cloud_preview(None, views, size=(160, 160))
+    assert empty.shape == (160, 160, 3) and empty.dtype == np.uint8
+    marked = render_live_cloud_preview(
+        np.random.default_rng(1).normal(size=(100, 3)) * 0.01,
+        views,
+        completed_view_indices=[0],
+        size=(160, 160),
+    )
+    # 完成视点使用绿色；渲染抗锯齿后允许小范围色差。
+    green = ((marked[..., 1] > 150)
+             & (marked[..., 1] > marked[..., 0] * 1.4)
+             & (marked[..., 1] > marked[..., 2] * 1.15))
+    assert green.any()
+
+
+def test_live_cloud_grows_per_valid_view_and_is_capped():
+    store = EnrollmentStateStore()
+    views = [(0.0, 30.0, 0.3), (180.0, 30.0, 0.3)]
+    p1 = np.column_stack((np.linspace(0, 0.02, 30),
+                          np.zeros(30), np.full(30, 0.05)))
+    p2 = p1 + np.array([0.03, 0.01, 0.0])
+    accum = merge_and_publish_live_cloud(
+        store, None, p1, planned_views=views, completed_view_indices=[0],
+        target=np.array([0.0, 0.0, 0.05]), views_done=1, views_total=2,
+        max_points=40)
+    first_n = len(accum)
+    assert store.get()["views_done"] == 1
+    accum = merge_and_publish_live_cloud(
+        store, accum, p2, planned_views=views, completed_view_indices=[0, 1],
+        target=np.array([0.0, 0.0, 0.05]), views_done=2, views_total=2,
+        max_points=40)
+    assert first_n <= len(accum) <= 40
+    assert store.get()["views_done"] == 2
+    _, image_a = store.get_images()
+    assert image_a is not None
+    image_a[:] = 0
+    _, image_b = store.get_images()
+    assert image_b is not None and image_b.any()  # 锁内返回副本
 
 
 def test_quality_gate_and_iou():

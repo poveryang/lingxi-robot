@@ -25,10 +25,10 @@ def test_class_name_mapping_matches_catalog():
         assert shape == meta["shape"], f"{cname}: shape 不一致"
 
 
-def test_class_half_height_for_closed_set():
+def test_class_half_height_for_closed_set_and_incremental_rubiks():
     for cname in CLASS_NAMES:
         assert cname in CLASS_HALF_HEIGHT
-    assert "rubiks" not in CLASS_HALF_HEIGHT
+    assert CLASS_HALF_HEIGHT["rubiks"] > 0
     assert "plate" in CLASS_HALF_HEIGHT
     assert "potted_meat_can" in CLASS_HALF_HEIGHT
 

@@ -1,4 +1,4 @@
-"""UI-01-R4：单辅助图+紧凑选择、等高、空态、切换只读、学习默认点云、宽屏通讯同行。"""
+"""UI-LEARN-01：前置/腕部点选、右栏对象+在线学习、采集点云主展示。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from lingxi.ui.app import (
     APP_TITLE,
     AUX_LABELS,
     AUX_MODE_CHOICES,
-    AUX_MODE_CLOUD,
     AUX_MODE_RGBD,
     AUX_MODE_TO_CHOICE,
     AUX_MODE_WRIST,
@@ -35,6 +34,7 @@ from lingxi.ui.app import (
     aux_label_for,
     build_app,
     compose_rgbd_vertical,
+    newest_turns_first,
 )
 
 
@@ -47,8 +47,21 @@ def test_app_title_no_subtitle_constants():
         UI_CSS,
         re.S,
     ), "title must override Gradio overflow:auto to avoid a stray scrollbar thumb"
-    assert PTT_MODE == "degraded_mic_toggle"
+    assert PTT_MODE == "direct_mic_toggle"
     assert PTT_CAPABLE is False
+
+
+def test_chat_history_newest_turn_first_but_turn_order_preserved():
+    messages = [
+        {"role": "assistant", "content": "启动"},
+        {"role": "user", "content": "第一条"},
+        {"role": "assistant", "content": "第一答"},
+        {"role": "user", "content": "第二条"},
+        {"role": "assistant", "content": "第二答"},
+    ]
+    assert [m["content"] for m in newest_turns_first(messages)] == [
+        "第二条", "第二答", "第一条", "第一答", "启动",
+    ]
 
 
 def _main_row_min_widths(css: str) -> list[str]:
@@ -65,7 +78,7 @@ def _main_row_min_widths(css: str) -> list[str]:
         r"\.lingxi-info-card",
         r"\.lingxi-compose",
         r"#compose-box",
-        r"\.compose-actions",
+        r"#compose-input-half",
     ):
         for m in re.finditer(sel + r"[^{]*\{([^}]*)\}", css):
             block = m.group(1)
@@ -79,8 +92,11 @@ def test_layout_css_single_aux_equal_height_aspect_ratio():
     for needle in (
         "lingxi-main-row", "#global-view", "#aux-preview", "#aux-preview-col",
         "#aux-mode-switch", "#status-panel", "lingxi-info-card",
-        "lingxi-compose", "#voice-mode-btn", "#compose-box",
-        "compose-actions", "white-space: nowrap",
+        "lingxi-compose", "#mic-audio", "#compose-box",
+        "#compose-input-half", "#voice-waveform", "#reply-audio-half",
+        "#reply-audio",
+        "lingxi-capturing", "#chat-log",
+        "white-space: nowrap",
         "display: grid",
         "aspect-ratio: 4 / 3",
         "aspect-ratio: var(--lingxi-aux-aspect)",
@@ -104,7 +120,7 @@ def test_layout_css_single_aux_equal_height_aspect_ratio():
     assert GLOBAL_VIEW_ASPECT == "4 / 3"
     assert AUX_PREVIEW_ASPECT == "2 / 3"
     assert MAIN_GRID_BREAKPOINT_PX == 1280
-    assert STATUS_COL_MAX_W == 280
+    assert STATUS_COL_MAX_W == 340
     assert UI_CONTAINER_MAX_W == 1680
     assert COMPOSE_WRAP_BREAKPOINT_PX == 720
     assert "max-width: var(--lingxi-global-max)" in UI_CSS
@@ -146,7 +162,7 @@ def test_layout_css_single_aux_equal_height_aspect_ratio():
     assert re.search(
         r"grid-template-columns:\s*minmax\(0,\s*2fr\)\s+"
         r"minmax\(280px,\s*1fr\)\s+"
-        r"minmax\(220px,\s*var\(--lingxi-status-col-max\)\)",
+        r"minmax\(280px,\s*var\(--lingxi-status-col-max\)\)",
         UI_CSS,
     )
     assert re.search(
@@ -197,11 +213,24 @@ def test_layout_css_single_aux_equal_height_aspect_ratio():
     assert "flex: 1 1 220px" not in UI_CSS
 
     for needle in (
-        "lingxi-voice-mode", "isEditable", "ctrlKey", "metaKey",
-        "keydown", "keyup", "Space", "ptt-cancel-btn",
-        "PTT_CAPABLE = false", "已降级",
+        "lingxi-voice-mode", "updateVoiceState", ".stop-button",
+        "ensureTextInputEnabled", "updateLearningLayout", "ensureChatObserver",
     ):
         assert needle in UI_HEAD, needle
+    assert "语音模式已开" not in UI_HEAD
+    assert "已降级" not in UI_HEAD
+    assert "reply-idle-wave" not in UI_CSS
+    assert "reply-idle-wave" not in UI_HEAD
+    assert re.search(
+        r"#compose-input-half\.lingxi-voice-mode\s+#compose-box\s*\{[^}]*"
+        r"display:\s*block",
+        UI_CSS,
+        re.S,
+    ), "recording must not disable or hide keyboard input"
+    assert "--lingxi-preview-fixed-h: 628px" in UI_CSS
+    assert "grid-template-rows: var(--lingxi-preview-fixed-h)" in UI_CSS
+    assert "syncPreviewHeight" not in UI_HEAD
+    assert "--lingxi-preview-row-h" not in UI_HEAD
 
 
 def test_layout_css_info_card_no_overflow():
@@ -256,24 +285,22 @@ def test_percep_frame_uses_vertical_compose_on_locked_cache_copy():
     assert frame.shape == (40, 30, 3)
 
 
-def test_aux_mode_switch_readonly_and_enrollment_default_cloud():
-    """切换只读缓存；进入采集默认点云；可手动回 RGBD/腕部；无图→空态。"""
+def test_aux_mode_switch_readonly_and_learning_defaults_to_wrist():
+    """切换只读缓存；进入学习默认腕部相机；点云不再是相机选项。"""
     rgbd = np.full((4, 2, 3), 1, dtype=np.uint8)
     wrist = np.full((4, 4, 3), 2, dtype=np.uint8)
-    cloud = np.full((8, 8, 3), 3, dtype=np.uint8)
-
     app = LingxiApp.__new__(LingxiApp)
     app._aux_mode = AUX_MODE_RGBD
     app._aux_manual = False
-    app._enroll_was_active = False
-    app._enrollment_active = MagicMock(return_value=False)  # type: ignore[method-assign]
+    app._learning_was_active = False
+    app._learning_active = MagicMock(return_value=False)  # type: ignore[method-assign]
     app.percep_frame = MagicMock(return_value=rgbd)  # type: ignore[method-assign]
-    app.enroll_panels = MagicMock(return_value=(wrist, cloud))  # type: ignore[method-assign]
+    app.wrist_frame = MagicMock(return_value=wrist)  # type: ignore[method-assign]
 
     assert app.effective_aux_mode() == AUX_MODE_RGBD
     assert np.array_equal(app.aux_frame(), rgbd)
     assert app.aux_label() == AUX_LABELS[AUX_MODE_RGBD]
-    assert AUX_MODE_CHOICES == ("RGBD 检测", "腕部相机", "点云")
+    assert AUX_MODE_CHOICES == ("前置相机", "腕部相机")
 
     img, label, choice = app.set_aux_mode("腕部相机")
     assert app._aux_manual is True
@@ -281,31 +308,23 @@ def test_aux_mode_switch_readonly_and_enrollment_default_cloud():
     assert np.array_equal(img, wrist)
     assert label == AUX_LABELS[AUX_MODE_WRIST]
     assert choice == "腕部相机"
-    app.enroll_panels.assert_called()
+    app.wrist_frame.assert_called()
     # 切换不得触发 render/RGBD/step：仅读缓存方法
     assert not hasattr(app, "env") or getattr(app, "env", None) is None
 
-    # 进入采集：未手动锁定时默认点云
+    # 进入学习：自动切腕部相机
     app._aux_manual = False
-    app._enroll_was_active = False
-    app._enrollment_active = MagicMock(return_value=True)  # type: ignore[method-assign]
-    assert app.effective_aux_mode() == AUX_MODE_CLOUD
-    assert np.array_equal(app.aux_frame(), cloud)
-    assert "非每帧实时" in app.aux_label()
-    assert AUX_MODE_TO_CHOICE[AUX_MODE_CLOUD] == "点云"
+    app._learning_was_active = False
+    app._learning_active = MagicMock(return_value=True)  # type: ignore[method-assign]
+    assert app.effective_aux_mode() == AUX_MODE_WRIST
+    assert np.array_equal(app.aux_frame(), wrist)
 
     # 采集中手动回 RGBD
-    img2, lab2, ch2 = app.set_aux_mode("RGBD 检测")
+    img2, lab2, ch2 = app.set_aux_mode("前置相机")
     assert app._aux_manual is True
     assert np.array_equal(img2, rgbd)
     assert lab2 == AUX_LABELS[AUX_MODE_RGBD]
-    assert ch2 == "RGBD 检测"
-
-    # 离开采集：回到 RGBD 默认
-    app._enroll_was_active = True
-    app._enrollment_active = MagicMock(return_value=False)  # type: ignore[method-assign]
-    assert app.effective_aux_mode() == AUX_MODE_RGBD
-    assert aux_label_for(AUX_MODE_CLOUD) == AUX_LABELS[AUX_MODE_CLOUD]
+    assert ch2 == "前置相机"
 
     # 无图 → 最小空态（非 None / 非大灰块）
     app.percep_frame = MagicMock(return_value=None)  # type: ignore[method-assign]
@@ -343,6 +362,7 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
     class FakeTimer:
         def __init__(self, interval):
             recorded["timer_interval"] = interval
+            recorded.setdefault("timer_intervals", []).append(interval)
 
         def tick(self, *a, **kw):
             recorded["timer_queue"] = kw.get("queue")
@@ -401,6 +421,7 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
         def __init__(self, *a, **kw):
             radio_kwargs.append(dict(kw))
             self.change = MagicMock(return_value=MagicMock())
+            self.input = MagicMock(return_value=MagicMock())
             self.elem_id = kw.get("elem_id")
 
     class FakeAudio:
@@ -413,7 +434,7 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
     fake_app.spec = SimpleNamespace(cn_name="桌面协作", ui_hint="h")
     fake_app.camera_frame.return_value = None
     fake_app.aux_frame.return_value = aux_empty_frame()
-    fake_app.aux_choice.return_value = "RGBD 检测"
+    fake_app.aux_choice.return_value = "前置相机"
     fake_app.aux_label.return_value = AUX_LABELS[AUX_MODE_RGBD]
     fake_app.status_text.return_value = "s"
     fake_app.user_message = MagicMock()
@@ -422,13 +443,22 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
     fake_app.btn_reset = MagicMock()
     fake_app.btn_enroll_start = MagicMock()
     fake_app.btn_enroll_cancel = MagicMock()
+    fake_app.btn_train_start = MagicMock()
+    fake_app.training_ui.return_value = (0.0, "训练尚未开始")
+    fake_app.learning_panel_ui.return_value = {
+        "phase": "empty", "message": "无可学习对象", "collect": False,
+        "cancel": False, "train": False, "cloud": None,
+        "coverage": "", "train_percent": 0.0,
+        "objects": [], "selected": None,
+        "recollect": False,
+    }
     fake_app.switch_scene = MagicMock()
     fake_app.tick.return_value = (
         [], None, "s", aux_empty_frame(), ui_app.gr.skip(),
-        AUX_LABELS[AUX_MODE_RGBD], "RGBD 检测",
+        AUX_LABELS[AUX_MODE_RGBD], "前置相机",
     )
     fake_app.set_aux_mode.return_value = (
-        aux_empty_frame(), AUX_LABELS[AUX_MODE_RGBD], "RGBD 检测")
+        aux_empty_frame(), AUX_LABELS[AUX_MODE_RGBD], "前置相机")
 
     with patch.object(ui_app, "LingxiApp", return_value=fake_app), \
          patch.object(ui_app.gr, "Blocks", FakeBlocks), \
@@ -438,6 +468,7 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
          patch.object(ui_app.gr, "Markdown", FakeMarkdown), \
          patch.object(ui_app.gr, "Dropdown", FakeDropdown), \
          patch.object(ui_app.gr, "Image", FakeImage), \
+         patch.object(ui_app.gr, "Slider", MagicMock()), \
          patch.object(ui_app.gr, "Radio", FakeRadio), \
          patch.object(ui_app.gr, "Button", FakeButton), \
          patch.object(ui_app.gr, "Audio", FakeAudio), \
@@ -452,32 +483,31 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
 
     assert recorded["title"] == APP_TITLE == "灵犀万象"
     assert recorded["timer_queue"] is False
-    assert recorded["timer_interval"] == TIMER_INTERVAL_S
+    assert TIMER_INTERVAL_S in recorded["timer_intervals"]
+    assert 0.25 in recorded["timer_intervals"]
     from lingxi.ui.app import launch_kwargs
     lk = launch_kwargs()
     assert lk["css"] is UI_CSS
     assert lk["head"] is UI_HEAD
 
-    # 单辅助图：仅 global + aux；无独立腕/点云 DOM 组件
-    assert recorded["image_ids"] == ["global-view", "aux-preview"]
+    # 相机仍只有一个实际预览组件；点云只在在线学习卡出现
+    assert recorded["image_ids"] == ["global-view", "aux-preview", "learning-cloud"]
     assert all(f == "jpeg" for f in recorded["image_formats"])
     assert "wrist-cam" not in recorded["image_ids"]
     assert "cloud-snap" not in recorded["image_ids"]
     assert "rgbd-panel" not in recorded["image_ids"]
-    assert any("RGBD 检测相机" in (lb or "") for lb in recorded["image_labels"])
+    assert any("前置相机" in (lb or "") for lb in recorded["image_labels"])
 
     # 无腕/点云独立 Accordion；对话 Accordion 保留；采集按钮保留
     assert not any("点云" in lb for lb in accordion_labels)
     assert not any("腕部" in lb for lb in accordion_labels)
     assert any("对话" in lb for lb in accordion_labels)
 
-    # 紧凑选择：单个 Dropdown，禁止辅助 Radio（避免三枚分散按钮）
-    aux_dds = [kw for kw in dropdown_kwargs if kw.get("elem_id") == "aux-mode-switch"]
-    assert len(aux_dds) == 1, "exactly one aux mode selector"
-    assert list(aux_dds[0].get("choices") or []) == list(AUX_MODE_CHOICES)
-    assert aux_dds[0].get("filterable") is False
-    assert not any(kw.get("elem_id") == "aux-mode-switch" for kw in radio_kwargs)
-    assert radio_kwargs == []
+    # 两个相机用点选 Radio，不得再用会遮挡预览的下拉框
+    assert not any(kw.get("elem_id") == "aux-mode-switch" for kw in dropdown_kwargs)
+    aux_radios = [kw for kw in radio_kwargs if kw.get("elem_id") == "aux-mode-switch"]
+    assert len(aux_radios) == 1
+    assert list(aux_radios[0].get("choices") or []) == ["前置相机", "腕部相机"]
 
     for kw in image_kwargs:
         if kw.get("elem_id") in ("global-view", "aux-preview"):
@@ -494,15 +524,19 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
     assert "lingxi-info-card" in classes
     assert "status-card-title" in markdown_ids
     assert "status-md" in markdown_ids
-    assert "scene-hint" in markdown_ids
-    assert any("状态与对象" in b for b in markdown_bodies)
+    assert "learning-status" in markdown_ids
+    assert any(kw.get("elem_id") == "learning-targets" for kw in radio_kwargs)
+    assert "scene-hint" not in markdown_ids
+    assert any("场景对象" in b for b in markdown_bodies)
+    assert any("在线学习" in b for b in markdown_bodies)
 
     joined = " ".join(button_labels)
     assert "注入失败" not in joined
     assert "重置场景" in joined
-    assert "开始采集" in joined
+    assert "采集数据" in joined
     assert "取消采集" in joined
-    assert "〰" in joined
+    assert "开始训练" in joined
+    assert "mic-audio" in recorded["audio_ids"]
     assert not hasattr(LingxiApp, "btn_fault")
 
     body = "\n".join(markdown_bodies)
@@ -540,8 +574,10 @@ def test_tick_returns_single_aux_and_stays_readonly():
     app = LingxiApp.__new__(LingxiApp)
     app._aux_mode = AUX_MODE_RGBD
     app._aux_manual = False
-    app._enroll_was_active = False
+    app._learning_was_active = False
     app._tts_out = __import__("collections").deque()
+    app._chat_lock = __import__("threading").Lock()
+    app.chat_log = []
     app._capture_read_refs = MagicMock(  # type: ignore[method-assign]
         return_value=("switching", 1, None, None, None))
     app.history = MagicMock(return_value=[])  # type: ignore[method-assign]
@@ -552,5 +588,5 @@ def test_tick_returns_single_aux_and_stays_readonly():
     assert aux is not None
     assert np.array_equal(aux, aux_empty_frame())
     assert "场景切换中" in status
-    assert choice == "RGBD 检测"
-    assert "RGBD" in label
+    assert choice == "前置相机"
+    assert "前置相机" in label

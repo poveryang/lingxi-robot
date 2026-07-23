@@ -124,6 +124,9 @@ class Orchestrator:
         self._started = False
         # OVD：已确认才放行的 guest id；未确认不进闭集 snapshot
         self._confirmed_guest_ids: set[str] = set()
+        self._learned_guest_ids: set[str] = set(
+            getattr(session.world, "learned_guest_ids", set()) or set()
+        )
         self._ovd_detector = None
         self._ovd_ui: dict = {}
         # ENROLL-CAP：采集进度带锁；动作只在所有者线程
@@ -138,11 +141,19 @@ class Orchestrator:
     # ---------------- 快照（跨线程安全读） ----------------
     def _filter_snapshot(self, snap: list[dict]) -> list[dict]:
         from lingxi.perception.ovd import filter_unconfirmed_guests
-        filtered = filter_unconfirmed_guests(snap, self._confirmed_guest_ids)
+        visible_guests = self._confirmed_guest_ids | self._learned_guest_ids
+        filtered = filter_unconfirmed_guests(snap, visible_guests)
         # 确认后的 guest 打上 OVD/未学会 标记（UI 只读）
         out = []
         for e in filtered:
-            if e["id"] in self._confirmed_guest_ids:
+            if e["id"] in self._learned_guest_ids:
+                e = dict(e)
+                attrs = dict(e.get("attributes") or {})
+                attrs["ovd"] = False
+                attrs["learned"] = True
+                attrs["ui_label"] = "已学习"
+                e["attributes"] = attrs
+            elif e["id"] in self._confirmed_guest_ids:
                 e = dict(e)
                 attrs = dict(e.get("attributes") or {})
                 attrs["ovd"] = True
@@ -209,6 +220,10 @@ class Orchestrator:
         """任意线程只读腕相机/点云快照副本。"""
         return self._enroll_store.get_images()
 
+    def reset_enrollment_progress(self) -> None:
+        """清空采集进度缓存；不清 OVD/学习对象。"""
+        self._enroll_store.reset()
+
     def start_enrollment(self, slug: str, display_name: str = "魔方") -> tuple[bool, str]:
         """UI 发开始：所有者线程跑采集；不开启任务录像缓冲。"""
         from lingxi.perception.enrollment import (
@@ -229,7 +244,7 @@ class Orchestrator:
             self.state = RobotState.EXECUTING
             self._enroll_cancel.clear()
             self.control.reset()
-        self._emit("say", f"开始采集新物体「{display_name}」（slug={slug}）…")
+        self._emit("say", f"开始采集{display_name}。")
 
         def _run():
             self._owner_tid = threading.get_ident()
@@ -250,11 +265,8 @@ class Orchestrator:
                     m = result.get("manifest") or {}
                     self._emit(
                         "say",
-                        f"采集完成：有效 {m.get('valid_frames')} 帧，"
-                        f"holdout {m.get('holdout_frames')}，"
-                        f"面 {m.get('n_faces')}，"
-                        f"标签来源 {m.get('training_label_source')}。"
-                        f"目录 {result.get('dataset_dir')}",
+                        f"采集完成，共 {m.get('valid_frames')} 帧，"
+                        f"覆盖 {m.get('n_faces')} 个面。可以开始训练。",
                     )
                 else:
                     err = result.get("error") or "指标未完全达标"

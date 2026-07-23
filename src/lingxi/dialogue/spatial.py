@@ -10,43 +10,66 @@ from lingxi.dialogue.resolver import describe
 
 
 def nearest_anchor(position: np.ndarray, snapshot: list[dict],
-                   exclude_ids: Optional[set[str]] = None) -> Optional[dict]:
-    """选距离最近的已知可抓物或容器作为空间锚点。"""
+                   exclude_ids: Optional[set[str]] = None,
+                   *, prefer_containers: bool = False) -> Optional[dict]:
+    """按主相机画面距离选最近已知锚点；OVD 可优先静态容器地标。"""
     exclude_ids = exclude_ids or set()
     best, best_d = None, 1e9
-    p = np.asarray(position, dtype=np.float64)[:2]
-    for e in snapshot:
-        if e["id"] in exclude_ids:
-            continue
-        if "pickable" not in e["affordances"] and "container" not in e["affordances"]:
-            continue
-        q = np.asarray(e["state"]["position"], dtype=np.float64)[:2]
+    candidates = [
+        e for e in snapshot
+        if e["id"] not in exclude_ids
+        and ("pickable" in e["affordances"] or "container" in e["affordances"])
+    ]
+    if prefer_containers:
+        stable = [e for e in candidates if "container" in e["affordances"]]
+        if stable:
+            candidates = stable
+    p = _project_to_front_camera(position)
+    for e in candidates:
+        q = _project_to_front_camera(e["state"]["position"])
         d = float(np.linalg.norm(p - q))
         if d < best_d:
             best, best_d = e, d
     return best
 
 
-def relative_phrase(position: np.ndarray, snapshot: list[dict],
-                    exclude_ids: Optional[set[str]] = None) -> str:
-    """生成「在XX左边/右边/旁边/前面/后面」类短语。
+def _project_to_front_camera(position: np.ndarray) -> np.ndarray:
+    """世界点投到冻结前置相机的归一化画面坐标（右、上为正）。"""
+    from lingxi.simulation.desk_scene import FRONT_CAMERA_EYE, FRONT_CAMERA_TARGET
 
-    约定（与 desk_scene 相机一致）：世界 +y ≈ 图像右侧，+x ≈ 远离相机（桌面远侧）。
-    """
-    anchor = nearest_anchor(position, snapshot, exclude_ids=exclude_ids)
+    eye = np.asarray(FRONT_CAMERA_EYE, dtype=np.float64)
+    target = np.asarray(FRONT_CAMERA_TARGET, dtype=np.float64)
+    forward = target - eye
+    forward /= np.linalg.norm(forward)
+    right = np.cross(forward, np.array([0.0, 0.0, 1.0]))
+    right /= np.linalg.norm(right)
+    up = np.cross(right, forward)
+    delta = np.asarray(position, dtype=np.float64)[:3] - eye
+    depth = float(delta @ forward)
+    if depth <= 1e-6:
+        return np.array([float(delta @ right), float(delta @ up)])
+    return np.array([float(delta @ right) / depth, float(delta @ up) / depth])
+
+
+def relative_phrase(position: np.ndarray, snapshot: list[dict],
+                    exclude_ids: Optional[set[str]] = None,
+                    *, prefer_containers: bool = False) -> str:
+    """生成主相机画面中的「XX左/右/上/下方」短语。"""
+    anchor = nearest_anchor(
+        position, snapshot, exclude_ids=exclude_ids,
+        prefer_containers=prefer_containers)
     if anchor is None:
         return "桌上某个位置"
-    p = np.asarray(position, dtype=np.float64)
-    a = np.asarray(anchor["state"]["position"], dtype=np.float64)
-    dx, dy = float(p[0] - a[0]), float(p[1] - a[1])
+    p = _project_to_front_camera(position)
+    a = _project_to_front_camera(anchor["state"]["position"])
+    du, dv = float(p[0] - a[0]), float(p[1] - a[1])
     name = describe(anchor["id"])
-    if abs(dx) < 0.04 and abs(dy) < 0.04:
+    if abs(du) < 0.04 and abs(dv) < 0.04:
         return f"{name}旁边"
-    # 主轴选更大分量
-    if abs(dy) >= abs(dx):
-        side = "右边" if dy > 0 else "左边"
+    if abs(du) >= abs(dv):
+        side = "右边" if du > 0 else "左边"
     else:
-        side = "前面" if dx > 0 else "后面"
+        side = "上方" if dv > 0 else "下方"
     return f"{name}{side}"
 
 
@@ -61,5 +84,5 @@ def low_conf_question(position: np.ndarray, snapshot: list[dict],
 
 def correction_ack(object_desc: str, correct_label: str | None) -> str:
     if correct_label:
-        return f"好的，我记下了：{object_desc}其实是{correct_label}。需要我现在就记住并采集学习吗？"
-    return f"好的，我知道认错了（{object_desc}）。正确名称是什么？可以说「那是XXX」。"
+        return f"明白，{object_desc}是{correct_label}。要记住它吗？"
+    return f"我认错了。{object_desc}应该叫什么？"

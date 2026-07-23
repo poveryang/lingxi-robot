@@ -155,7 +155,7 @@ def test_confirm_still_ovd_unlearned_not_stolen_by_low_conf_closed():
     assert dm.confirmed_guest_id == GUEST_BIND_ID
     assert dm.confirmed_guest_id != "apple_2"
     assert dm.confirmed_guest_id != "apple_01"
-    assert "OVD/未学会" in t2.reply
+    assert t2.ovd_ui["label"] == "OVD/未学会"
     assert dm.state == DialogueState.WAITING_LEARN_CONFIRM
     ui2 = dm.ovd_ui_status()
     assert ui2["label"] == "OVD/未学会"

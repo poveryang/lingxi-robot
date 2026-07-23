@@ -169,6 +169,9 @@ class RobotSession:
         # scene_generation 在切场景/重置时递增，防止旧帧串场。
         self._frame_lock = threading.Lock()
         self.last_frame: Optional[np.ndarray] = None
+        self.last_wrist_frame: Optional[np.ndarray] = None
+        # 腕部帧与 scene_generation 绑定；generation 被外部直接改写时仍可防串场。
+        self._wrist_frame_generation: int = -1
         self.scene_generation: int = 0
 
     def inject_fault(self, name: str):
@@ -195,6 +198,8 @@ class RobotSession:
         with self._frame_lock:
             self.scene_generation += 1
             self.last_frame = None
+            self.last_wrist_frame = None
+            self._wrist_frame_generation = -1
             return self.scene_generation
 
     def capture_frame(self):
@@ -203,10 +208,15 @@ class RobotSession:
         if hasattr(frame, "cpu"):
             frame = frame.cpu().numpy()
         frame = frame[0] if frame.ndim == 4 else frame
+        # 腕部 RGB-D 预览：与主画面同代发布；无检测/分割叠加。
+        from lingxi.perception.enrollment import capture_hand_rgbd_preview
+        wrist = capture_hand_rgbd_preview(self.env)
         if self._recording_due(time.monotonic()):
             self.frames.append(frame)
         with self._frame_lock:
             self.last_frame = frame
+            self.last_wrist_frame = wrist
+            self._wrist_frame_generation = self.scene_generation
             # generation 与 frame 同锁发布，避免 TOCTOU
 
     def _recording_due(self, now: float) -> bool:
@@ -237,6 +247,16 @@ class RobotSession:
         """任意线程只读：原子返回 (frame, scene_generation)，不触发 render。"""
         with self._frame_lock:
             return self.last_frame, self.scene_generation
+
+    def get_wrist_frame_view(self) -> tuple[Optional[np.ndarray], int]:
+        """任意线程只读：原子返回 (腕部 RGB-D 竖图, generation)，不触发 env。"""
+        with self._frame_lock:
+            if (
+                self.last_wrist_frame is None
+                or self._wrist_frame_generation != self.scene_generation
+            ):
+                return None, self.scene_generation
+            return self.last_wrist_frame, self.scene_generation
 
     def get_last_frame(self) -> Optional[np.ndarray]:
         """任意线程只读：短锁取最新帧引用（不触发 render）。"""

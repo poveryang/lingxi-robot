@@ -13,7 +13,7 @@ class SceneSpec:
     description: str          # 注入 LLM 上下文的场景说明
     ui_hint: str              # UI 页头提示
     continuous: bool = False  # 动态场景（需要空闲步进推动世界）
-    # 播报风格：detailed=逐步骤播报（桌面演示），concise=每件一句结果（流水线，防刷屏）
+    # 播报风格：detailed=逐步骤播报；concise=只保留关键结果。
     narration: str = "detailed"
     # 感知来源：groundtruth=纯真值；rgbd=HSV+深度；rgbd_model=YOLO-seg+深度（桌面）。
     # 环境变量 LINGXI_PERCEPTION 可整体覆盖（演示降级开关）
@@ -33,6 +33,7 @@ SCENES: dict[str, SceneSpec] = {
             "左边灰色盒子和右边黄色盒子；另有未学会的客座魔方（需 OVD 确认后才能操作，"
             "演示绑定预加载 rubiks_01，非通用新物体关联）。"),
         ui_hint="试试：把香蕉放进左边盒子；或说「把魔方/彩色方块放进右边盒子」触发 OVD 确认。",
+        narration="concise",
         perception="rgbd_model",
         # guest + 腕部相机：ENROLL-CAP 环拍需要 hand_camera；不改 front/灯光域
         env_kwargs={"guest_object": True, "wrist_camera": True},

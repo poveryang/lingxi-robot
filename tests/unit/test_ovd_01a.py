@@ -146,23 +146,36 @@ def test_confirm_then_learning_requested_no_fake_train():
     assert t.goals == []  # 学习问完前不抓取
     assert dm.state == DialogueState.WAITING_LEARN_CONFIRM
     assert dm.confirmed_guest_id == GUEST_BIND_ID
-    assert "OVD/未学会" in t.reply
+    assert t.ovd_ui["label"] == "OVD/未学会"
     t2 = dm.handle("是", snap)
     assert dm.learning_requested is True
     ack = learning_ack_requested()
-    assert "待采集" in ack
-    assert "开始采集" in ack
-    assert "待采集" in t2.reply
-    assert "开始采集" in t2.reply
+    assert "待学习列表" in ack
+    assert "采集或训练" in t2.reply
     # 禁止伪称训练/热载入完成
     assert "训练完成" not in t2.reply
     assert "已经学会" not in t2.reply
     assert "已热载入" not in t2.reply
-    assert "不会训练" in t2.reply or "不会训练或热载入" in t2.reply
     assert dm.enroll_slug == "rubiks"
-    # 学习答完才放行 goals
-    assert len(t2.goals) == 1
-    assert t2.goals[0].object_id == GUEST_BIND_ID
+    # 确认学习后暂停原搬运目标，先采集；不得把魔方先放进盒中。
+    assert t2.goals == []
+    assert dm.state == DialogueState.IDLE
+
+
+def test_learning_word_is_deterministic_yes_without_llm_roundtrip():
+    snap = filter_unconfirmed_guests(_snap())
+    dm = DialogueManager(parser=FakeParser([_cube_task()]))
+    dm.handle("把魔方放进右边盒子", snap)
+    dm.ingest_ovd_candidates([
+        OVDCandidate(0.5, _mask(1, 1, 5, 5), (1, 1, 4, 4),
+                     position=[-0.02, 0.18, 0.03]),
+    ], snap)
+    dm.handle("是", snap)
+    turn = dm.handle("记下来吧", snap)
+    assert dm.learning_requested is True
+    assert dm.state == DialogueState.IDLE
+    assert turn.goals == []
+    assert "待学习列表" in turn.reply and "采集或训练" in turn.reply
 
 
 def test_unconfirmed_no_grasp_goals():
@@ -206,6 +219,10 @@ def test_ui_status_readonly_fields():
 def test_parse_yes_no_and_guest_query():
     assert parse_yes_no("是的") == "yes"
     assert parse_yes_no("不是这个") == "no"
+    assert parse_yes_no("对，就是它") == "yes"
+    assert parse_yes_no("你找对了") == "yes"
+    assert parse_yes_no("好像不太对，换一个吧") == "no"
+    assert parse_yes_no("这个认错了") == "no"
     assert is_guest_object_query(ObjectQuery(shape="rubiks"))
     assert is_guest_object_query(ObjectQuery(category="cube"))
     assert not is_guest_object_query(ObjectQuery(category="apple"))

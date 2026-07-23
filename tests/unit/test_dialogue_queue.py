@@ -123,3 +123,41 @@ def test_clarify_select_all_with_extra_task():
     assert dm.state == DialogueState.WAITING_CLARIFICATION and not turn1.goals
     turn2 = dm.handle("都移进去，然后把剩下的放到右边去", snap)
     assert len(turn2.goals) == 4
+
+
+def test_explicit_new_pick_replaces_stale_clarification_queue():
+    """完整新指令不能被此前待选盒子的澄清状态吞掉。"""
+    stale = UserIntent(
+        intent=IntentType.TASK,
+        tasks=[TaskSpec(action=ActionType.PLACE_IN,
+                        object_query=ObjectQuery(category="banana"))],
+    )
+    fresh = UserIntent(
+        intent=IntentType.TASK,
+        tasks=[TaskSpec(action=ActionType.PICK,
+                        object_query=ObjectQuery(category="apple"))],
+    )
+    dm = DialogueManager(parser=FakeParser([stale, fresh]))
+    first = dm.handle("把香蕉放进盒子", _snapshot())
+    assert first.state == DialogueState.WAITING_CLARIFICATION
+
+    second = dm.handle("把苹果拿起来", _snapshot())
+    assert [(g.action, g.object_id) for g in second.goals] == [
+        (ActionType.PICK, "apple_01")]
+
+
+def test_terse_task_shaped_answer_still_clarifies_object():
+    """没有动作词的“红色方块”仍可修正模型误判并回答当前澄清。"""
+    ambiguous = UserIntent(
+        intent=IntentType.TASK,
+        tasks=[TaskSpec(action=ActionType.PICK, object_query=ObjectQuery())],
+    )
+    answer = UserIntent(
+        intent=IntentType.TASK,
+        tasks=[TaskSpec(action=ActionType.PICK,
+                        object_query=ObjectQuery(category="apple"))],
+    )
+    dm = DialogueManager(parser=FakeParser([ambiguous, answer]))
+    assert dm.handle("拿一个东西", _snapshot()).state == DialogueState.WAITING_CLARIFICATION
+    turn = dm.handle("苹果", _snapshot())
+    assert turn.goals and turn.goals[0].object_id == "apple_01"

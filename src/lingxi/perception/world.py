@@ -82,6 +82,8 @@ class PerceivedWorldModel(WorldModel):
         self.last_stage_timing_ms: dict[str, float] = {}
         self._placed_at_tick: dict[str, int] = {}
         self._last_truth_positions: dict[str, np.ndarray] = {}
+        # 仅本次服务中通过训练质量门并激活的 guest；服务重启后重新为空。
+        self.learned_guest_ids: set[str] = set()
         if backend == "model":
             self._model = ModelDetector(env, classify_shape=classify_shape,
                                         model_path=model_path,
@@ -108,6 +110,33 @@ class PerceivedWorldModel(WorldModel):
         self.last_stage_timing_ms = {}
         self._placed_at_tick = {}
         self._last_truth_positions = {}
+
+    def replace_model(self, model_path, class_names) -> None:
+        """所有者线程：先完整加载新检测器，成功后再原子替换旧引用。
+
+        UI/训练线程不得调用；加载失败时旧模型保持不变。
+        """
+        if self._requested_backend != "model":
+            raise RuntimeError("当前感知后端不是 model，拒绝切换训练权重")
+        old = self._model
+        camera_name = getattr(old, "camera_name", "front_camera")
+        conf = getattr(old, "conf", 0.4)
+        replacement = ModelDetector(
+            self.env,
+            camera_name=camera_name,
+            classify_shape=False,
+            model_path=model_path,
+            conf=conf,
+            class_names=list(class_names),
+        )
+        replacement._ensure_model()
+        self._model = replacement
+        self._active_backend = "model"
+        self.reset()
+
+    def set_learned_guest_ids(self, object_ids) -> None:
+        """所有者线程登记已学习客座，使其进入感知绑定与场景快照。"""
+        self.learned_guest_ids = {str(x) for x in (object_ids or ()) if x}
 
     def _degrade_to_truth(self, reason: str, **extra):
         if self._active_backend == "truth":
@@ -286,6 +315,9 @@ class PerceivedWorldModel(WorldModel):
         scene_t0 = time.perf_counter()
         perceptible = [oid for oid in perceptible_ids_for_scene(self.scene_key)
                        if oid in self.env.objects]
+        for oid in sorted(getattr(self, "learned_guest_ids", set())):
+            if oid in self.env.objects and oid not in perceptible:
+                perceptible.append(oid)
         off_scene = self._off_scene_parts() if self.scene_key == "conveyor" else set()
         if grasped:
             self._drop_grasped_track(grasped)

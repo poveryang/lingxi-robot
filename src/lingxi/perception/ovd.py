@@ -166,27 +166,28 @@ def conflict_phrase(overlap: ClosedOverlap | None) -> str:
 
 def confirm_question(relative_where: str, overlap: ClosedOverlap | None,
                      index: int, total: int) -> str:
-    """按候选问 yes/no（确定性模板）。"""
-    conflict = conflict_phrase(overlap)
-    prefix = f"候选{index + 1}/{total}：我在{relative_where}看到一个可能的彩色方块。"
-    if conflict:
-        prefix += conflict + "。"
-    return prefix + "是这个吗？（是/不是）"
+    """逐个确认候选；问法口语化，不限制用户必须回答固定口令。"""
+    _ = total
+    lead = "我看到" if index == 0 else "那再看"
+    prefix = f"{lead}{relative_where}有个彩色方块。"
+    view = conflict_display(overlap)
+    if view:
+        pct = int(round(float(view["conf"]) * 100))
+        label = str(view["label"])
+        prefix += f"它目前{label}，置信度{pct}%。"
+    return prefix + "这是你说的魔方吗？"
 
 
 def learning_question() -> str:
-    return ("要作为新物体学习吗？"
-            "选「是」后请在界面点「开始采集」；训练/热载入仍须下一卡 TRAIN-LITE。")
+    return "要让机器人记住这是魔方吗？"
 
 
 def learning_ack_requested() -> str:
-    return ("已记下学习请求（learning_requested/待采集）。"
-            "请点界面「开始采集」启动腕部环拍+翻面采集；"
-            "本步不会训练或热载入新检测类。")
+    return "好，魔方已加入待学习列表。"
 
 
 def learning_ack_declined() -> str:
-    return "好的，先不学习。已确认的物体仍可按演示绑定操作。"
+    return "好，先不学习。"
 
 
 def is_guest_object_query(query) -> bool:
@@ -213,19 +214,25 @@ def filter_unconfirmed_guests(snapshot: list[dict],
 
 
 def parse_yes_no(text: str) -> str | None:
-    """确定性 yes/no；无法判定返回 None（再交给 LLM）。"""
-    t = (text or "").strip().lower().replace(" ", "").replace("　", "")
+    """自然肯定/否定判断；兼容口语、ASR 标点与完整短句。"""
+    import re
+
+    t = re.sub(r"[^\w\u4e00-\u9fff]", "", (text or "").strip().lower())
     if not t:
         return None
-    yes_markers = ("是", "对", "没错", "对的", "就是", "确认", "yes", "y", "好的就是")
-    no_markers = ("不是", "否", "不对", "错", "下一个", "no", "n", "不是这个")
-    # 先匹配更长的否定，避免「不是」被「是」误吞
-    for m in no_markers:
-        if t == m or t.startswith(m):
-            return "no"
-    for m in yes_markers:
-        if t == m or t.startswith(m):
-            return "yes"
+    no_markers = (
+        "不是", "不对", "不太对", "认错", "搞错", "看错", "错了",
+        "换一个", "下一个", "别选", "不要这个", "否", "no",
+    )
+    yes_markers = (
+        "就是它", "就是这个", "这个没错", "找对了", "你找到了",
+        "没错", "对的", "对啊", "对呀", "对就是", "是的", "是这个",
+        "确认", "可以", "行", "好啊", "好的", "嗯对", "没问题", "yes",
+    )
+    if any(m in t for m in no_markers) or t in ("不", "否", "n"):
+        return "no"
+    if any(m in t for m in yes_markers) or t in ("是", "对", "嗯", "好", "行", "y"):
+        return "yes"
     return None
 
 

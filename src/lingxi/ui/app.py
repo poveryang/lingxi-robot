@@ -25,6 +25,11 @@ from lingxi.agent.parser import IntentParser
 from lingxi.agent.planner import PlanError, make_plan
 from lingxi.dialogue.manager import DialogueManager
 from lingxi.execution.orchestrator import Orchestrator, RobotState
+from lingxi.perception.incremental_training import (
+    FINAL_CLASS_ORDER,
+    TrainingJobController,
+)
+from lingxi.ui.learning_state import aggregate_learning_state
 from lingxi.scene.registry import SCENES, build_scene
 from lingxi.obs import new_session_logger
 from lingxi.video import UI_IMAGE_FORMAT, UI_TIMER_INTERVAL_S
@@ -38,22 +43,19 @@ STATE_CN = {"idle": "空闲", "executing": "执行中", "monitoring": "监控中
 DELETE_CACHE = (60, 120)
 TIMER_INTERVAL_S = UI_TIMER_INTERVAL_S
 
-# UI-01-R4：单辅助预览（紧凑模式选择 + 单 Image；只读缓存；学习默认点云）
+# UI-LEARN-01：单辅助预览只在两个真实相机源之间点选；点云移入在线学习卡。
 AUX_MODE_RGBD = "rgbd"
 AUX_MODE_WRIST = "wrist"
-AUX_MODE_CLOUD = "cloud"
-AUX_MODE_KEYS = (AUX_MODE_RGBD, AUX_MODE_WRIST, AUX_MODE_CLOUD)
-AUX_MODE_CHOICES = ("RGBD 检测", "腕部相机", "点云")
+AUX_MODE_KEYS = (AUX_MODE_RGBD, AUX_MODE_WRIST)
+AUX_MODE_CHOICES = ("前置相机", "腕部相机")
 AUX_MODE_TO_CHOICE = {
-    AUX_MODE_RGBD: "RGBD 检测",
+    AUX_MODE_RGBD: "前置相机",
     AUX_MODE_WRIST: "腕部相机",
-    AUX_MODE_CLOUD: "点云",
 }
 AUX_CHOICE_TO_MODE = {v: k for k, v in AUX_MODE_TO_CHOICE.items()}
 AUX_LABELS = {
-    AUX_MODE_RGBD: "RGBD 检测相机（上：检测｜下：深度）",
-    AUX_MODE_WRIST: "腕部相机（只读缓存）",
-    AUX_MODE_CLOUD: "融合点云快照（视点后更新，非每帧实时）",
+    AUX_MODE_RGBD: "前置相机（上：检测｜下：深度）",
+    AUX_MODE_WRIST: "腕部相机（上：彩色｜下：深度）",
 }
 # 空态：小幅 2:3 浅底，避免 Gradio Image(None) 的大灰上传占位
 _AUX_EMPTY_FRAME = None
@@ -75,6 +77,36 @@ def aux_empty_frame():
         img[h // 2 - 1: h // 2 + 2, w // 4: 3 * w // 4] = 210
         _AUX_EMPTY_FRAME = img
     return _AUX_EMPTY_FRAME
+
+
+def training_progress_html(percent: float) -> str:
+    """纯展示进度条；百分比来自训练进程落盘状态，不做平滑或美化。"""
+    value = max(0.0, min(100.0, float(percent)))
+    return (
+        '<div class="training-bar" role="progressbar" '
+        f'aria-valuenow="{value:.1f}" aria-valuemin="0" aria-valuemax="100">'
+        f'<div class="training-bar-fill" style="width:{value:.1f}%"></div>'
+        f'<span>{value:.0f}%</span></div>'
+    )
+
+
+def learning_coverage_html(progress: dict) -> str:
+    """采集覆盖辅助条：只展示真实计数，不按时间伪造覆盖。"""
+    if not progress:
+        return ""
+    views_done = int(progress.get("views_done") or 0)
+    views_total = int(progress.get("views_total") or 0)
+    valid = int(progress.get("valid_frames") or 0)
+    faces_value = progress.get("faces_seen") or []
+    faces = len(set(faces_value)) if isinstance(faces_value, (list, tuple)) else 0
+    ratio = max(0.0, min(1.0, float(progress.get("coverage_ratio") or 0.0)))
+    return (
+        '<div class="coverage-strip">'
+        f'<span>空间覆盖 {ratio:.0%}</span>'
+        f'<span>有效视点 {views_done}/{views_total or "—"}</span>'
+        f'<span>有效帧 {valid}</span><span>已见面 {faces}</span>'
+        '</div>'
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -279,14 +311,27 @@ class LingxiApp:
         # 服务端权威对话记录 / 对话锁在首建场景前就绪（owner 线程也会 _append）
         self._chat_lock = threading.Lock()
         self.chat_log: list[dict] = []
+        self._chat_version = 0
+        self._chat_tick_version = -1
         self._dm_lock = threading.Lock()
         self._events: deque = deque()
         self._scene_gen = 0
         self._scene_failed = False  # teardown 后直至重建成功：只读返回失败占位
-        # UI-01-R4：单辅助预览模式（只读缓存切换；学习/采集默认点云）
+        # TRAIN-LITE：训练进程不持有 env；磁盘遗留结果不会在服务重启后自动激活。
+        self.training = TrainingJobController(
+            repo_root=REPO_ROOT,
+            out_dir=REPO_ROOT / "artifacts" / "models" / "desk_v4_rubiks",
+            work_dir=REPO_ROOT / "artifacts" / "incremental",
+            log_path=REPO_ROOT / "artifacts" / "logs" / "train-lite-01" / "ui_train.log",
+            epochs=20,
+            device=os.environ.get("LINGXI_TRAIN_GPU", "1"),
+        )
+        self._last_reset_model_message = ""
+        # UI-LEARN-01：双相机只读缓存；进入学习/采集时默认切腕部相机。
         self._aux_mode = AUX_MODE_RGBD
         self._aux_manual = False
-        self._enroll_was_active = False
+        self._learning_was_active = False
+        self._selected_learning_slug: str | None = None
         self._run_on_owner(self._build_owner, scene_key, name=f"lingxi-boot-{scene_key}")
 
     def _vad_reset(self):
@@ -420,6 +465,8 @@ class LingxiApp:
         try:
             if hasattr(self.session.world, "logger"):
                 self.session.world.logger = self.logger
+            # 同一服务会话中已启用的模型在切换/重建场景后继续生效；新服务必为空。
+            self._apply_training_model_owner(allow_pending=False)
             self._scene_gen += 1
             with self.session._frame_lock:
                 self.session.scene_generation = self._scene_gen
@@ -473,6 +520,10 @@ class LingxiApp:
         if orch is not None and hasattr(orch, "clear_ovd_runtime"):
             orch.clear_ovd_runtime()
         self.logger.log("ui", "switch_scene", scene=key)
+        self._aux_mode = AUX_MODE_RGBD
+        self._aux_manual = False
+        self._learning_was_active = False
+        self._selected_learning_slug = None
         with self._switch_lock:
             self._switching = True
             try:
@@ -493,7 +544,7 @@ class LingxiApp:
                 self._invalidate_scene()
                 self._append("assistant", f"场景切换失败：{e}")
                 return (self.history(), None,
-                        "**机器人状态**：场景不可用，请重新切换")
+                        "场景不可用，请重新切换。")
             finally:
                 self._switching = False
         self._append("assistant", f"已切换到{self.spec.cn_name}场景。{self.spec.ui_hint}")
@@ -504,21 +555,29 @@ class LingxiApp:
     def _append(self, role: str, content: str):
         with self._chat_lock:
             self.chat_log = self.chat_log + [{"role": role, "content": content}]
+            self._chat_version = getattr(self, "_chat_version", 0) + 1
+        logger = getattr(self, "logger", None)
+        if logger is not None:
+            logger.log("ui", "chat_message", role=role, content=content)
         if role == "assistant":
             self._last_reply = content
 
     def history(self) -> list[dict]:
         with self._chat_lock:
-            return self.chat_log
+            return newest_turns_first(list(self.chat_log))
+
+    def _history_for_tick(self):
+        """定时器仅在消息变化时更新 Chatbot，避免反复重绘抢夺滚动条。"""
+        with self._chat_lock:
+            version = getattr(self, "_chat_version", 0)
+            if getattr(self, "_chat_tick_version", -1) == version:
+                return gr.skip()
+            self._chat_tick_version = version
+            return newest_turns_first(list(self.chat_log))
 
     # ---------------- 画面与状态（纯只读，同代原子） ----------------
     def _status_from_orch(self, orch) -> str:
-        state = STATE_CN.get(orch.state.value, orch.state.value)
-        queued = len(orch._queue)
-        blocks = [f"**机器人状态**：{state}" + (f"（队列 {queued} 个任务）" if queued else "")]
-        rules = orch.standing_rules
-        if rules:
-            blocks.append("**持续任务**：" + "；".join(r.description for r in rules))
+        """右栏只返回场景对象；机器人状态、持续任务、OVD 技术态不在 UI 展示。"""
         from lingxi.scene.catalog import (
             UI_STATUS_HIDDEN_IDS,
             display_names_for_ids,
@@ -528,7 +587,7 @@ class LingxiApp:
         # 编号仅按面板可见对象；料盒不进列表；不展示位置/inside/grasped
         visible = [e for e in snap if e["id"] not in UI_STATUS_HIDDEN_IDS]
         name_by_oid = display_names_for_ids([e["id"] for e in visible])
-        obj_lines = ["**场景对象**："]
+        obj_lines = []
         for e in visible:
             tags = object_display_tags(e["id"], e.get("attributes") or {})
             name = name_by_oid.get(e["id"], e["id"])
@@ -536,57 +595,24 @@ class LingxiApp:
                 obj_lines.append(f"- {name}：{'｜'.join(tags)}")
             else:
                 obj_lines.append(f"- {name}")
-        blocks.append("\n".join(obj_lines))
-        # OVD UI 只读条（确认后相对位置 / 待采集；不触发推理）
-        dm = getattr(self, "dm", None)
-        status_fn = getattr(dm, "ovd_ui_status", None) if dm is not None else None
-        if callable(status_fn):
-            st = status_fn() or {}
-            if st.get("label"):
-                bits = [f"**开放词汇**：{st['label']}"]
-                if st.get("relative"):
-                    bits.append(f"位置：{st['relative']}")
-                if st.get("conflict"):
-                    bits.append(st["conflict"])
-                if st.get("learning"):
-                    bits.append(st["learning"])
-                if st.get("bind_note"):
-                    bits.append(st["bind_note"])
-                if st.get("enroll_ready"):
-                    bits.append("可点「开始采集」")
-                blocks.append("；".join(bits))
-        # ENROLL 进度（只读带锁快照）
-        ep_fn = getattr(orch, "enrollment_progress", None)
-        if callable(ep_fn):
-            ep = ep_fn() or {}
-            if ep.get("state") and ep.get("state") != "idle":
-                faces = ep.get("n_faces", 0)
-                blocks.append(
-                    f"**在线采集**：{ep.get('state')}｜"
-                    f"轮次 {ep.get('round_idx', 0)+1}/{ep.get('n_rounds', 0)}｜"
-                    f"视点 {ep.get('view_idx', 0)+1}/{ep.get('n_views', 0)}｜"
-                    f"有效 {ep.get('valid_frames', 0)} / 丢弃 {ep.get('discarded_frames', 0)}｜"
-                    f"holdout {ep.get('holdout_frames', 0)}｜面 {faces}｜"
-                    f"{ep.get('message', '')}"
-                )
-        return "\n\n".join(blocks)
+        return "\n".join(obj_lines) if obj_lines else "当前没有可显示的场景对象。"
 
     def _read_view_bundle(self) -> tuple[object, str, object]:
         """同代读取 (frame, status, percep)。混代或切换中返回占位。"""
         mode, gen, session, orch, _events = self._capture_read_refs()
         if mode == "switching":
-            return None, "**机器人状态**：场景切换中……", None
+            return None, "场景切换中……", None
         if mode != "ok":
-            return None, "**机器人状态**：场景不可用，请重新切换", None
+            return None, "场景不可用，请重新切换。", None
         frame, fgen = session.get_frame_view()
         if fgen != gen:
-            return None, "**机器人状态**：场景切换中……", None
+            return None, "场景切换中……", None
         status = self._status_from_orch(orch)
         viz = getattr(session.world, "viz_frame", None)
         # viz_frame 已在锁内 copy；此处仅做展示层横→纵重组，不触发感知/渲染
         percep = compose_rgbd_vertical(viz() if viz else None)
         if not self._read_still_current(gen, session, orch):
-            return None, "**机器人状态**：场景切换中……", None
+            return None, "场景切换中……", None
         return frame, status, percep
 
     def camera_frame(self):
@@ -605,7 +631,7 @@ class LingxiApp:
         return percep
 
     def _enrollment_active(self) -> bool:
-        """采集进行中（running/cancelling）——辅助预览默认切点云。"""
+        """采集进行中（running/cancelling）。"""
         mode, gen, session, orch, _ = self._capture_read_refs()
         if mode != "ok" or orch is None:
             return False
@@ -618,21 +644,21 @@ class LingxiApp:
             return False
         return active
 
-    def _sync_aux_mode_for_enrollment(self) -> None:
-        """进入采集→默认点云；离开采集→回到 RGBD。用户手动切换期间尊重手动选择。"""
-        active = self._enrollment_active()
-        if active and not self._enroll_was_active:
+    def _learning_active(self) -> bool:
+        dm = getattr(self, "dm", None)
+        requested = bool(dm is not None and getattr(dm, "learning_requested", False))
+        return requested or self._enrollment_active()
+
+    def _sync_aux_mode_for_learning(self) -> None:
+        """学习意图首次成立或采集开始时，自动切换到腕部相机。"""
+        active = self._learning_active()
+        if active and not self._learning_was_active:
             self._aux_manual = False
-            self._aux_mode = AUX_MODE_CLOUD
-        elif not active and self._enroll_was_active:
-            self._aux_manual = False
-            self._aux_mode = AUX_MODE_RGBD
-        self._enroll_was_active = active
+            self._aux_mode = AUX_MODE_WRIST
+        self._learning_was_active = active
 
     def effective_aux_mode(self) -> str:
-        self._sync_aux_mode_for_enrollment()
-        if self._enrollment_active() and not self._aux_manual:
-            return AUX_MODE_CLOUD
+        self._sync_aux_mode_for_learning()
         return self._aux_mode if self._aux_mode in AUX_MODE_KEYS else AUX_MODE_RGBD
 
     def set_aux_mode(self, choice: str):
@@ -643,14 +669,28 @@ class LingxiApp:
         return self.aux_frame(), aux_label_for(key), AUX_MODE_TO_CHOICE[key]
 
     def aux_frame(self):
-        """单辅助预览：按模式读 viz / 腕相机 / 点云快照缓存；无图→最小空态。"""
+        """单辅助预览：只在前置感知缓存与腕部原始 RGB 缓存间切换。"""
         mode = self.effective_aux_mode()
         if mode == AUX_MODE_RGBD:
             frame = self.percep_frame()
         else:
-            wrist, cloud = self.enroll_panels()
-            frame = wrist if mode == AUX_MODE_WRIST else cloud
+            frame = self.wrist_frame()
         return frame if frame is not None else aux_empty_frame()
+
+    def wrist_frame(self):
+        """只读腕部 RGB-D 缓存；普通预览绝不触发传感器读取。"""
+        mode, gen, session, orch, _ = self._capture_read_refs()
+        if mode != "ok" or session is None:
+            return None
+        getter = getattr(session, "get_wrist_frame_view", None)
+        if callable(getter):
+            frame, fgen = getter()
+            if fgen != gen or not self._read_still_current(gen, session, orch):
+                return None
+            return frame
+        # 后台卡接入前/采集期间的兼容路径：仍是所有者线程已发布的真实腕部帧。
+        wrist, _cloud = self.enroll_panels()
+        return wrist
 
     def aux_choice(self) -> str:
         return AUX_MODE_TO_CHOICE[self.effective_aux_mode()]
@@ -929,6 +969,9 @@ class LingxiApp:
         except ValueError as e:
             self._append("assistant", f"采集名称非法：{e}")
             return self.history()
+        if getattr(self, "_selected_learning_slug", None) != slug:
+            self._append("assistant", "请先在在线学习列表中单选一个待学习对象。")
+            return self.history()
 
         def _start(o):
             return o.start_enrollment(slug, name)
@@ -943,6 +986,232 @@ class LingxiApp:
 
     def btn_enroll_cancel(self):
         return self._ctl(lambda o: o.cancel_enrollment(), "取消采集")
+
+    def btn_train_start(self):
+        """启动独立训练进程；仿真继续使用当前模型。"""
+        spec = getattr(self, "spec", None)
+        if spec is None or getattr(spec, "key", None) != "desk":
+            self._append("assistant", "增量训练目前只支持桌面协作场景。")
+            return self.history()
+        if not getattr(self, "_selected_learning_slug", None):
+            self._append("assistant", "请先在在线学习列表中单选要训练的对象。")
+            return self.history()
+        ok, message = self.training.start()
+        self.logger.log("ui", "training_start", accepted=ok, message=message)
+        self._append("assistant", message)
+        return self.history()
+
+    @staticmethod
+    def _format_duration(seconds) -> str:
+        if seconds is None:
+            return "计算中"
+        seconds = max(0, int(round(float(seconds))))
+        minutes, sec = divmod(seconds, 60)
+        return f"{minutes}分{sec:02d}秒" if minutes else f"{sec}秒"
+
+    def training_ui(self):
+        """只读训练 JSON，返回诚实百分比和 UI 文案。"""
+        snap = self.training.snapshot()
+        if not snap.get("launched_this_session"):
+            return 0.0, "**在线训练**：尚未开始｜当前模型：desk_v4（不认识魔方）"
+        progress = snap.get("progress") or {}
+        result = snap.get("result") or {}
+        state = progress.get("state", "idle")
+        percent = float(progress.get("percent") or 0.0)
+        elapsed = self._format_duration(progress.get("elapsed_s", 0))
+        eta = self._format_duration(progress.get("eta_s"))
+        epoch = int(progress.get("epoch") or 0)
+        epochs = int(progress.get("epochs") or self.training.epochs)
+        if snap.get("activated_weights"):
+            return 100.0, "**在线训练**：已启用增量模型｜仅本次服务会话有效"
+        if state == "preparing":
+            text = f"**在线训练**：正在准备数据｜已用 {elapsed}"
+        elif state == "training":
+            text = f"**在线训练**：第 {epoch}/{epochs} 轮｜已用 {elapsed}｜预计剩余 {eta}"
+        elif state == "evaluating":
+            text = f"**在线训练**：正在验证质量门｜已用 {elapsed}"
+        elif state == "passed" and result.get("passed"):
+            metrics = result.get("metrics") or result.get("quality") or result
+            rubiks = metrics.get("rubiks_front_detection_rate")
+            if rubiks is None:
+                rubiks = metrics.get("rubiks_detection_rate")
+            old_map = metrics.get("old_map50")
+            facts = []
+            if rubiks is not None:
+                facts.append(f"前置相机魔方检出率 {float(rubiks):.0%}")
+            if old_map is not None:
+                facts.append(f"旧类 mAP50 {float(old_map):.3f}")
+            detail = ("｜" + "｜".join(facts)) if facts else ""
+            text = f"**在线训练**：质量门通过{detail}｜点击“重置场景”启用"
+        elif state == "failed" or (not snap.get("running") and not result.get("passed")):
+            raw_error = progress.get("error") or result.get("error") or "未知错误"
+            error = str(raw_error).splitlines()[0]
+            text = f"**在线训练**：失败｜仍使用原模型｜{error}"
+        else:
+            text = f"**在线训练**：{progress.get('message') or state}｜已用 {elapsed}"
+        if progress.get("read_warning") or result.get("read_warning"):
+            text += "｜⚠️ 状态文件读取异常"
+        return percent, text
+
+    def learning_panel_ui(self) -> dict:
+        """在线学习卡只读聚合；按钮与覆盖率来自确定性纯状态模块。"""
+        mode, gen, session, orch, _ = self._capture_read_refs()
+        if mode != "ok" or orch is None:
+            return {
+                "phase": "empty", "message": "场景切换中，请稍候。",
+                "collect": False, "cancel": False, "train": False,
+                "cloud": None, "coverage": "", "train_percent": 0.0,
+                "objects": [], "selected": None,
+                "recollect": False,
+            }
+        dm = getattr(self, "dm", None)
+        ovd_fn = getattr(dm, "ovd_ui_status", None) if dm is not None else None
+        ovd = ovd_fn() if callable(ovd_fn) else {}
+        ep_fn = getattr(orch, "enrollment_progress", None)
+        ep = ep_fn() if callable(ep_fn) else {}
+        train_snap = self.training.snapshot()
+        learning = aggregate_learning_state(
+            ovd=ovd,
+            enrollment=ep,
+            training=train_snap,
+            dataset_root=REPO_ROOT / "artifacts" / "dataset",
+        )
+        phase = learning.phase
+        target_name = learning.target_name or "新物体"
+        objects = []
+        if learning.slug and phase != "empty":
+            phase_label = {
+                "target_ready": "待采集",
+                "capturing": "采集中",
+                "dataset_ready": "数据已就绪",
+                "training": "训练中",
+                "passed": "训练完成，待重置",
+                "failed": "训练失败",
+            }.get(phase, "待处理")
+            objects.append({
+                "slug": learning.slug,
+                "name": target_name,
+                "label": f"{target_name}｜{phase_label}",
+            })
+        valid_slugs = {item["slug"] for item in objects}
+        selected = getattr(self, "_selected_learning_slug", None)
+        if selected not in valid_slugs:
+            selected = None
+            self._selected_learning_slug = None
+
+        if phase == "capturing":
+            message = (
+                f"**正在采集：{target_name}**  "
+                f"\n点云随有效视点逐步生长；{learning.message or '正在环拍'}"
+            )
+        elif phase == "training":
+            _percent, message = self.training_ui()
+        elif phase == "passed":
+            _percent, message = self.training_ui()
+        elif phase == "failed":
+            _percent, message = self.training_ui()
+        elif phase == "dataset_ready":
+            message = f"**{target_name}的数据已就绪**  \n可开始小规模增量训练。"
+        elif phase == "target_ready":
+            message = f"**待学习：{target_name}**  \n{learning.message}，请采集多视角数据。"
+        else:
+            message = "场景中没有已确认的可学习对象。请先通过对话指明新物体是什么。"
+
+        _wrist, cloud = self.enroll_panels()
+        train_percent, _train_text = self.training_ui()
+        if not self._read_still_current(gen, session, orch):
+            return {
+                "phase": "empty", "message": "场景切换中，请稍候。",
+                "collect": False, "cancel": False, "train": False,
+                "cloud": None, "coverage": "", "train_percent": 0.0,
+                "objects": [], "selected": None,
+                "recollect": False,
+            }
+        return {
+            "phase": phase,
+            "message": message,
+            "collect": learning.collect_visible and selected is not None,
+            # 显隐严格绑定阶段，避免定时刷新残留上一阶段按钮。
+            "cancel": phase == "capturing",
+            "train": (learning.train_visible or phase == "failed")
+            and selected is not None,
+            "cloud": cloud if phase == "capturing" else None,
+            "coverage": learning_coverage_html(learning.to_dict())
+            if phase == "capturing" else "",
+            "train_percent": train_percent,
+            "objects": objects,
+            "selected": selected,
+            "recollect": phase == "dataset_ready" and selected is not None,
+        }
+
+    def select_learning_target(self, slug: str | None):
+        """UI 单选待学习对象；当前后端单 guest，结构按多对象列表保留。"""
+        state = self.learning_panel_ui()
+        valid = {item["slug"] for item in state.get("objects", [])}
+        self._selected_learning_slug = slug if slug in valid else None
+        return None
+
+    def btn_enroll_recollect(self):
+        """归档所选对象的已就绪数据，使其回到可重新采集状态。"""
+        slug = getattr(self, "_selected_learning_slug", None)
+        if not slug:
+            self._append("assistant", "请先单选要重新采集的对象。")
+            return self.history()
+        snap = self.training.snapshot()
+        if snap.get("running"):
+            self._append("assistant", "训练正在进行，不能清理当前训练数据。")
+            return self.history()
+        try:
+            from lingxi.perception.enrollment import archive_enroll_dataset
+            backup = archive_enroll_dataset(
+                REPO_ROOT / "artifacts" / "dataset", slug)
+        except (OSError, ValueError) as exc:
+            self._append("assistant", f"无法准备重新采集：{exc}")
+            return self.history()
+        orch = getattr(self, "orch", None)
+        if orch is not None and hasattr(orch, "reset_enrollment_progress"):
+            orch.reset_enrollment_progress()
+        if backup is None:
+            self._append("assistant", "当前没有可归档的数据，可以直接重新采集。")
+        else:
+            self._append("assistant", "旧数据已归档，可以重新采集。")
+            self.logger.log(
+                "ui", "enrollment_dataset_archived",
+                slug=slug, backup=str(backup),
+            )
+        return self.history()
+
+    def _apply_training_model_owner(self, *, allow_pending: bool) -> None:
+        """仅机器人所有者线程调用；加载成功后才替换世界模型。"""
+        self._last_reset_model_message = ""
+        controller = getattr(self, "training", None)
+        session = getattr(self, "session", None)
+        spec = getattr(self, "spec", None)
+        if controller is None or session is None or getattr(spec, "key", None) != "desk":
+            return
+        pending = controller.pending_activation() if allow_pending else {}
+        weights = pending.get("weights_path") if pending.get("activatable") else None
+        is_pending = bool(weights)
+        if not weights:
+            weights = controller.activated_weights
+        if not weights:
+            return
+        try:
+            session.world.replace_model(weights, FINAL_CLASS_ORDER)
+            if hasattr(session.world, "set_learned_guest_ids"):
+                session.world.set_learned_guest_ids({"rubiks_01"})
+        except Exception as exc:  # 新模型失败时 world 保留旧模型
+            if is_pending:
+                controller.mark_activation_failed(str(exc))
+                self._last_reset_model_message = (
+                    f"场景已重置，但新模型加载失败，仍使用原模型：{exc}"
+                )
+            self.logger.log("ui", "training_model_activation_failed", error=repr(exc))
+            return
+        if is_pending:
+            controller.mark_activated(weights)
+            self._last_reset_model_message = "场景已重置，已启用刚训练好的魔方模型。"
+            self.logger.log("ui", "training_model_activated", weights=str(weights))
 
     def enroll_panels(self):
         """只读腕相机 / 点云快照；永不 render。"""
@@ -994,7 +1263,11 @@ class LingxiApp:
             finally:
                 self._switching = False
         self.logger.log("ui", "reset_done", dropped_events=drained)
-        self._append("assistant", "场景已重置。")
+        self._aux_mode = AUX_MODE_RGBD
+        self._aux_manual = False
+        self._learning_was_active = False
+        self._selected_learning_slug = None
+        self._append("assistant", self._last_reset_model_message or "场景已重置。")
         return self.history()
 
     def _reset_owner(self):
@@ -1002,6 +1275,8 @@ class LingxiApp:
         if self.env is None or self.session is None:
             raise RuntimeError("reset 时场景引用已失效")
         self.env.reset(seed=self.seed)
+        # reset 是训练结果唯一的首次激活闸门；失败时旧检测器保持不变。
+        self._apply_training_model_owner(allow_pending=True)
         self.session.sync_after_reset()
         self._scene_gen += 1
         with self.session._frame_lock:
@@ -1062,11 +1337,11 @@ class LingxiApp:
     def tick(self):
         mode, gen, session, orch, events = self._capture_read_refs()
         if mode == "switching":
-            return (self.history(), None, "**机器人状态**：场景切换中……",
+            return (self._history_for_tick(), None, "场景切换中……",
                     aux_empty_frame(),
                     gr.skip(), aux_label_for(AUX_MODE_RGBD), AUX_MODE_TO_CHOICE[AUX_MODE_RGBD])
         if mode != "ok":
-            return (self.history(), None, "**机器人状态**：场景不可用，请重新切换",
+            return (self._history_for_tick(), None, "场景不可用，请重新切换。",
                     aux_empty_frame(),
                     gr.skip(), aux_label_for(AUX_MODE_RGBD), AUX_MODE_TO_CHOICE[AUX_MODE_RGBD])
         # 事件搬运用捕获的 events 引用；若已换代则跳过
@@ -1084,7 +1359,7 @@ class LingxiApp:
         aux_mode = self.effective_aux_mode()
         tts = self._tts_out.popleft() if self._tts_out else gr.skip()
         return (
-            self.history(), frame, status, aux, tts,
+            self._history_for_tick(), frame, status, aux, tts,
             aux_label_for(aux_mode), AUX_MODE_TO_CHOICE[aux_mode],
         )
 
@@ -1130,8 +1405,8 @@ class LingxiApp:
 # ---------------------------------------------------------------------------
 APP_TITLE = "灵犀万象"
 # Gradio 6.20 流式 Audio 无可靠 Space-hold PTT API（DOM 点录/服务端 recording
-# 往返均竞态）；显式降级：声波按钮切换语音模式并露出既有麦克风控件。
-PTT_MODE = "degraded_mic_toggle"
+# 往返均竞态）；声波按钮直接启停既有的浏览器流式麦克风控件。
+PTT_MODE = "direct_mic_toggle"
 PTT_CAPABLE = False
 
 # 主预览宽视口三列；≤1280 断点后全局独占一行，辅助列+状态同组并排（状态不单独换行）
@@ -1141,10 +1416,28 @@ GLOBAL_VIEW_ASPECT = "4 / 3"
 GLOBAL_VIEW_MAX_H = 720  # 960×720 → 列内预览总高上限
 # R4：竖向 RGBD（典型 640×960）宽高比驱动辅助列宽；禁止 400–520 硬带宽
 AUX_PREVIEW_ASPECT = "2 / 3"  # width / height；compose_rgbd_vertical 输出
-STATUS_COL_MAX_W = 280  # 紧凑右列
+STATUS_COL_MAX_W = 340  # 为对象列表与采集点云留出空间
 UI_CONTAINER_MAX_W = 1680  # 为宽预览列+全局余量留空间
 COMPOSE_WRAP_BREAKPOINT_PX = 720  # 窄屏通讯行才整体换行
 AUX_MODE_CTRL_H = "2.25rem"  # 模式选择固定小高度
+
+
+def newest_turns_first(messages: list[dict]) -> list[dict]:
+    """对话按“最新一轮置顶”展示；每轮内部仍保持用户→机器人顺序。"""
+    groups: list[list[dict]] = []
+    current: list[dict] = []
+    for message in messages:
+        if message.get("role") == "user":
+            if current:
+                groups.append(current)
+            current = [message]
+        elif current:
+            current.append(message)
+        else:
+            groups.append([message])
+    if current:
+        groups.append(current)
+    return [message for group in reversed(groups) for message in group]
 
 
 def compose_rgbd_vertical(panel):
@@ -1179,10 +1472,11 @@ UI_CSS = """
   --lingxi-global-max-h: 720px;
   --lingxi-aux-aspect: 2 / 3;
   --lingxi-aux-mode-h: 2.25rem;
-  --lingxi-status-col-max: 280px;
+  --lingxi-status-col-max: 340px;
   --lingxi-card-border: #d0d5dd;
   --lingxi-card-bg: #f7f8fa;
   --lingxi-compose-wrap-bp: 720px;
+  --lingxi-preview-fixed-h: 628px;
 }
 .gradio-container { max-width: 1680px !important; padding-top: 8px !important; }
 /* A：顶栏紧凑，左右同行，无巨量留白 */
@@ -1205,17 +1499,18 @@ UI_CSS = """
 .scene-switch {
   display: flex !important; flex-direction: row !important; align-items: center !important;
   gap: 8px !important; flex-wrap: nowrap !important; white-space: nowrap;
-  max-width: 320px; margin: 0 !important; padding: 0 !important;
+  max-width: 390px; margin: 0 !important; padding: 0 !important;
   min-height: 0 !important; flex: 0 0 auto !important;
 }
-.scene-switch .scene-label, #scene-label {
-  font-size: 0.9rem !important; color: #344054; white-space: nowrap;
-  margin: 0 !important; padding: 0 !important; line-height: 1.2 !important;
-}
-#scene-label { width: auto !important; flex: 0 0 auto !important; }
 #scene-dropdown {
   margin: 0 !important; min-height: 0 !important; flex: 1 1 auto !important;
   min-width: 140px !important; max-width: 220px;
+}
+#btn-reset {
+  height: 36px !important; min-height: 36px !important;
+  min-width: 84px !important; width: 84px !important;
+  padding: 4px 10px !important; white-space: nowrap !important;
+  flex: 0 0 84px !important;
 }
 #scene-dropdown input, #scene-dropdown .wrap, #scene-dropdown .wrap-inner {
   min-height: 36px !important; height: 36px !important; margin: 0 !important;
@@ -1227,7 +1522,7 @@ UI_CSS = """
   grid-template-columns:
     minmax(0, 2fr)
     minmax(280px, 1fr)
-    minmax(220px, var(--lingxi-status-col-max));
+    minmax(280px, var(--lingxi-status-col-max));
   align-items: stretch !important;
   gap: 10px !important;
   width: 100% !important;
@@ -1245,7 +1540,8 @@ UI_CSS = """
   width: 100%;
   max-width: var(--lingxi-global-max);
   justify-self: start;
-  align-self: stretch;
+  align-self: start !important;
+  height: max-content !important;
   margin: 0 !important;
   min-height: 0 !important;
 }
@@ -1260,6 +1556,8 @@ UI_CSS = """
   min-height: 0 !important;
   max-height: var(--lingxi-global-max-h) !important;
   background: #111 !important;
+  transition: none !important;
+  animation: none !important;
 }
 #global-view img {
   width: 100% !important;
@@ -1268,6 +1566,8 @@ UI_CSS = """
   max-height: var(--lingxi-global-max-h) !important;
   object-fit: contain !important;
   object-position: center;
+  transition: none !important;
+  animation: none !important;
 }
 
 /* 辅助列：只跟随全局列行高；仅模式选择+单图。 */
@@ -1310,6 +1610,25 @@ UI_CSS = """
   height: calc(var(--lingxi-aux-mode-h) - 2px) !important;
   margin: 0 !important;
 }
+/* 双相机点选：Radio 渲染为紧凑分段按钮，不产生遮挡预览的浮层。 */
+#aux-mode-switch .wrap,
+#aux-mode-switch [role="radiogroup"] {
+  display: grid !important; grid-template-columns: 1fr 1fr !important;
+  gap: 4px !important; width: 100% !important;
+}
+#aux-mode-switch label {
+  min-height: 32px !important; height: 32px !important;
+  margin: 0 !important; padding: 5px 8px !important;
+  border: 1px solid #d0d5dd !important; border-radius: 7px !important;
+  justify-content: center !important; white-space: nowrap !important;
+  background: #fff !important; font-size: 12px !important;
+}
+#aux-mode-switch label:has(input:checked) {
+  color: #067647 !important; border-color: #12b76a !important;
+  background: #ecfdf3 !important; font-weight: 600 !important;
+}
+#aux-mode-switch label input { display: none !important; }
+#aux-mode-switch label span { display: inline !important; }
 #aux-preview {
   flex: 1 1 0 !important;
   width: 100%;
@@ -1325,6 +1644,8 @@ UI_CSS = """
   max-height: none !important;
   aspect-ratio: unset;
   background: #f4f5f7 !important;
+  transition: none !important;
+  animation: none !important;
 }
 #aux-preview img {
   width: 100% !important;
@@ -1332,6 +1653,8 @@ UI_CSS = """
   max-height: none !important;
   object-fit: contain !important;
   object-position: center top;
+  transition: none !important;
+  animation: none !important;
 }
 #aux-preview .label-wrap {
   font-size: 12px !important; line-height: 1.2 !important; margin-bottom: 2px !important;
@@ -1348,12 +1671,14 @@ UI_CSS = """
 /* C：状态卡边框/圆角/内边距；与主区等高可滚动 */
 #status-panel.lingxi-info-card,
 .lingxi-info-card {
+  display: grid !important;
+  grid-template-rows: auto minmax(0, 36%) minmax(220px, 1fr) !important;
   border: 1px solid var(--lingxi-card-border) !important;
   border-radius: 10px !important;
   background: var(--lingxi-card-bg) !important;
   padding: 10px 12px !important;
   box-sizing: border-box !important;
-  overflow-y: auto !important;
+  overflow-y: hidden !important;
   overflow-x: hidden !important;
   width: 100%;
   max-width: var(--lingxi-status-col-max);
@@ -1368,16 +1693,169 @@ UI_CSS = """
   margin: 0 !important; font-size: 0.95rem !important;
   font-weight: 600 !important; line-height: 1.3 !important;
 }
-#status-md { font-size: 0.9rem; line-height: 1.45; }
+#status-md {
+  font-size: 0.9rem; line-height: 1.45;
+  min-height: 0 !important; max-height: none !important;
+  overflow-y: auto !important;
+}
 #status-md strong { font-weight: 600; }
 #status-md p { margin: 0.3em 0 !important; }
 #status-md ul { margin: 0.25em 0 0.5em 1.1em !important; padding: 0 !important; }
+#learning-head {
+  display: flex !important; align-items: center !important;
+  gap: 5px !important; margin: 10px 0 0 !important; padding-top: 9px !important;
+  border-top: 1px solid var(--lingxi-card-border);
+  min-height: 34px !important;
+}
+#learning-panel {
+  display: flex !important; flex-direction: column !important;
+  min-height: 0 !important; height: 100% !important;
+  overflow-y: auto !important; overflow-x: hidden !important;
+}
+/* 采集中切成纯点云工作区：仅保留右上角取消按钮。 */
+#learning-panel.lingxi-capturing #learning-head,
+#learning-panel.lingxi-capturing #learning-targets,
+#learning-panel.lingxi-capturing #learning-status,
+#learning-panel.lingxi-capturing #learning-coverage,
+#learning-panel.lingxi-capturing #training-progress,
+#learning-panel.lingxi-capturing #btn-enroll,
+#learning-panel.lingxi-capturing #btn-train,
+#learning-panel.lingxi-capturing #btn-recollect { display: none !important; }
+#learning-panel.lingxi-capturing #learning-object-row {
+  flex: 0 0 32px !important; min-height: 32px !important;
+  justify-content: flex-end !important; margin: 0 0 4px !important;
+}
+#learning-panel.lingxi-capturing #learning-actions {
+  width: auto !important; margin-left: auto !important;
+}
+#learning-panel.lingxi-capturing #learning-cloud {
+  flex: 1 1 0 !important; width: 100% !important;
+  min-height: 0 !important; max-height: none !important; margin: 0 !important;
+}
+#learning-panel.lingxi-capturing #learning-cloud .image-container {
+  height: 100% !important; min-height: 0 !important;
+}
+#learning-object-row {
+  display: flex !important; align-items: flex-start !important;
+  gap: 6px !important; margin: 6px 0 2px !important;
+  width: 100% !important; min-width: 0 !important;
+}
+#learning-targets {
+  flex: 1 1 auto !important; min-width: 0 !important;
+  margin: 0 !important;
+}
+#learning-targets [role="radiogroup"], #learning-targets .wrap {
+  display: flex !important; flex-direction: column !important;
+  gap: 4px !important; width: 100% !important;
+}
+#learning-targets label {
+  min-height: 32px !important; margin: 0 !important; padding: 5px 8px !important;
+  border: 1px solid #d0d5dd !important; border-radius: 7px !important;
+  background: #fff !important; font-size: 12px !important;
+}
+#learning-targets label:has(input:checked) {
+  border-color: #12b76a !important; background: #ecfdf3 !important;
+  color: #067647 !important; font-weight: 600 !important;
+}
+#learning-actions {
+  display: flex !important; flex: 0 0 auto !important;
+  gap: 4px !important; justify-content: flex-end !important;
+  margin: 0 !important; min-width: 0 !important;
+}
+#learning-title { flex: 1 1 auto !important; min-width: 0 !important; margin: 0 !important; }
+#learning-title h3, #learning-title p {
+  margin: 0 !important; font-size: 0.95rem !important;
+  font-weight: 600 !important; line-height: 1.3 !important;
+}
+#learning-actions button {
+  min-width: 76px !important; width: 100% !important; height: 30px !important;
+  padding: 3px 10px !important; font-size: 12px !important; white-space: nowrap !important;
+  display: inline-flex !important; align-items: center !important;
+  justify-content: center !important; overflow: hidden !important;
+}
+#btn-enroll, #btn-enroll-cancel, #btn-train {
+  flex: 0 0 76px !important; width: 76px !important; min-width: 76px !important;
+  max-width: 76px !important; margin: 0 !important;
+}
+#btn-recollect {
+  flex: 0 0 32px !important; width: 32px !important; min-width: 32px !important;
+  max-width: 32px !important; margin: 0 !important; padding: 2px !important;
+  font-size: 18px !important; line-height: 1 !important;
+}
+#learning-status {
+  font-size: 0.82rem !important; line-height: 1.4 !important;
+  margin: 6px 0 !important;
+}
+#learning-status p { margin: 0.2em 0 !important; }
+#learning-cloud {
+  flex: 1 1 0 !important; min-height: 120px !important;
+  max-height: 100% !important;
+  margin: 5px 0 !important; background: #101828 !important;
+  border-radius: 8px !important; overflow: hidden !important;
+}
+#learning-cloud .image-container {
+  height: 100% !important; min-height: 120px !important; background: #101828 !important;
+}
+#learning-cloud img {
+  width: 100% !important; height: 100% !important; object-fit: contain !important;
+  background: #101828 !important;
+}
+#learning-cloud .label-wrap { font-size: 11px !important; }
+#learning-coverage { margin: 5px 0 0 !important; }
+.coverage-strip {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+}
+.coverage-strip span {
+  padding: 4px 6px; border-radius: 6px; background: #eef2f6;
+  font-size: 11px; color: #344054; text-align: center;
+}
 #scene-hint {
   margin-top: 8px !important; padding-top: 8px !important;
   border-top: 1px solid var(--lingxi-card-border);
   font-size: 0.85rem !important; color: #555; line-height: 1.4;
 }
 #scene-hint p { margin: 0 !important; }
+#training-status {
+  margin-top: 8px !important; padding-top: 8px !important;
+  border-top: 1px solid var(--lingxi-card-border);
+  font-size: 0.82rem !important; line-height: 1.35 !important;
+}
+#training-status p { margin: 0 !important; }
+#training-progress { margin: 6px 0 0 !important; min-height: 0 !important; }
+#training-progress .training-bar {
+  position: relative; height: 16px; border-radius: 8px; overflow: hidden;
+  background: #e4e7ec; color: #344054; font-size: 10px; line-height: 16px;
+  text-align: center;
+}
+#training-progress .training-bar-fill {
+  position: absolute; inset: 0 auto 0 0; background: #07c160;
+  transition: width .2s linear;
+}
+#training-progress .training-bar span { position: relative; z-index: 1; }
+
+/* 宽屏三列固定同高；不再由 JavaScript 测量或回写布局。 */
+@media (min-width: 1281px) {
+  #main-preview.lingxi-main-row, .lingxi-main-row {
+    grid-template-rows: var(--lingxi-preview-fixed-h) !important;
+  }
+  #global-view {
+    height: var(--lingxi-preview-fixed-h) !important;
+    max-height: var(--lingxi-preview-fixed-h) !important;
+  }
+  #global-view .image-container {
+    height: 100% !important;
+    max-height: var(--lingxi-preview-fixed-h) !important;
+    aspect-ratio: auto !important;
+  }
+  #aux-preview-col,
+  #status-panel.lingxi-info-card,
+  .lingxi-info-card {
+    height: var(--lingxi-preview-fixed-h) !important;
+    max-height: var(--lingxi-preview-fixed-h) !important;
+    min-height: 0 !important;
+  }
+  #status-panel > *, #learning-panel > * { min-height: 0; }
+}
 
 /* E：≤1280 纵向重排；全局独占一行，辅助+状态同行 */
 @media (max-width: 1280px) {
@@ -1421,141 +1899,210 @@ UI_CSS = """
   min-width: 0 !important;
   margin: 0 0 4px !important;
 }
-#voice-mode-btn {
+#compose-input-half {
+  display: flex !important; align-items: center !important;
+  gap: 0 !important; flex: 1 1 50% !important;
+  width: 50% !important; min-width: 0 !important; margin: 0 !important;
+  height: var(--lingxi-compose-h) !important;
+  border: 1px solid #d0d5dd !important; border-radius: 9px !important;
+  background: #fff !important; overflow: hidden !important;
+}
+#mic-audio {
   min-width: var(--lingxi-compose-h) !important; width: var(--lingxi-compose-h) !important;
   height: var(--lingxi-compose-h) !important; max-width: var(--lingxi-compose-h) !important;
-  padding: 0 !important; border-radius: 50% !important; font-size: 18px !important;
+  padding: 0 !important; margin: 0 !important; border: 0 !important; border-radius: 0 !important;
+  border-right: 1px solid #e4e7ec !important; font-size: 0 !important;
+  background: transparent !important; overflow: visible !important;
   line-height: 1 !important; flex: 0 0 auto !important;
+  position: relative !important; z-index: 1 !important;
 }
-#voice-mode-btn[aria-pressed="true"], body.lingxi-voice-mode #voice-mode-btn {
+#mic-audio [data-testid="block-label"],
+#mic-audio .icon-button-wrapper,
+#mic-audio .mic-select,
+#mic-audio .mic-wrap > div:first-child { display: none !important; }
+#mic-audio .audio-container, #mic-audio .mic-wrap, #mic-audio .controls {
+  width: var(--lingxi-compose-h) !important; min-width: var(--lingxi-compose-h) !important;
+  height: var(--lingxi-compose-h) !important; min-height: var(--lingxi-compose-h) !important;
+  padding: 0 !important; margin: 0 !important; border: 0 !important;
+  display: flex !important; align-items: center !important; justify-content: center !important;
+  background: transparent !important;
+}
+#mic-audio .record-button, #mic-audio .stop-button {
+  position: relative !important; width: var(--lingxi-compose-h) !important;
+  min-width: var(--lingxi-compose-h) !important; height: var(--lingxi-compose-h) !important;
+  min-height: var(--lingxi-compose-h) !important; padding: 0 !important; margin: 0 !important;
+  border: 0 !important; border-radius: 0 !important; font-size: 0 !important;
+  background: transparent !important;
+}
+#mic-audio .record-button > *, #mic-audio .stop-button > * { display: none !important; }
+#mic-audio .record-button::before, #mic-audio .stop-button::before {
+  content: ""; display: block; width: 26px; height: 26px; margin: auto;
+  background: center / contain no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none' stroke='%23344054' stroke-width='2.3' stroke-linecap='round'%3E%3Cpath d='M6 11 A4 4 0 0 1 6 17'/%3E%3Cpath d='M10 8 A8 8 0 0 1 10 20'/%3E%3Cpath d='M14 5 A12 12 0 0 1 14 23'/%3E%3C/svg%3E");
+}
+#mic-audio:has(.stop-button) {
   background: #07c160 !important; color: #fff !important; border-color: #07c160 !important;
 }
+#mic-audio .stop-button::before { filter: brightness(0) invert(1); }
 #compose-box textarea, #compose-box input {
   min-height: var(--lingxi-compose-h) !important; height: var(--lingxi-compose-h) !important;
   max-height: var(--lingxi-compose-h) !important; padding-top: 8px !important;
   padding-bottom: 8px !important; resize: none !important;
+  position: relative !important; z-index: 3 !important;
+  pointer-events: auto !important; cursor: text !important;
 }
-#compose-box { flex: 1 1 auto !important; min-width: 0 !important; }
-.compose-actions {
-  display: flex !important; flex-wrap: nowrap !important; gap: 6px !important;
-  flex: 0 1 auto !important; white-space: nowrap !important; min-width: 0 !important;
+#compose-box {
+  flex: 1 1 auto !important; min-width: 0 !important;
+  border: 0 !important; box-shadow: none !important; background: transparent !important;
+  position: relative !important; z-index: 2 !important; pointer-events: auto !important;
 }
-.compose-actions button {
-  height: var(--lingxi-compose-h) !important; white-space: nowrap !important;
-  flex: 0 1 auto !important; min-width: 0 !important;
-  padding-left: 10px !important; padding-right: 10px !important;
+#compose-box > div { border: 0 !important; box-shadow: none !important; background: transparent !important; }
+#voice-waveform {
+  display: none !important; flex: 1 1 auto !important;
+  height: var(--lingxi-compose-h) !important; min-width: 0 !important;
+  border: 0; border-radius: 0; background: #f7f8fa;
+  align-items: center; justify-content: center; margin: 0 !important;
+}
+.voice-wave-bars { display: flex; align-items: center; gap: 4px; height: 28px; }
+.voice-wave-bars i {
+  display: block; width: 3px; height: 8px; border-radius: 2px;
+  background: #07c160; animation: lingxi-wave 0.9s ease-in-out infinite alternate;
+}
+.voice-wave-bars i:nth-child(2n) { animation-delay: .12s; }
+.voice-wave-bars i:nth-child(3n) { animation-delay: .24s; }
+.voice-wave-bars i:nth-child(4n) { animation-delay: .36s; }
+@keyframes lingxi-wave { from { height: 6px; opacity: .55; } to { height: 26px; opacity: 1; } }
+/* 录音与键盘输入可并行：按钮变绿已足够提示，不再用声波替换文本框。 */
+body.lingxi-voice-mode #compose-box,
+#compose-input-half.lingxi-voice-mode #compose-box { display: block !important; }
+body.lingxi-voice-mode #voice-waveform,
+#compose-input-half.lingxi-voice-mode #voice-waveform { display: none !important; }
+#reply-audio-half {
+  flex: 1 1 50% !important; width: 50% !important; min-width: 0 !important;
+  min-height: var(--lingxi-compose-h) !important;
+  height: var(--lingxi-compose-h) !important;
+  margin: 0 !important; padding: 0 !important; position: relative !important;
+}
+#reply-audio {
+  width: 100% !important; min-width: 0 !important;
+  height: var(--lingxi-compose-h) !important; margin: 0 !important; padding: 0 !important;
+  overflow: hidden !important;
+}
+#reply-audio > [data-testid="block-label"],
+#reply-audio > .icon-button-wrapper,
+#reply-audio .timestamps,
+#reply-audio .control-wrapper,
+#reply-audio .settings-wrapper,
+#reply-audio .rewind,
+#reply-audio .skip { display: none !important; }
+#reply-audio .component-wrapper {
+  position: relative !important; width: 100% !important;
+  height: var(--lingxi-compose-h) !important; min-height: var(--lingxi-compose-h) !important;
+  padding: 4px 6px 4px 42px !important; margin: 0 !important; box-sizing: border-box !important;
+  border: 1px solid #d0d5dd !important; border-radius: 9px !important; background: #f7f8fa !important;
+}
+#reply-audio .waveform-container {
+  width: 100% !important; height: 32px !important; min-height: 32px !important;
+  margin: 0 !important; padding: 0 !important; overflow: hidden !important;
+}
+#reply-audio #waveform { width: 100% !important; height: 32px !important; }
+#reply-audio .controls {
+  position: absolute !important; left: 5px !important; top: 4px !important;
+  display: flex !important; width: 32px !important; height: 32px !important;
+  min-height: 32px !important; margin: 0 !important; padding: 0 !important;
+  align-items: center !important; justify-content: center !important; background: transparent !important;
+}
+#reply-audio .play-pause-wrapper,
+#reply-audio .play-pause-button {
+  display: flex !important; width: 30px !important; height: 30px !important;
+  min-width: 30px !important; min-height: 30px !important; margin: 0 !important; padding: 5px !important;
+  align-items: center !important; justify-content: center !important;
 }
 @media (max-width: 720px) {
   #compose-row.lingxi-compose, .lingxi-compose { flex-wrap: wrap !important; }
-  .compose-actions { flex: 1 1 100% !important; justify-content: flex-end !important; }
-}
-#mic-panel { max-height: 0; overflow: hidden; opacity: 0; transition: all .2s; }
-body.lingxi-voice-mode #mic-panel {
-  max-height: 120px; opacity: 1; overflow: visible; margin-top: 4px;
-}
-#mic-panel .label-wrap { font-size: 12px !important; }
-#reply-row {
-  margin: 2px 0 4px !important; min-height: 0 !important; max-height: 44px !important;
-  overflow: hidden;
-}
-#reply-audio {
-  max-width: 280px; min-height: 0 !important; max-height: 40px !important;
-  margin: 0 !important; padding: 0 !important;
+  #compose-input-half, #reply-audio-half { flex-basis: 100% !important; width: 100% !important; }
 }
 #reply-audio .label-wrap {
   font-size: 11px !important; margin: 0 !important; padding: 0 !important;
   line-height: 1.1 !important;
 }
-#reply-audio audio { height: 28px !important; max-width: 260px; width: 100%; }
-#reply-audio .waveform-container, #reply-audio .controls,
-#reply-audio .empty, #reply-audio .icon-wrap {
-  max-height: 28px !important; min-height: 0 !important;
-}
 #reply-audio .empty { padding: 2px !important; }
 #chat-accordion { margin: 2px 0 !important; }
-#ptt-hint { font-size: 12px; color: #666; min-height: 0; margin: 0 0 2px; }
-#ptt-cancel-btn { display: none !important; }
+#chat-log {
+  height: 320px !important; max-height: 320px !important;
+  overflow: hidden !important;
+}
+#chat-log [role="log"], #chat-log .bubble-wrap, #chat-log .chatbot {
+  overflow-y: auto !important; overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+#ptt-hint-wrap, #ptt-hint { display: none !important; }
 """
 
 UI_HEAD = """
 <script>
 (function () {
-  var PTT_CAPABLE = false; /* Gradio streaming Audio: no reliable Space-hold PTT */
-  function tip(el, msg) {
-    if (el) el.textContent = msg || "";
+  function updateVoiceState() {
+    var root = document.getElementById("mic-audio");
+    var recording = !!(root && root.querySelector(".stop-button"));
+    document.body.classList.toggle("lingxi-voice-mode", recording);
+    var compose = document.getElementById("compose-input-half");
+    if (compose) compose.classList.toggle("lingxi-voice-mode", recording);
+    if (root) root.title = recording ? "正在听，再点停止" : "语音输入";
   }
-  function isEditable(t) {
-    if (!t) return false;
-    if (t.isContentEditable) return true;
-    var tag = (t.tagName || "").toUpperCase();
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
-    if (t.closest && t.closest('[contenteditable="true"], input, textarea, select'))
-      return true;
-    return false;
+  function ensureTextInputEnabled() {
+    var root = document.getElementById("compose-box");
+    if (!root) return;
+    var input = root.querySelector("textarea, input");
+    if (!input) return;
+    input.disabled = false;
+    input.readOnly = false;
+    input.removeAttribute("disabled");
+    input.removeAttribute("readonly");
+    input.removeAttribute("aria-disabled");
   }
-  function voiceOn() {
-    return document.body.classList.contains("lingxi-voice-mode");
+  function updateLearningLayout() {
+    var panel = document.getElementById("learning-panel");
+    var cancel = document.getElementById("btn-enroll-cancel");
+    var capturing = !!(cancel && cancel.offsetParent !== null);
+    if (panel) panel.classList.toggle("lingxi-capturing", capturing);
   }
-  function setVoiceMode(on) {
-    document.body.classList.toggle("lingxi-voice-mode", !!on);
-    var btn = document.getElementById("voice-mode-btn");
-    if (btn) {
-      btn.setAttribute("aria-pressed", on ? "true" : "false");
-      btn.title = on ? "语音输入模式开（再点关闭）" : "语音输入模式";
-    }
-    var h = document.getElementById("ptt-hint");
-    if (on) {
-      tip(h, PTT_CAPABLE
-        ? "语音模式：按住空格说话，松开丢弃未完成句；VAD 已截稳才发送。"
-        : "语音模式已开：请点下方麦克风开启常听。Gradio 流式 Audio 无法可靠支持 Space 按住说话，已降级。");
-    } else {
-      tip(h, "");
-    }
+  function scrollChatTop(root) {
+    var nodes = [root].concat(Array.from(root.querySelectorAll("*")));
+    var scrollable = nodes.filter(function (el) {
+      var style = getComputedStyle(el);
+      return el.scrollHeight > el.clientHeight + 4 &&
+        (style.overflowY === "auto" || style.overflowY === "scroll");
+    }).sort(function (a, b) {
+      return (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight);
+    });
+    if (scrollable[0]) scrollable[0].scrollTop = 0;
   }
-  function onVoiceClick(ev) {
-    ev.preventDefault();
-    setVoiceMode(!voiceOn());
-  }
-  function onKeyDown(e) {
-    if (!voiceOn()) return;
-    if (e.code !== "Space" && e.key !== " ") return;
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (isEditable(e.target)) return;
-    e.preventDefault();
-    if (e.repeat) return;
-    var h = document.getElementById("ptt-hint");
-    if (!PTT_CAPABLE) {
-      tip(h, "Space 按住说话不可用（已降级）：请点麦克风控件开始/停止常听。");
-      return;
-    }
-    /* capable path reserved — not enabled on Gradio 6.20 streaming */
-  }
-  function onKeyUp(e) {
-    if (!voiceOn()) return;
-    if (e.code !== "Space" && e.key !== " ") return;
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (isEditable(e.target)) return;
-    e.preventDefault();
-    var cancel = document.getElementById("ptt-cancel-btn");
-    if (cancel) cancel.click();
+  function ensureChatObserver() {
+    var root = document.getElementById("chat-log");
+    if (!root || window.__lingxiChatRoot === root) return;
+    window.__lingxiChatRoot = root;
+    var pending = false;
+    var observer = new MutationObserver(function () {
+      if (pending) return;
+      pending = true;
+      requestAnimationFrame(function () {
+        pending = false;
+        scrollChatTop(root);
+      });
+    });
+    observer.observe(root, {childList: true, subtree: true});
+    scrollChatTop(root);
   }
   function bind() {
-    var btn = document.getElementById("voice-mode-btn");
-    if (btn && !btn.dataset.lingxiBound) {
-      btn.dataset.lingxiBound = "1";
-      btn.addEventListener("click", onVoiceClick);
-      btn.setAttribute("aria-pressed", "false");
-    }
-    if (!window.__lingxiPttGuards) {
-      window.__lingxiPttGuards = true;
-      window.addEventListener("keydown", onKeyDown, true);
-      window.addEventListener("keyup", onKeyUp, true);
-    }
+    updateVoiceState();
+    ensureTextInputEnabled();
+    updateLearningLayout();
+    ensureChatObserver();
   }
   if (document.readyState === "loading")
     document.addEventListener("DOMContentLoaded", bind);
   else bind();
-  setInterval(bind, 1500);
+  setInterval(bind, 500);
 })();
 </script>
 """
@@ -1572,7 +2119,6 @@ def build_app(seed: int = 42) -> gr.Blocks:
         with gr.Row(elem_classes=["title-row"], equal_height=True):
             gr.Markdown(f"# {APP_TITLE}", elem_id="app-title", scale=1)
             with gr.Row(elem_classes=["scene-switch"], equal_height=True):
-                gr.HTML('<span class="scene-label">场景</span>', elem_id="scene-label")
                 scene_dd = gr.Dropdown(
                     choices=[sp.cn_name for sp in SCENES.values()],
                     value=app.spec.cn_name,
@@ -1583,6 +2129,8 @@ def build_app(seed: int = 42) -> gr.Blocks:
                     scale=0,
                     min_width=160,
                 )
+                b_reset = gr.Button(
+                    "重置场景", scale=0, min_width=84, elem_id="btn-reset")
         # 主预览 Grid：全局 | 单辅助预览（等高+2/3 定宽） | 状态卡
         with gr.Row(equal_height=True, elem_classes=["lingxi-main-row"],
                     elem_id="main-preview"):
@@ -1593,17 +2141,14 @@ def build_app(seed: int = 42) -> gr.Blocks:
             )
             with gr.Column(scale=0, elem_id="aux-preview-col",
                            elem_classes=["lingxi-aux-col"]):
-                aux_mode = gr.Dropdown(
+                aux_mode = gr.Radio(
                     choices=list(AUX_MODE_CHOICES),
                     value=app.aux_choice(),
                     label="辅助预览",
                     show_label=False,
                     elem_id="aux-mode-switch",
                     container=False,
-                    filterable=False,
-                    allow_custom_value=False,
                     scale=0,
-                    min_width=0,
                 )
                 aux_img = gr.Image(
                     value=app.aux_frame(), format=UI_IMAGE_FORMAT,
@@ -1614,60 +2159,96 @@ def build_app(seed: int = 42) -> gr.Blocks:
                 )
             with gr.Column(scale=2, elem_id="status-panel",
                            elem_classes=["lingxi-info-card"]):
-                gr.Markdown("### 状态与对象", elem_id="status-card-title")
+                gr.Markdown("### 场景对象", elem_id="status-card-title")
                 status = gr.Markdown(app.status_text(), elem_id="status-md")
-                hint_md = gr.Markdown(app.spec.ui_hint, elem_id="scene-hint")
+                initial_learning = app.learning_panel_ui()
+                with gr.Column(elem_id="learning-panel"):
+                    with gr.Row(elem_id="learning-head", elem_classes=["learning-head"]):
+                        gr.Markdown("### 在线学习", elem_id="learning-title")
+                    with gr.Row(elem_id="learning-object-row"):
+                        learning_targets = gr.Radio(
+                            choices=[(item["label"], item["slug"])
+                                     for item in initial_learning["objects"]],
+                            value=initial_learning["selected"],
+                            label="待学习对象（请先单选）",
+                            show_label=False,
+                            elem_id="learning-targets",
+                            container=False,
+                            visible=bool(initial_learning["objects"]),
+                        )
+                        with gr.Row(elem_id="learning-actions"):
+                            b_enroll = gr.Button(
+                                "采集数据", scale=0, elem_id="btn-enroll",
+                                min_width=76, visible=initial_learning["collect"])
+                            b_enroll_cancel = gr.Button(
+                                "取消采集", scale=0, elem_id="btn-enroll-cancel",
+                                min_width=76, visible=initial_learning["cancel"])
+                            b_train = gr.Button(
+                                "开始训练", scale=0, elem_id="btn-train",
+                                min_width=76, visible=initial_learning["train"])
+                            b_recollect = gr.Button(
+                                "↻", scale=0, elem_id="btn-recollect",
+                                min_width=32, visible=initial_learning["recollect"])
+                    learning_md = gr.Markdown(
+                        initial_learning["message"], elem_id="learning-status")
+                    learning_cloud = gr.Image(
+                        value=(initial_learning["cloud"]
+                               if initial_learning["cloud"] is not None
+                               else aux_empty_frame()),
+                        label="采集点云（随有效视点更新）", format=UI_IMAGE_FORMAT,
+                        interactive=False, buttons=[], elem_id="learning-cloud",
+                        visible=initial_learning["phase"] == "capturing")
+                    coverage_html = gr.HTML(
+                        initial_learning["coverage"], elem_id="learning-coverage")
+                    train_progress = gr.HTML(
+                        training_progress_html(initial_learning["train_percent"]),
+                        elem_id="training-progress",
+                        visible=initial_learning["phase"] in (
+                            "training", "passed", "failed"),
+                    )
 
-        # 通讯行：声波图标 | 文本 | 重置/采集（大屏同行；窄屏整组换行）
+        # 通讯行：输入与播报各占一半；语音模式下文本框原位切换为声波。
         with gr.Row(elem_classes=["lingxi-compose"], elem_id="compose-row"):
-            gr.Button(
-                "〰", elem_id="voice-mode-btn",
-                elem_classes=["voice-icon-btn"],
-                scale=0, min_width=40,
-            )
-            box = gr.Textbox(
-                placeholder="发消息…", show_label=False,
-                elem_id="compose-box", container=False, scale=4,
-                lines=1, max_lines=1,
-            )
-            with gr.Row(elem_classes=["compose-actions"], scale=0):
-                b_reset = gr.Button("重置场景", scale=0,
-                                    elem_id="btn-reset")
-                b_enroll = gr.Button("开始采集", scale=0,
-                                     elem_id="btn-enroll")
-                b_enroll_cancel = gr.Button("取消采集", scale=0,
-                                            elem_id="btn-enroll-cancel")
+            with gr.Row(elem_id="compose-input-half"):
+                mic = gr.Audio(
+                    sources=["microphone"], type="numpy", streaming=True,
+                    label="语音输入", show_label=False, container=False,
+                    elem_id="mic-audio", scale=0, min_width=40,
+                )
+                box = gr.Textbox(
+                    placeholder="发消息…", show_label=False,
+                    elem_id="compose-box", container=False, scale=4,
+                    lines=1, max_lines=1, interactive=True,
+                )
+                gr.HTML(
+                    '<div class="voice-wave-bars" aria-label="语音输入中">'
+                    + '<i></i>' * 9 + '</div>',
+                    elem_id="voice-waveform",
+                )
+            with gr.Column(elem_id="reply-audio-half", scale=1):
+                reply_audio = gr.Audio(
+                    label="机器人播报", autoplay=True, interactive=False,
+                    elem_id="reply-audio", show_label=False,
+                )
 
         gr.HTML(
-            '<div id="ptt-hint" data-ptt-mode="degraded_mic_toggle"></div>',
+            '<div id="ptt-hint" data-ptt-mode="direct_mic_toggle"></div>',
             elem_id="ptt-hint-wrap",
         )
-        # 降级：语音模式开启后才强调露出的既有流式麦克风
-        with gr.Column(elem_id="mic-panel"):
-            mic = gr.Audio(
-                sources=["microphone"], type="numpy", streaming=True,
-                label="麦克风（常听：说完停顿约 1 秒自动发送）",
-                elem_id="mic-audio",
-            )
-        with gr.Row(elem_id="reply-row"):
-            reply_audio = gr.Audio(
-                label="播报", autoplay=True, interactive=False,
-                elem_id="reply-audio", show_label=True, scale=0,
-            )
-        b_ptt_cancel = gr.Button(
-            "ptt_cancel", elem_id="ptt-cancel-btn", visible=False)
         with gr.Accordion("对话记录", open=False, elem_id="chat-accordion"):
             chat = gr.Chatbot(label="对话", elem_id="chat-log")
 
         box.submit(app.user_message, box, [box, chat])
-        mic.stream(app.voice_stream, mic, None, stream_every=0.3)
-        b_ptt_cancel.click(app.voice_discard_incomplete, None, None)
+        # VAD 回调仅做内存入队，关闭 Gradio 队列，避免持续录音锁住文字输入。
+        mic.stream(app.voice_stream, mic, None, stream_every=0.3, queue=False)
         b_reset.click(app.btn_reset, None, chat)
         b_enroll.click(app.btn_enroll_start, None, chat)
         b_enroll_cancel.click(app.btn_enroll_cancel, None, chat)
+        b_train.click(app.btn_train_start, None, chat)
+        b_recollect.click(app.btn_enroll_recollect, None, chat)
+        learning_targets.input(
+            app.select_learning_target, learning_targets, None, queue=False)
         scene_dd.change(app.switch_scene, scene_dd, [chat, camera, status])
-        scene_dd.change(lambda cn: next(sp.ui_hint for sp in SCENES.values()
-                                        if sp.cn_name == cn), scene_dd, hint_md)
 
         def _on_aux_mode(choice: str):
             img, label, choice_out = app.set_aux_mode(choice)
@@ -1687,6 +2268,40 @@ def build_app(seed: int = 42) -> gr.Blocks:
         timer.tick(
             _tick_ui, None,
             [chat, camera, status, aux_img, reply_audio, aux_mode],
+            queue=False)
+        def _tick_learning():
+            state = app.learning_panel_ui()
+            capturing = state["phase"] == "capturing"
+            show_training = state["phase"] in ("training", "passed", "failed")
+            return (
+                gr.update(value=state["message"], visible=not capturing),
+                gr.update(
+                    choices=[(item["label"], item["slug"])
+                             for item in state["objects"]],
+                    value=state["selected"],
+                    visible=bool(state["objects"]) and not capturing,
+                ),
+                gr.update(
+                    value=(state["cloud"] if state["cloud"] is not None
+                           else aux_empty_frame()),
+                    visible=capturing,
+                ),
+                gr.update(value=state["coverage"], visible=False),
+                gr.update(visible=state["collect"]),
+                gr.update(visible=state["cancel"]),
+                gr.update(visible=state["train"]),
+                gr.update(visible=state["recollect"]),
+                gr.update(
+                    value=training_progress_html(state["train_percent"]),
+                    visible=show_training,
+                ),
+            )
+
+        learning_timer = gr.Timer(0.25)
+        learning_timer.tick(
+            _tick_learning, None,
+            [learning_md, learning_targets, learning_cloud, coverage_html,
+             b_enroll, b_enroll_cancel, b_train, b_recollect, train_progress],
             queue=False)
     return demo
 

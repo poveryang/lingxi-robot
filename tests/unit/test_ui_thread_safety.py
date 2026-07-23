@@ -21,6 +21,7 @@ class SpyWorld:
         self.last_low_conf = []
         self._viz = None
         self._viz_lock = threading.Lock()
+        self.learned_guest_ids = set()
 
     def snapshot(self):
         self.snapshot_calls.append(threading.get_ident())
@@ -29,6 +30,20 @@ class SpyWorld:
     def viz_frame(self):
         with self._viz_lock:
             return None
+
+
+def test_learned_guest_is_visible_and_marked_in_snapshot():
+    session = SpySession()
+    orch = Orchestrator(session, auto_start=False)
+    orch._learned_guest_ids = {"rubiks_01"}
+    snap = [{
+        "id": "rubiks_01", "state": {},
+        "attributes": {"guest": True},
+    }]
+    out = orch._filter_snapshot(snap)
+    assert [item["id"] for item in out] == ["rubiks_01"]
+    assert out[0]["attributes"]["learned"] is True
+    assert out[0]["attributes"]["ui_label"] == "已学习"
 
 
 class SpyEnv:
@@ -179,13 +194,25 @@ def test_t1_tick_twenty_times_zero_env_calls():
     for _ in range(20):
         out = app.tick()
         assert out[1] is not None or session.get_last_frame() is not None
-        assert "场景对象" in out[2] or "空闲" in out[2]
+        assert "obj_a" in out[2]
 
     assert session.env.step_calls == []
     assert session.env.render_calls == []
     assert session.world.snapshot_calls == []
     # 确认是在"UI 线程"上下文统计（本测即当前线程）
     assert ui_tid == threading.get_ident()
+
+
+def test_tick_chat_output_only_changes_when_messages_change():
+    session = SpySession()
+    app = _make_ui_app_from_session(session, continuous=False)
+    first = app._history_for_tick()
+    second = app._history_for_tick()
+    assert first == []
+    assert second == ui_app.gr.skip()
+    app._append("user", "新消息")
+    changed = app._history_for_tick()
+    assert changed == [{"role": "user", "content": "新消息"}]
 
 
 # ---------- T4：_switching / 失败态不暴露旧帧 ----------
@@ -251,7 +278,7 @@ def test_t4_tick_bundle_same_generation():
     app = _make_ui_app_from_session(session)
     frame, status, percep = app._read_view_bundle()
     assert frame is not None
-    assert "场景对象" in status
+    assert "obj_a" in status
     f2, g2 = session.get_frame_view()
     assert g2 == app._scene_gen
     assert id(frame) == id(f2)
@@ -484,6 +511,7 @@ def test_t6_blocks_delete_cache_and_timer_queue_false():
     class FakeTimer:
         def __init__(self, interval):
             recorded["timer_interval"] = interval
+            recorded.setdefault("timer_intervals", []).append(interval)
 
         def tick(self, *a, **kw):
             recorded["timer_queue"] = kw.get("queue")
@@ -494,15 +522,23 @@ def test_t6_blocks_delete_cache_and_timer_queue_false():
     fake_app.camera_frame.return_value = None
     fake_app.percep_frame.return_value = None
     fake_app.aux_frame.return_value = None
-    fake_app.aux_choice.return_value = "RGBD 检测"
-    fake_app.aux_label.return_value = "RGBD 检测相机（上：检测｜下：深度）"
+    fake_app.aux_choice.return_value = "前置相机"
+    fake_app.aux_label.return_value = "前置相机（上：检测｜下：深度）"
     fake_app.status_text.return_value = "s"
+    fake_app.training_ui.return_value = (0.0, "训练尚未开始")
+    fake_app.learning_panel_ui.return_value = {
+        "phase": "empty", "message": "无可学习对象", "collect": False,
+        "cancel": False, "train": False, "cloud": None,
+        "coverage": "", "train_percent": 0.0,
+        "objects": [], "selected": None,
+        "recollect": False,
+    }
     fake_app.tick.return_value = (
         [], None, "s", None, ui_app.gr.skip(),
-        fake_app.aux_label.return_value, "RGBD 检测",
+        fake_app.aux_label.return_value, "前置相机",
     )
     fake_app.set_aux_mode.return_value = (
-        None, fake_app.aux_label.return_value, "RGBD 检测")
+        None, fake_app.aux_label.return_value, "前置相机")
 
     with patch.object(ui_app, "LingxiApp", return_value=fake_app), \
          patch.object(ui_app.gr, "Blocks", FakeBlocks), \
@@ -511,7 +547,9 @@ def test_t6_blocks_delete_cache_and_timer_queue_false():
          patch.object(ui_app.gr, "Column", MagicMock()), \
          patch.object(ui_app.gr, "Markdown", MagicMock()), \
          patch.object(ui_app.gr, "Dropdown", MagicMock()), \
+         patch.object(ui_app.gr, "Radio", MagicMock()), \
          patch.object(ui_app.gr, "Image", MagicMock()) as image_mock, \
+         patch.object(ui_app.gr, "Slider", MagicMock()), \
          patch.object(ui_app.gr, "Button", MagicMock()), \
          patch.object(ui_app.gr, "Audio", MagicMock()), \
          patch.object(ui_app.gr, "Textbox", MagicMock()), \
@@ -528,8 +566,9 @@ def test_t6_blocks_delete_cache_and_timer_queue_false():
     assert demo.delete_cache == (60, 120)
     assert recorded["title"] == "灵犀万象"
     assert recorded["timer_queue"] is False
-    assert recorded["timer_interval"] == 0.04
-    assert image_mock.call_count == 2  # 全局 + 单辅助预览
+    assert 0.04 in recorded["timer_intervals"]
+    assert 0.25 in recorded["timer_intervals"]
+    assert image_mock.call_count == 3  # 全局 + 单辅助预览 + 学习点云
     assert all(call.kwargs["format"] == "jpeg" for call in image_mock.call_args_list)
 
 

@@ -224,6 +224,14 @@ def test_build_app_installs_patch_explicitly(monkeypatch):
     stub.aux_choice.return_value = "RGBD 检测"
     stub.aux_label.return_value = "RGBD 检测相机（上：检测｜下：深度）"
     stub.status_text.return_value = "s"
+    stub.training_ui.return_value = (0.0, "训练尚未开始")
+    stub.learning_panel_ui.return_value = {
+        "phase": "empty", "message": "无可学习对象", "collect": False,
+        "cancel": False, "train": False, "cloud": None,
+        "coverage": "", "train_percent": 0.0,
+        "objects": [], "selected": None,
+        "recollect": False,
+    }
     stub.chat_log = []
     stub.tick.return_value = ([], None, "s", None, None, stub.aux_label.return_value, "RGBD 检测")
     stub.set_aux_mode.return_value = (None, stub.aux_label.return_value, "RGBD 检测")
@@ -233,7 +241,7 @@ def test_build_app_installs_patch_explicitly(monkeypatch):
     monkeypatch.setattr(ui_app.gr, "Timer", FakeTimer)
     for name in (
         "Markdown", "Dropdown", "Image", "Column", "Row", "Button",
-        "Audio", "Textbox", "Accordion", "Chatbot", "HTML",
+            "Audio", "Textbox", "Accordion", "Chatbot", "HTML", "Slider", "Radio",
     ):
         monkeypatch.setattr(ui_app.gr, name, MagicMock())
 
