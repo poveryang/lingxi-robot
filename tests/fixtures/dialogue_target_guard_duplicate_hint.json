@@ -1,0 +1,8 @@
+{
+  "source_log": "artifacts/logs/ui_1784788940.jsonl",
+  "user_text": "把罐头放到盒子里",
+  "backend": "local",
+  "model": "deepseek-v4-flash",
+  "raw_llm_json": "{\"intent\":\"task\",\"tasks\":[{\"action\":\"place_in\",\"object_query\":{\"category\":\"can\"},\"target_query\":{\"position_hint\":\"left\",\"position_hint\":\"right\"}}],\"reply_text\":\"\"}",
+  "note": "Qwen2.5 local output with duplicate position_hint left/right; stock json.loads last-wins to right"
+}

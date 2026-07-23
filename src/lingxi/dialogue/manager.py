@@ -27,11 +27,16 @@ from lingxi.agent.schemas import (
     UserIntent,
 )
 from lingxi.dialogue.resolver import (
+    Resolution,
     ResolutionStatus,
     describe,
     resolve_object,
     resolve_reference,
     resolve_target,
+)
+from lingxi.dialogue.target_guard import (
+    sanitize_target_query,
+    target_clarify_question,
 )
 from lingxi.perception.ovd import (
     OVDCandidate,
@@ -167,12 +172,14 @@ class DialogueManager:
         self._ovd_conflict: str = ""
         self._ovd_conflict_definite: bool = False
         self._deferred_goals: list[TaskGoal] = []
+        self._turn_user_text: str = ""
 
     def handle(self, user_text: str, snapshot: list[dict]) -> DialogueTurn:
         import time as _time
 
         t0 = _time.time()
         state_before = self.state.value
+        self._turn_user_text = user_text or ""
         turn = self._handle(user_text, snapshot)
         # 对话历史跨任务保留（reset 不清除），是"也/另一个/最后一个"指代消解的依据
         self.history.append({"role": "user", "content": user_text})
@@ -455,15 +462,19 @@ class DialogueManager:
             if task.action != ActionType.PLACE_IN or task.target_query is None:
                 return DialogueTurn(reply="持续任务目前支持'把某类物体放进某个容器'，"
                                           "请告诉我放进哪个容器。", state=self.state)
-            res = resolve_target(task.target_query, snapshot)
-            if res.status != ResolutionStatus.RESOLVED:
-                return DialogueTurn(reply="你希望持续放进哪个容器？", state=self.state)
+            decision = self._guard_target(task.target_query, snapshot, user_text)
+            task.target_query = decision.sanitized
+            if decision.clarify or decision.matched_id is None:
+                return DialogueTurn(
+                    reply=target_clarify_question(decision.candidates)
+                    if decision.clarify else "你希望持续放进哪个容器？",
+                    state=self.state)
             q = task.object_query
             what = ((self._COLOR_CN.get(q.color, "") if q.color else "")
                     + ("零件" if self.scene and self.scene.key == "conveyor" else "物体"))
             rules.append(StandingRule(
-                action=task.action, object_query=q, target_id=res.matched_id,
-                description=f"{what} → {describe(res.matched_id)}",
+                action=task.action, object_query=q, target_id=decision.matched_id,
+                description=f"{what} → {describe(decision.matched_id)}",
                 zone=self.scene.pickup_zone if self.scene else None,
             ))
         replace = (standing_mode == "replace") or _looks_like_standing_replace(user_text)
@@ -497,6 +508,27 @@ class DialogueManager:
             matched_id=result.matched_id,
             candidate_ids=[c.get("id") for c in result.candidates],
         )
+
+    def _target_dup_flags(self) -> tuple[bool, bool]:
+        meta = getattr(self.parser, "last_meta", None)
+        if meta is None:
+            return False, False
+        return meta.position_hint_flags()
+
+    def _guard_target(self, query: TargetQuery | None, snapshot: list[dict],
+                      user_text: str = ""):
+        dup, conflict = self._target_dup_flags()
+        decision = sanitize_target_query(
+            query,
+            user_text=user_text,
+            snapshot=snapshot,
+            history=list(self.history),
+            duplicate_position_hint=dup,
+            conflict_position_hint=conflict,
+        )
+        if self.logger:
+            self.logger.log("dialogue", "target_guard", **decision.log_fields())
+        return decision
 
     # ---------------- 澄清回答 ----------------
     def _apply_clarification(self, intent: UserIntent):
@@ -609,21 +641,28 @@ class DialogueManager:
 
             # -- 容器 --
             if p.action == ActionType.PLACE_IN and p.target_id is None:
-                if p.target_query is None:
+                decision = self._guard_target(
+                    p.target_query, snapshot, self._turn_user_text)
+                p.target_query = decision.sanitized
+                if decision.clarify:
+                    p.candidates = decision.candidates
                     p.clarify_kind = "target"
-                    question = "你希望我放进哪个盒子？左边的灰色盒子还是右边的黄色盒子？"
+                    question = target_clarify_question(decision.candidates)
                     break
-                res = resolve_target(p.target_query, snapshot)
-                self._log_resolution("target", p.target_query, res)
-                if res.status == ResolutionStatus.NOT_FOUND:
+                if decision.matched_id is None:
                     notes.append("我没有找到符合描述的容器，先跳过这一项")
                     self._queue.pop(0)
                     continue
-                if res.status == ResolutionStatus.AMBIGUOUS:
-                    p.clarify_kind = "target"
-                    question = "你希望我放进哪个盒子？左边的灰色盒子还是右边的黄色盒子？"
-                    break
-                p.target_id = res.matched_id
+                self._log_resolution(
+                    "target",
+                    p.target_query or TargetQuery(),
+                    Resolution(
+                        status=ResolutionStatus.RESOLVED,
+                        matched_id=decision.matched_id,
+                        candidates=decision.candidates,
+                    ),
+                )
+                p.target_id = decision.matched_id
 
             goals.append(TaskGoal(p.action, p.object_id, p.target_id))
             self._queue.pop(0)

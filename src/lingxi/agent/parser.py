@@ -3,11 +3,30 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
+from typing import Any
 
 from pydantic import ValidationError
 
+from lingxi.agent.json_decode import DuplicateKeyInfo, loads_preserving_duplicates
 from lingxi.agent.llm_client import LLMClient
 from lingxi.agent.schemas import UserIntent
+
+
+@dataclass
+class IntentNormalizeMeta:
+    """normalize 侧车信息：重复键与被降级的 target 语义（供对话层日志/守卫）。"""
+
+    duplicates: list[DuplicateKeyInfo] = field(default_factory=list)
+    cleared_position_hints: list[dict[str, Any]] = field(default_factory=list)
+
+    def position_hint_flags(self, path_contains: str = "target_query") -> tuple[bool, bool]:
+        """返回 (duplicate, conflict)；默认只看 target_query 路径上的 position_hint。"""
+        dups = [
+            d for d in self.duplicates
+            if d.key == "position_hint" and path_contains in d.path
+        ]
+        return (bool(dups), any(d.conflict for d in dups))
 
 SYSTEM_PROMPT = """你是桌面机器人"灵犀"的意图解析器。机器人只有一条 Franka Panda 机械臂，\
 只能对桌面工作区内的小型可抓取物体执行：pick（抓取）、place_in（放入容器）、\
@@ -156,15 +175,63 @@ class ParseError(Exception):
     """两次尝试后仍无法得到合法意图。对话层应降级为友好答复，绝不向上抛。"""
 
 
+def _clear_duplicate_position_hints(
+    data: dict, duplicates: list[DuplicateKeyInfo], meta: IntentNormalizeMeta,
+) -> None:
+    """重复/冲突的 target_query.position_hint 降为未指定，交 resolver 澄清。"""
+    target_dups = [
+        d for d in duplicates
+        if d.key == "position_hint" and "target_query" in d.path
+    ]
+    if not target_dups:
+        return
+
+    def clear_in(target: dict | None, path: str, info: DuplicateKeyInfo) -> None:
+        if not isinstance(target, dict) or "position_hint" not in target:
+            # 末次值可能已被别处处理；仍记录原始重复语义
+            pass
+        before = dict(target) if isinstance(target, dict) else {}
+        if isinstance(target, dict):
+            target.pop("position_hint", None)
+        meta.cleared_position_hints.append({
+            "path": path,
+            "values": list(info.values),
+            "conflict": info.conflict,
+            "target_before": {k: before.get(k) for k in ("position_hint", "color", "target_id")
+                              if k in before},
+        })
+
+    for info in target_dups:
+        path = info.path
+        # tasks[i].target_query.position_hint
+        if path.startswith("tasks[") and ".target_query.position_hint" in path:
+            try:
+                idx = int(path.split("[", 1)[1].split("]", 1)[0])
+            except (IndexError, ValueError):
+                continue
+            tasks = data.get("tasks") or []
+            if isinstance(tasks, list) and 0 <= idx < len(tasks) and isinstance(tasks[idx], dict):
+                clear_in(tasks[idx].get("target_query"), path, info)
+        elif path == "target_query.position_hint":
+            clear_in(data.get("target_query"), path, info)
+
+
 def normalize_intent_json(raw: str, user_text: str,
-                          awaiting_clarification: str | None = None) -> str:
+                          awaiting_clarification: str | None = None,
+                          meta: IntentNormalizeMeta | None = None) -> str:
     """Schema 前的确定性纠偏；只修能由原文和当前问题唯一确定的字段错位。"""
+    meta = meta if meta is not None else IntentNormalizeMeta()
     try:
-        data = json.loads(raw)
+        loaded = loads_preserving_duplicates(raw)
+        data = loaded.data
+        meta.duplicates = list(loaded.duplicates)
     except (TypeError, json.JSONDecodeError):
         return raw
     if not isinstance(data, dict):
         return raw
+
+    # 重复 position_hint：不静默 last-wins，降为未指定。
+    _clear_duplicate_position_hints(data, meta.duplicates, meta)
 
     # 盘子是可承载参照物而非 container。此时原始 JSON 中的 category 尚未被
     # TargetQuery schema 丢弃，可精确改写对应子任务。
@@ -202,6 +269,7 @@ def normalize_intent_json(raw: str, user_text: str,
 class IntentParser:
     def __init__(self, llm: LLMClient | None = None):
         self.llm = llm or LLMClient()
+        self.last_meta: IntentNormalizeMeta = IntentNormalizeMeta()
 
     def parse(self, user_text: str, snapshot: list[dict],
               awaiting_clarification: str | None = None,
@@ -221,7 +289,10 @@ class IntentParser:
             raw = self.llm.chat_json(messages)
         except LLMInvalidResponse as e:
             raise ParseError(str(e)) from e
-        normalized = normalize_intent_json(raw, user_text, awaiting_clarification)
+        meta = IntentNormalizeMeta()
+        normalized = normalize_intent_json(
+            raw, user_text, awaiting_clarification, meta=meta)
+        self.last_meta = meta
         try:
             return UserIntent.model_validate_json(normalized)
         except ValidationError as first_err:
@@ -231,8 +302,10 @@ class IntentParser:
                              "content": "上面的 JSON 不符合 Schema，请严格按 Schema 重新输出。"})
             try:
                 fixed = self.llm.chat_json(messages)
+                meta = IntentNormalizeMeta()
                 fixed = normalize_intent_json(
-                    fixed, user_text, awaiting_clarification)
+                    fixed, user_text, awaiting_clarification, meta=meta)
+                self.last_meta = meta
                 return UserIntent.model_validate_json(fixed)
             except (ValidationError, LLMInvalidResponse) as e:
                 raise ParseError(f"意图解析两次失败: {e}") from first_err
