@@ -43,6 +43,9 @@ place_on_table（拿出来放回桌面）。
   "盒子里的那个"→ on_table=false。看场景对象的 inside 字段就能判断哪些还在桌上；
 - 结合对话历史消解指代："也放进去/放同一个盒子"→ 沿用上文的目标容器；
   "另一个/剩下那个"→ 结合上文和场景状态推断查询条件；
+- 若原句包含单数代词（"它/这个/那个"），只做标记 `contains_pronoun=true`；
+  若包含复数代词（"它们/这些/那些/那两个/这两个"）标记 `contains_plural_pronoun=true`；
+  不要在 JSON 里臆造 object_id，实际指代由程序侧确定性消解；
 - 一句话包含多个任务（如"把A放X，把B放Y"）→ intent=task，tasks 数组按顺序列出每个子任务；
 - place_in/place_on/place_next_to/place_on_table 已包含抓取过程，不要拆成 pick+place 两个任务；\
 pick 只用于"拿起来/举着"这类只抓不放的指令；\

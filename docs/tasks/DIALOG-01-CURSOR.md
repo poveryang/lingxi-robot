@@ -114,6 +114,21 @@ class PreconditionCheck:
 ## 交付段（Cursor 回写）
 
 - 第 0 步基线：
+  - B1「把苹果拿起来」→「把它放到左边」：现状可解析为 apple 并产出 `place_in(apple_01,left_bin_01)`。
+  - B2「看一下香蕉」→「把它拿起来」：现状第二句失败，退化为多候选澄清（果冻盒/香蕉/苹果/罐头）；说明当时缺少确定性代词消解，B1 更像依赖 LLM/历史命中。
 - 实现摘要 / 实际涉及文件：
+  - 在 `dialogue/manager.py` 增加 `InteractionState` / `ReferenceResolution` / `PreconditionCheck`，并把手持状态每轮从执行侧快照同步（`grasped` 权威）。
+  - 新增确定性代词规则：单数代词「它/这个/那个」按 `held -> recent_entity -> none` 解析；复数代词（它们/这些/那些/这两个/那两个）明确降级澄清，不硬猜。
+  - 新增前置校验：手里有物时拦截二次 `pick`（`already_holding`）；无手持执行「把它放下/放下」类时给 `empty_hand` 明确话术。
+  - `recent_entities` 维护：目标解析成功后入栈；并对“看一下香蕉”等提及语句做确定性提及记忆，支持后续「把它拿起来」。
+  - `agent/schemas.py` 增加 `contains_pronoun` / `contains_plural_pronoun` 字段；`agent/parser.py` 提示词约束 parser 仅做代词标记，不生成指代结论。
+  - 新增测试文件：`tests/unit/test_dialogue_coref_holding.py`，完整覆盖 A1-A5、B1-B5，并对每条用例做重复运行一致性断言（确定性）。
+  - 实际修改文件：`src/lingxi/dialogue/manager.py`、`src/lingxi/agent/schemas.py`、`src/lingxi/agent/parser.py`、`tests/unit/test_dialogue_coref_holding.py`。
 - 测试结果（新增用例 + 回归）：
+  - `uv run pytest -q tests/unit/test_dialogue_coref_holding.py` → 10 passed
+  - `uv run pytest -q tests/unit/test_dialogue_queue.py` → 8 passed
+  - `uv run pytest -q tests/unit/test_dialogue_target_guard.py` → 10 passed
+  - `uv run pytest -q` → **346 passed, 56 deselected**（全绿）
 - 遗留/待 Fable5 决策：
+  - B3 的「放回去」目前本卡只保证 object_id 指代正确；“回到哪里”的语义策略仍应在 DIALOG-02（位置记忆）统一定义。
+  - 当前实现对 parser 代词标记采用“有则用、无则文本兜底”；是否在后续卡里把代词标记升级为强约束验收项，可由 Fable5 决策。

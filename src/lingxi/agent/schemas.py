@@ -111,6 +111,10 @@ class UserIntent(BaseModel):
     correct_label: Optional[str] = None
     # standing 任务更新方式：append=热追加（默认）；replace=原子替换整套规则
     standing_mode: Optional[Literal["append", "replace"]] = None
+    # 仅做标记：句子里出现了单数代词（它/这个/那个），真正指代消解由确定性代码完成
+    contains_pronoun: bool = False
+    # 仅做标记：出现复数代词（它们/这些/那些/那两个等），由确定性代码做降级澄清
+    contains_plural_pronoun: bool = False
     reply_text: str = Field(default="", description="给用户的自然语言答复（chitchat/unsupported 时必填）")
 
 

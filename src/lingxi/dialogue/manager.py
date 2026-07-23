@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional
 
 from lingxi.agent.parser import IntentParser
 from lingxi.agent.schemas import (
@@ -55,6 +55,10 @@ _SELECT_ALL_MARKERS = ("都移", "都要", "两个都", "全都", "全部都", "
 def _looks_like_select_all(text: str) -> bool:
     t = text.strip().replace(" ", "").replace("　", "")
     return any(m in t for m in _SELECT_ALL_MARKERS)
+
+
+_SINGLE_PRONOUNS = ("它", "这个", "那个")
+_PLURAL_PRONOUNS = ("它们", "这些", "那些", "这两个", "那两个")
 
 
 def _looks_like_standing_replace(text: str) -> bool:
@@ -144,6 +148,32 @@ class TaskGoal:
 
 
 @dataclass
+class InteractionState:
+    """对话侧只读交互状态：手持来自执行侧快照，recent 仅作指代上下文。"""
+
+    held_object: str | None = None
+    recent_entities: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ReferenceResolution:
+    """代词确定性消解结果。"""
+
+    pronoun: str
+    object_id: str | None
+    source: Literal["held", "recent_entity", "none"]
+
+
+@dataclass
+class PreconditionCheck:
+    """动作前置条件检查结果（确定性）。"""
+
+    ok: bool
+    reason: Literal["", "already_holding", "empty_hand"]
+    suggestion: str
+
+
+@dataclass
 class DialogueTurn:
     """一轮交互的输出。goals 可能包含多个已解析任务（按执行顺序）。"""
     reply: str
@@ -156,6 +186,8 @@ class DialogueTurn:
     rule_query: Optional[object] = None     # ObjectQuery：control=stop_rule 时指明停哪一类
     need_ovd: bool = False  # UI：在所有者线程事件触发一次已预热 YOLOE
     ovd_ui: Optional[dict] = None  # UI 只读：OVD/未学会、相对位置、学习状态
+    references: list[ReferenceResolution] = field(default_factory=list)
+    precondition: Optional[PreconditionCheck] = None
 
     @property
     def standing_rule(self):
@@ -177,10 +209,13 @@ class _PendingTask:
     target_id: Optional[str] = None
     candidates: list = field(default_factory=list)
     clarify_kind: str = ""       # "object" | "target" | "reference"
+    pronoun: str = ""
+    contains_plural_pronoun: bool = False
 
 
 class DialogueManager:
     HISTORY_TURNS = 10  # 滚动对话窗口（指代消解用），user+assistant 共 10 条
+    RECENT_ENTITY_LIMIT = 5
 
     def __init__(self, parser: IntentParser | None = None, logger=None, scene=None):
         self.parser = parser or IntentParser()
@@ -195,6 +230,7 @@ class DialogueManager:
         self.robot_busy: bool = False   # UI 每轮喂入：是否有执行中任务（modify 门限）
         from collections import deque
         self.history = deque(maxlen=self.HISTORY_TURNS)
+        self.interaction_state = InteractionState()
         # ---- OVD 确认状态（拒绝/超时/reset/切场景必须 clear_ovd）----
         self._ovd_candidates: list[OVDCandidate] = []
         self._ovd_index: int = 0
@@ -250,9 +286,91 @@ class DialogueManager:
         if self.history and self.history[-1]["role"] == "assistant":
             self.history[-1]["content"] = final_text
 
+    def _sync_interaction_state(self, snapshot: list[dict]) -> None:
+        held = next((e["id"] for e in snapshot if e["state"].get("grasped")), None)
+        self.interaction_state.held_object = held
+
+    def _remember_entity(self, object_id: str | None) -> None:
+        if not object_id:
+            return
+        recent = [x for x in self.interaction_state.recent_entities if x != object_id]
+        recent.insert(0, object_id)
+        self.interaction_state.recent_entities = recent[: self.RECENT_ENTITY_LIMIT]
+
+    def _remember_mentions(self, user_text: str, snapshot: list[dict]) -> None:
+        category_map = {
+            "苹果": "apple",
+            "香蕉": "banana",
+            "罐头": "can",
+            "果冻盒": "box",
+            "盘子": "plate",
+            "魔方": "cube",
+            "挂锁": "padlock",
+            "泡棉块": "foam_brick",
+            "夹钳": "clamp",
+        }
+        for phrase, category in category_map.items():
+            if phrase not in user_text:
+                continue
+            res = resolve_object(ObjectQuery(category=category), snapshot, prefer_grasped=True)
+            if res.status == ResolutionStatus.RESOLVED:
+                self._remember_entity(res.matched_id)
+
+    @staticmethod
+    def _detect_pronouns(user_text: str) -> tuple[str, bool]:
+        pronoun = next((p for p in _SINGLE_PRONOUNS if p in user_text), "")
+        plural = any(p in user_text for p in _PLURAL_PRONOUNS)
+        return pronoun, plural
+
+    @staticmethod
+    def _is_under_specified_object_query(query: ObjectQuery) -> bool:
+        return (query.object_id is None
+                and query.color is None
+                and query.shape is None
+                and query.category is None
+                and query.on_table is None)
+
+    def _resolve_pronoun_reference(
+        self,
+        pronoun: str,
+        *,
+        prefer_held: bool,
+    ) -> ReferenceResolution:
+        held = self.interaction_state.held_object
+        recent = self.interaction_state.recent_entities
+        if prefer_held and held:
+            return ReferenceResolution(pronoun=pronoun, object_id=held, source="held")
+        if recent:
+            src = "held" if held and recent[0] == held else "recent_entity"
+            return ReferenceResolution(pronoun=pronoun, object_id=recent[0], source=src)
+        if held:
+            return ReferenceResolution(pronoun=pronoun, object_id=held, source="held")
+        return ReferenceResolution(pronoun=pronoun, object_id=None, source="none")
+
+    def _check_pick_precondition(self) -> PreconditionCheck:
+        held = self.interaction_state.held_object
+        if held:
+            return PreconditionCheck(
+                ok=False,
+                reason="already_holding",
+                suggestion=f"手里还拿着{describe(held)}，要先放下吗？",
+            )
+        return PreconditionCheck(ok=True, reason="", suggestion="")
+
+    @staticmethod
+    def _make_empty_hand_check() -> PreconditionCheck:
+        return PreconditionCheck(
+            ok=False,
+            reason="empty_hand",
+            suggestion="现在手里没有东西，你指的是哪个？",
+        )
+
     def _handle(self, user_text: str, snapshot: list[dict]) -> DialogueTurn:
         from lingxi.agent.llm_client import LLMCacheMiss
         from lingxi.agent.parser import ParseError
+
+        # 执行侧快照是手持状态权威来源：每轮先同步。
+        self._sync_interaction_state(snapshot)
 
         # INTERRUPT-01：取消口令优先于澄清 / OVD / 学习确认 / LLM
         if _looks_like_cancel(user_text):
@@ -301,6 +419,7 @@ class DialogueManager:
                 clarify_kind=(self._queue[0].clarify_kind if self._queue else ""),
                 intent=intent.model_dump(mode="json", exclude_none=True),
             )
+        self._remember_mentions(user_text, snapshot)
 
         # 确认态中的模糊短句不应被 LLM 擅自改写成新任务。允许用户直接说完整新指令；
         # 其余情况用自然选项重问，不要求背固定“是/不是”口令。
@@ -352,13 +471,20 @@ class DialogueManager:
             if standing:
                 return self._start_standing(standing, snapshot, user_text=user_text,
                                             standing_mode=intent.standing_mode)
+            pronoun, plural = self._detect_pronouns(user_text)
+            if intent.contains_pronoun and not pronoun:
+                pronoun = "它"
+            plural = bool(plural or intent.contains_plural_pronoun)
             tasks = self._coerce_action_words(user_text, intent.tasks)
             tasks = self._merge_pick_place(tasks)
             self._queue = [
                 _PendingTask(action=t.action, object_query=t.object_query,
                              target_query=t.target_query,
                              reference_query=t.reference_query,
-                             all_matching=t.all_matching)
+                             all_matching=t.all_matching,
+                             pronoun=(pronoun if self._is_under_specified_object_query(
+                                 t.object_query) else ""),
+                             contains_plural_pronoun=plural)
                 for t in tasks
             ]
             return self._resolve_queue(snapshot)
@@ -614,14 +740,83 @@ class DialogueManager:
     def _resolve_queue(self, snapshot: list[dict]) -> DialogueTurn:
         goals: list[TaskGoal] = []
         notes: list[str] = []
+        references: list[ReferenceResolution] = []
         question = ""
+        precondition: PreconditionCheck | None = None
         # 本轮已认领对象：后续任务的"剩下的/所有"不再匹配它们
         claimed = {p.object_id for p in self._queue if p.object_id}
 
         while self._queue:
             p = self._queue[0]
+            if p.contains_plural_pronoun and p.object_id is None \
+                    and self._is_under_specified_object_query(p.object_query):
+                question = "我暂时只支持单个对象指代，请先说具体是哪一个。"
+                p.clarify_kind = "object"
+                break
+
+            if p.action == ActionType.PICK and p.object_id is None:
+                check = self._check_pick_precondition()
+                if not check.ok:
+                    self._queue = []
+                    self.state = DialogueState.IDLE
+                    self._last_question = ""
+                    return DialogueTurn(
+                        reply=check.suggestion,
+                        state=self.state,
+                        goals=[],
+                        precondition=check,
+                        references=references,
+                        ovd_ui=self.ovd_ui_status(),
+                    )
+
             # -- 物体 --
             if p.object_id is None:
+                under_specified = self._is_under_specified_object_query(p.object_query)
+                implicit_drop = (p.action == ActionType.PLACE_ON_TABLE and under_specified)
+                if p.pronoun and under_specified:
+                    ref = self._resolve_pronoun_reference(
+                        p.pronoun, prefer_held=(p.action != ActionType.PICK))
+                    references.append(ref)
+                    if ref.object_id is not None:
+                        p.object_query = ObjectQuery(object_id=ref.object_id)
+                    elif implicit_drop:
+                        precondition = self._make_empty_hand_check()
+                        self._queue = []
+                        self.state = DialogueState.IDLE
+                        self._last_question = ""
+                        return DialogueTurn(
+                            reply=precondition.suggestion,
+                            state=self.state,
+                            goals=[],
+                            precondition=precondition,
+                            references=references,
+                            ovd_ui=self.ovd_ui_status(),
+                        )
+                    else:
+                        question = "你指的是哪个？"
+                        p.clarify_kind = "object"
+                        break
+                elif implicit_drop:
+                    held = self.interaction_state.held_object
+                    if held is not None:
+                        ref = ReferenceResolution(
+                            pronoun="(implicit_drop)", object_id=held, source="held")
+                        references.append(ref)
+                        p.object_query = ObjectQuery(object_id=held)
+                    else:
+                        precondition = self._make_empty_hand_check()
+                        self._queue = []
+                        self.state = DialogueState.IDLE
+                        self._last_question = ""
+                        return DialogueTurn(
+                            reply=precondition.suggestion,
+                            state=self.state,
+                            goals=[],
+                            precondition=precondition,
+                            references=references,
+                            ovd_ui=self.ovd_ui_status(),
+                        )
+
                 res = resolve_object(p.object_query, snapshot, exclude_ids=claimed,
                                      prefer_grasped=p.action != ActionType.PICK)
                 self._log_resolution("object", p.object_query, res)
@@ -709,6 +904,7 @@ class DialogueManager:
                 p.target_id = decision.matched_id
 
             goals.append(TaskGoal(p.action, p.object_id, p.target_id))
+            self._remember_entity(p.object_id)
             self._queue.pop(0)
 
         # -- 组装回复与状态 --
@@ -739,6 +935,7 @@ class DialogueManager:
             self._last_question = ""
         reply = "。".join(x.rstrip("。") for x in parts) + "。" if parts else "好的。"
         return DialogueTurn(reply=reply, state=self.state, goals=goals,
+                            references=references, precondition=precondition,
                             ovd_ui=self.ovd_ui_status())
 
     # ---------------- OVD 确认 ----------------
@@ -977,3 +1174,5 @@ class DialogueManager:
     def clear_history(self):
         """场景重置时调用：历史里的场景事实已失效，一并清除。"""
         self.history.clear()
+        self.interaction_state.held_object = None
+        self.interaction_state.recent_entities = []
