@@ -12,7 +12,6 @@ OOM Killer 打崩整机（07-19、07-20）——泄漏本身已修（见 session
 from __future__ import annotations
 
 import threading
-import time
 from typing import Callable, Optional
 
 WARN_GB = 8.0        # 首次告警阈值

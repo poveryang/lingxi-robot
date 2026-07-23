@@ -1,6 +1,0 @@
-names:
-  0: padlock
-  1: foam_brick
-path: /data/yjunj/lingxi-robot/artifacts/dataset/conveyor_v2
-train: splits/train.txt
-val: splits/val.txt

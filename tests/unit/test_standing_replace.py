@@ -101,7 +101,8 @@ def test_detection_plan_failure_does_not_consume_standing_done(monkeypatch):
         lambda *_: Plan(goal, [PlanStep("pick", {"object_id": "part_padlock_01"})],
                         "test", (0.05, 0.0)),
     )
-    decide = lambda *_args, **_kwargs: dict(decision)
+    def decide(*_args, **_kwargs):
+        return dict(decision)
 
     first = orch._match_standing_detection_rules(
         orch.standing_rules, set(), snapshot, orch._standing_generation, decide)

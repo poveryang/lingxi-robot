@@ -1116,7 +1116,9 @@ class LingxiApp:
                 # 用户实测踩过：回声"继续"触发了多余的控制指令
                 import re as _re
                 import time as _t
-                clean = lambda x: _re.sub(r"[^\w]", "", x or "")
+                def clean(x):
+                    return _re.sub(r"[^\w]", "", x or "")
+
                 spoken = clean(self._last_reply) + clean(getattr(self, "_last_spoken", ""))
                 if (_t.time() - getattr(self, "_last_tts_at", 0) < 12
                         and len(clean(text)) >= 2
@@ -1589,7 +1591,6 @@ class LingxiApp:
     def _maybe_ask_low_conf(self):
         """O1：空闲且感知有低置信检测时，用相对空间话术主动问询（每会话最多一次）。"""
         from lingxi.dialogue.manager import DialogueState
-        from lingxi.execution.orchestrator import RobotState
 
         ok, gen, orch, dm, snap = self._try_begin_control()
         if not ok:

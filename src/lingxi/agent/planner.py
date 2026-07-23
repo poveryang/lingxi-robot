@@ -6,7 +6,7 @@ LLM 规划器推迟到多步复合任务（P1）。校验独立于生成，LLM �
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 from lingxi.dialogue.manager import TaskGoal

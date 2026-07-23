@@ -742,7 +742,6 @@ class EnrollmentConfig:
 
 
 def _hand_to_tcp(base):
-    import sapien
     hand = base.agent.robot.links_map["panda_hand"].pose.sp
     tcp = base.agent.tcp.pose.sp
     return hand.inv() * tcp
@@ -807,7 +806,9 @@ def _capture_camera_rgbd_seg(env, camera_name: str):
     base.scene.update_render()
     sensor.capture()
     obs = sensor.get_obs(rgb=True, depth=True, position=False, segmentation=True)
-    to_np = lambda t: np.asarray(t[0].cpu() if hasattr(t, "cpu") else t[0])
+    def to_np(t):
+        return np.asarray(t[0].cpu() if hasattr(t, "cpu") else t[0])
+
     rgb = to_np(obs["rgb"]).astype(np.uint8)
     depth_m = to_np(obs["depth"]).squeeze(-1).astype(np.float32) / 1000.0
     seg = to_np(obs["segmentation"]).astype(np.int32)
@@ -894,7 +895,6 @@ def _cam_world_to_tcp(cam_world, t_hand_tcp):
 
 def _try_ik_teleport(session, tcp_pose_world, use_planner_fallback: bool = False) -> bool:
     """与 collect_dataset.try_ik_teleport 同源：基座系 IK + set_qpos settle。"""
-    import sapien
     import torch
 
     planner = session.planner.planner

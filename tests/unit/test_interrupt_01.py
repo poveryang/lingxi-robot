@@ -98,7 +98,7 @@ def test_interrupt_tts_order_idempotent_no_revive():
 
     # 幂等：再取消不应让旧音频复活
     app._tts_out.append("stale.mp3")
-    m2 = app.request_interrupt(source="test", publish_ack=False)
+    app.request_interrupt(source="test", publish_ack=False)
     assert list(app._tts_out) == []
     assert app._tts_gen == 2
     assert len(cancel_calls) == 2

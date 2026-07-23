@@ -6,14 +6,12 @@ import json
 import os
 import sys
 import textwrap
-import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from lingxi.agent import local_llm as local_mod
-from lingxi.agent.llm_client import LLMClient, LLMInvalidResponse, _is_valid_json
+from lingxi.agent.llm_client import LLMClient, _is_valid_json
 from lingxi.agent.local_llm import (
     UI_READY,
     UI_STARTING,

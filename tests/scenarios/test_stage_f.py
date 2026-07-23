@@ -10,7 +10,7 @@ from lingxi.agent.schemas import ActionType, ObjectQuery, StandingRule
 from lingxi.execution.orchestrator import Orchestrator, RobotState
 from lingxi.scene.registry import SCENES, build_scene
 from lingxi.simulation.conveyor_scene import (
-    BELT_X_CENTER, LATERAL_SCATTER, QUEUE_GAP, SPAWN_Y, STATION_Y,
+    BELT_X_CENTER, LATERAL_SCATTER, QUEUE_GAP, STATION_Y,
 )
 
 pytestmark = pytest.mark.slow

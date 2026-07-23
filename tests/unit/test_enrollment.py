@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -12,9 +11,7 @@ import pytest
 
 from lingxi.perception.enrollment import (
     ENROLL_NAME_ALIASES,
-    EnrollmentProgress,
     EnrollmentStateStore,
-    OccupancyVolume,
     binary_mask_to_yolo_line,
     archive_enroll_dataset,
     depth_crop_mask,
@@ -277,5 +274,5 @@ def test_ui_enroll_start_requires_learning_requested():
     app.history = lambda: [{"role": "assistant", "content": getattr(app, "_last", "")}]
     app._try_begin_control = lambda: (
         True, 1, MagicMock(), SimpleNamespace(learning_requested=False), [])
-    out = LingxiApp.btn_enroll_start(app)
+    LingxiApp.btn_enroll_start(app)
     assert "待采集" in app._last

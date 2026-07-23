@@ -1,7 +1,6 @@
 """UI-SAFE-01：Gradio 6.20 delete_files 并发兼容补丁单测。"""
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 import threading

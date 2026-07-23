@@ -1087,10 +1087,6 @@ def prepare_incremental_dataset(
     sample_new = (
         job_dir / "train" / "labels" / f"rubiks_{validated['new_train'][0][0].stem}.txt"
     )
-    for line in sample_new.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            cid = int(line.split()[0])
-            continue
     if RUBIKS_DST_CLASS_ID not in parse_label_class_ids(sample_new):
         raise RuntimeError(f"rubiks 标签缺少 class 5: {sample_new}")
 

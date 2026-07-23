@@ -49,7 +49,6 @@ def _fbm(name: str, size: int, octaves=(4, 8, 16, 32), weights=(0.5, 0.25, 0.15,
 
 def _wood_floor(size: int) -> np.ndarray:
     """暖色横向木地板：板缝 + 木纹条纹 + 噪声。"""
-    rng = _rng("wood_floor")
     y = np.linspace(0, 1, size)[:, None] * np.ones((1, size))
     x = np.linspace(0, 1, size)[None, :] * np.ones((size, 1))
     plank_h = 6                                   # 6 块横板

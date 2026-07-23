@@ -122,7 +122,9 @@ def capture_rgbd(env, camera_name: str = "front_camera"
     base.scene.update_render()
     sensor.capture()
     obs = sensor.get_obs(rgb=True, depth=True, position=False, segmentation=False)
-    to_np = lambda t: np.asarray(t[0].cpu() if hasattr(t, "cpu") else t[0])
+    def to_np(t):
+        return np.asarray(t[0].cpu() if hasattr(t, "cpu") else t[0])
+
     rgb = to_np(obs["rgb"]).astype(np.uint8)
     depth_m = to_np(obs["depth"]).squeeze(-1).astype(np.float32) / 1000.0
     E = sensor.camera.get_extrinsic_matrix()

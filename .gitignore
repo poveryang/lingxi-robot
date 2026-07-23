@@ -9,6 +9,9 @@ __pycache__/
 # Secrets
 .env
 
+# Gradio local state (self-signed cert, flagged files, etc.)
+.gradio/
+
 # Artifacts (videos/images/logs are generated, keep dir structure only)
 artifacts/videos/*
 artifacts/images/*

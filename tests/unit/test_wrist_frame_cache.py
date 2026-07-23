@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-import pytest
 
 from lingxi.execution.session import RobotSession
 from lingxi.perception.enrollment import capture_hand_rgb, capture_hand_rgbd_preview

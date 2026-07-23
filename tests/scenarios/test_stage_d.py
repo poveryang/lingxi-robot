@@ -8,7 +8,6 @@ from __future__ import annotations
 import time
 
 import gymnasium as gym
-import numpy as np
 import pytest
 
 import lingxi.simulation.desk_scene  # noqa: F401

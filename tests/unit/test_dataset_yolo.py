@@ -12,7 +12,6 @@ from lingxi.perception.dataset import (
     overlay_masks,
 )
 from lingxi.simulation.desk_scene import (
-    SPAWN_MIN_SEP,
     SPAWN_XY_RANGE,
     _quat_mul_wxyz,
     _yaw_quat,

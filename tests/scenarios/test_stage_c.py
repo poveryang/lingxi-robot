@@ -190,7 +190,6 @@ class TestStandingLanguage:
     """流水线场景：持续分拣话术 → StandingRule（llm 标记）。"""
 
     def _conveyor_snapshot(self):
-        from lingxi.scene.catalog import CONVEYOR_OBJECTS
         from lingxi.simulation.conveyor_scene import BIN_LAYOUT as CB
         pos = {"part_padlock_01": np.array([0.06, 0.0, 0.03]),
                "part_foam_brick_01": np.array([0.115, 0.0, 0.03])}
@@ -304,7 +303,7 @@ class TestTeachAttributes:
     def test_can_on_plate_rejected_via_dialogue(self):
         """真实质量大于盘子承重上限，规划前拒绝。"""
         from lingxi.agent.planner import PlanError, make_plan
-        from lingxi.dialogue.manager import DialogueManager, TaskGoal
+        from lingxi.dialogue.manager import DialogueManager
         from lingxi.scene.registry import SCENES
         dm = DialogueManager(scene=SCENES["desk"])
         turn = dm.handle("把罐头放到易碎盘上", self._desk_snapshot())
