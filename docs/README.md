@@ -6,6 +6,7 @@
 |------|------|
 | [handoff.md](handoff.md) | **易变交接**：闸门、资产路径、待办（Agent 必读） |
 | [requirements-pool.md](requirements-pool.md) | **需求池**：随想随发、动态排期、评估后才拆卡 |
+| [tech-handbook.md](tech-handbook.md) | **技术手册**：坐标系/运动规划/YOLO/3D 重建/增量学习/LLM/架构 + 答辩指标 |
 | [handoff-task-cards.md](handoff-task-cards.md) | handoff 各卡完整正文（证据/教训，从 handoff 拆出） |
 | [planner-onboarding.md](planner-onboarding.md) | 统筹行为准则与冷启动 |
 | [demo-runbook.md](demo-runbook.md) | DEMO 彩排 / 成片检查清单 |
