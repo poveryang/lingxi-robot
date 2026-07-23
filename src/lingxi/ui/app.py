@@ -23,7 +23,7 @@ import gradio as gr
 from lingxi.agent.llm_client import LLMClient
 from lingxi.agent.parser import IntentParser
 from lingxi.agent.planner import PlanError, make_plan
-from lingxi.dialogue.manager import DialogueManager
+from lingxi.dialogue.manager import CANCEL_ACK, DialogueManager, _looks_like_cancel
 from lingxi.execution.orchestrator import Orchestrator, RobotState
 from lingxi.perception.incremental_training import (
     FINAL_CLASS_ORDER,
@@ -300,6 +300,13 @@ class LingxiApp:
         import queue
         self._utt_queue: queue.Queue = queue.Queue()
         self._tts_out: deque = deque()   # 待送往前端的播报音频（tick 取走）
+        # INTERRUPT-01：TTS 代际 + 停播信号；取消度量（单调时钟，不含 prompt/key）
+        self._interrupt_lock = threading.Lock()
+        self._tts_gen = 0
+        self._tts_stop_token = 0
+        self._tts_stop_token_sent = 0
+        self._last_cancel_metrics: dict = {}
+        self._vad_speech_armed = True  # 静音后重新武装，避免同句重复 cancel
         threading.Thread(target=self._voice_worker, daemon=True).start()
         # 内存看门狗：泄漏曾致 128GB OOM 打崩整机（见 memguard 模块），
         # 演示期间超阈值即写日志并在对话里播报，早于整机受影响
@@ -341,6 +348,131 @@ class LingxiApp:
         self._v_sr: int = 16000
         self._v_speech_sec = 0.0       # 已累计的有效语音时长
         self._v_silence_sec = 0.0      # 语音之后的连续静音时长
+        self._vad_speech_armed = True
+
+    # ---- INTERRUPT-01：统一取消（TTS 停播 + orchestrator.cancel）----
+    def _stop_tts_playback(self, *, source: str) -> dict:
+        """清除待播队列并递增停播 token（前端 MutationObserver 立即 pause/reset）。"""
+        import time as _time
+        with self._interrupt_lock:
+            self._tts_gen += 1
+            self._tts_out.clear()
+            self._tts_stop_token += 1
+            token = self._tts_stop_token
+        mono = _time.monotonic()
+        info = {
+            "interrupt_source": source,
+            "tts_stop_dispatched": mono,
+            "tts_stop_token": token,
+        }
+        logger = getattr(self, "logger", None)
+        if logger is not None:
+            logger.log("ui", "tts_stop_dispatched", **info)
+        return {
+            "source": source,
+            "tts_stop_dispatched": mono,
+            "tts_stop_token": token,
+        }
+
+    def _tts_stop_payload(self) -> tuple[object, object, bool]:
+        """返回 (reply_audio_update, stop_sig_html, did_stop)。无新停播信号则 skip。"""
+        with self._interrupt_lock:
+            token = self._tts_stop_token
+            if token <= self._tts_stop_token_sent:
+                return gr.skip(), gr.skip(), False
+            self._tts_stop_token_sent = token
+            self._tts_out.clear()
+        # value=None 清空 Gradio Audio；HTML token 触发前端立即 pause
+        return None, (
+            f'<span id="lingxi-tts-stop" data-token="{token}" '
+            f'data-ack="1"></span>'
+        ), True
+
+    def _request_plan_cancel(self, *, source: str) -> dict:
+        """只经 orchestrator 控制接口取消；UI 不触碰 env。"""
+        import time as _time
+        out = {
+            "interrupt_source": source,
+            "plan_cancel_requested": None,
+            "accepted": False,
+        }
+        ok, gen, orch, dm, _snap = self._try_begin_control()
+        if not ok:
+            return {"source": source, "plan_cancel_requested": None, "accepted": False}
+        if dm is not None and hasattr(dm, "clear_ovd"):
+            try:
+                dm.clear_ovd()
+            except Exception:  # noqa: BLE001
+                pass
+        committed, payload = self._try_commit_control(gen, lambda o: o.cancel())
+        if committed and payload:
+            out["accepted"] = True
+            out["plan_cancel_requested"] = _time.monotonic()
+        logger = getattr(self, "logger", None)
+        if logger is not None:
+            logger.log("ui", "plan_cancel_requested", **{
+                k: v for k, v in out.items() if v is not None
+            })
+        return {
+            "source": source,
+            "plan_cancel_requested": out["plan_cancel_requested"],
+            "accepted": out["accepted"],
+        }
+
+    def request_interrupt(self, *, source: str, publish_ack: bool = True) -> dict:
+        """统一打断入口：度量时间戳 + 停 TTS + 取消计划。幂等可重入。"""
+        import time as _time
+        metrics = {
+            "interrupt_source": source,
+            "cancel_received": _time.monotonic(),
+            "tts_stop_dispatched": None,
+            "plan_cancel_requested": None,
+            "plan_cancelled": None,
+            "ui_ack_published": None,
+        }
+        tts_info = self._stop_tts_playback(source=source)
+        metrics["tts_stop_dispatched"] = tts_info["tts_stop_dispatched"]
+        metrics["tts_stop_token"] = tts_info["tts_stop_token"]
+        plan_info = self._request_plan_cancel(source=source)
+        metrics["plan_cancel_requested"] = plan_info.get("plan_cancel_requested")
+        metrics["plan_cancel_accepted"] = plan_info.get("accepted", False)
+        if publish_ack:
+            self._append("assistant", CANCEL_ACK)
+            metrics["ui_ack_published"] = _time.monotonic()
+        cr = metrics["cancel_received"]
+        if metrics.get("ui_ack_published") is not None:
+            metrics["cancel_to_ui_ack_ms"] = int(
+                (metrics["ui_ack_published"] - cr) * 1000)
+        if metrics.get("tts_stop_dispatched") is not None:
+            metrics["cancel_to_tts_stop_ms"] = int(
+                (metrics["tts_stop_dispatched"] - cr) * 1000)
+        if metrics.get("plan_cancel_requested") is not None:
+            metrics["cancel_to_plan_req_ms"] = int(
+                (metrics["plan_cancel_requested"] - cr) * 1000)
+        self._last_cancel_metrics = dict(metrics)
+        logger = getattr(self, "logger", None)
+        if logger is not None:
+            logger.log("ui", "interrupt", **metrics)
+        return metrics
+
+    def _note_plan_cancelled_metric(self):
+        """tick 看到 plan_cancelled 事件时回填最近一次打断度量。"""
+        import time as _time
+        m = getattr(self, "_last_cancel_metrics", None)
+        if not isinstance(m, dict) or m.get("plan_cancelled") is not None:
+            return
+        m["plan_cancelled"] = _time.monotonic()
+        cr = m.get("cancel_received")
+        if cr is not None:
+            m["cancel_to_plan_cancelled_ms"] = int(
+                (m["plan_cancelled"] - cr) * 1000)
+        logger = getattr(self, "logger", None)
+        if logger is not None:
+            logger.log(
+                "ui", "plan_cancelled_observed",
+                cancel_to_plan_cancelled_ms=m.get("cancel_to_plan_cancelled_ms"),
+                interrupt_source=m.get("interrupt_source"),
+            )
 
     # ---- lifecycle gate：控制路径 nonblocking；Timer 永不 acquire ----
     def _invalidate_scene(self):
@@ -715,17 +847,33 @@ class LingxiApp:
             self.logger.log("ui", "handler_crash", error=repr(e),
                             traceback=traceback.format_exc())
             self._append("assistant", "（系统内部出错，已记录日志，请重试或重置场景）")
-            return "", self.history()
+            audio, sig, _ = self._tts_stop_payload()
+            return "", self.history(), audio, sig
 
     def _user_message(self, text: str):
+        import time as _time
         text = (text or "").strip()
         if not text:
-            return "", self.history()
+            return "", self.history(), gr.skip(), gr.skip()
         self._append("user", text)
+        early_cancel = _looks_like_cancel(text)
+        cancel_metrics = None
+        if early_cancel:
+            # 文本取消：在 LLM/对话之前立刻停播（不经 Timer）
+            cancel_metrics = {
+                "interrupt_source": "text",
+                "cancel_received": _time.monotonic(),
+            }
+            tts_info = self._stop_tts_playback(source="text")
+            cancel_metrics["tts_stop_dispatched"] = tts_info["tts_stop_dispatched"]
+            cancel_metrics["tts_stop_token"] = tts_info["tts_stop_token"]
         ok, gen, orch, dm, snap = self._try_begin_control()
         if not ok:
             self._append("assistant", "场景正在切换或不可用，请稍后再试。")
-            return "", self.history()
+            if early_cancel:
+                audio, sig, _ = self._tts_stop_payload()
+                return "", self.history(), audio, sig
+            return "", self.history(), gr.skip(), gr.skip()
         # LLM / 规划在锁外；提交前必须 generation recheck
         with self._dm_lock:
             dm.standing_desc = [r.description for r in orch.standing_rules]
@@ -775,7 +923,11 @@ class LingxiApp:
                                    if patch_tid else False),
                         "stop_rule": (lambda: o.stop_rule(rule_q) is not None),
                     }[control]()
-                    if not cok and control in ("pause", "resume", "cancel"):
+                    if (control == "cancel" and cancel_metrics is not None
+                            and cok):
+                        cancel_metrics["plan_cancel_requested"] = _time.monotonic()
+                    # cancel 即使无执行中任务也要停播；ack 已足够，不追加「没有任务」
+                    if not cok and control in ("pause", "resume"):
                         local_replies.append("（当前没有正在执行的任务）")
                     if not cok and control == "stop_rule":
                         local_replies.append("（没有找到这一类的持续任务）")
@@ -844,13 +996,42 @@ class LingxiApp:
                     replies = extra
                 else:
                     replies.extend(extra)
+        # 非关键词路径但 LLM 判为 cancel：补停播
+        if control == "cancel" and not early_cancel:
+            tts_info = self._stop_tts_playback(source="text_llm")
+            cancel_metrics = {
+                "interrupt_source": "text_llm",
+                "cancel_received": _time.monotonic(),
+                "tts_stop_dispatched": tts_info["tts_stop_dispatched"],
+                "tts_stop_token": tts_info["tts_stop_token"],
+            }
         final = "\n".join(r for r in replies if r)
         self._append("assistant", final)
+        if cancel_metrics is not None and control == "cancel":
+            cancel_metrics["ui_ack_published"] = _time.monotonic()
+            cr = cancel_metrics["cancel_received"]
+            cancel_metrics["cancel_to_ui_ack_ms"] = int(
+                (cancel_metrics["ui_ack_published"] - cr) * 1000)
+            if cancel_metrics.get("tts_stop_dispatched") is not None:
+                cancel_metrics["cancel_to_tts_stop_ms"] = int(
+                    (cancel_metrics["tts_stop_dispatched"] - cr) * 1000)
+            if cancel_metrics.get("plan_cancel_requested") is not None:
+                cancel_metrics["cancel_to_plan_req_ms"] = int(
+                    (cancel_metrics["plan_cancel_requested"] - cr) * 1000)
+            # JsonlLogger.log 的首参已是 source，字段改名避免冲突
+            if "source" in cancel_metrics:
+                cancel_metrics["interrupt_source"] = cancel_metrics.pop("source")
+            self._last_cancel_metrics = dict(cancel_metrics)
+            self.logger.log("ui", "interrupt", **cancel_metrics)
         if committed and final != turn.reply:
             # 仅同代场景才改写对话历史
             if gen == self._scene_gen and self.dm is not None:
                 self.dm.amend_last_reply(final)
-        return "", self.history()
+        audio, sig, _ = (
+            self._tts_stop_payload() if control == "cancel"
+            else (gr.skip(), gr.skip(), False)
+        )
+        return "", self.history(), audio, sig
 
     # ---------------- 语音输入（流式麦克风 → VAD 截句 → ASR → 对话 → TTS） ----------------
     # 能量 VAD：说过话（≥MIN_SPEECH）后连续静音 ≥SILENCE 即截句发送——
@@ -882,25 +1063,37 @@ class LingxiApp:
             data = data.astype(np.int16)
         dur = len(data) / sr
         rms = float(np.sqrt(np.mean(data.astype(np.float64) ** 2)))
+        speech_started = False
+        audio = None
         with self._vad_lock:
             self._v_sr = sr
             self._vbuf.append(data)
             if rms >= self.VAD_RMS_THRESHOLD:
+                prev = self._v_speech_sec
                 self._v_speech_sec += dur
                 self._v_silence_sec = 0.0
+                # 有效语音刚达到阈值：触发与文本「停」同一 cancel（非任意噪声）
+                if (getattr(self, "_vad_speech_armed", True)
+                        and prev < self.VAD_MIN_SPEECH_SEC
+                        <= self._v_speech_sec):
+                    speech_started = True
+                    self._vad_speech_armed = False
             else:
                 self._v_silence_sec += dur
                 if self._v_speech_sec < self.VAD_MIN_SPEECH_SEC:
                     # 还没开口：只保留最近 1 秒的前导缓冲，防无限增长
                     while sum(len(b) for b in self._vbuf) > sr:
                         self._vbuf.pop(0)
-                    return
-            if not (self._v_speech_sec >= self.VAD_MIN_SPEECH_SEC
+            if (self._v_speech_sec >= self.VAD_MIN_SPEECH_SEC
                     and self._v_silence_sec >= self.VAD_SILENCE_SEC):
-                return
-            audio = np.concatenate(self._vbuf)
-            self._vad_reset()
-        self._utt_queue.put((audio, sr))
+                audio = np.concatenate(self._vbuf)
+                self._vad_reset()
+        if speech_started:
+            # 服务端立刻停播+取消计划。Gradio 流式 mic 回调无法同步改 reply_audio；
+            # 浏览器侧停播依赖 stop token（tick 转发）——真正无 Timer 的推送标为后续项。
+            self.request_interrupt(source="vad_speech_start", publish_ack=False)
+        if audio is not None:
+            self._utt_queue.put((audio, sr))
 
     def _voice_worker(self):
         """语音工作线程：顺序消费截句 → ASR → 对话 → TTS 入 deque（tick 送前端）。"""
@@ -930,11 +1123,20 @@ class LingxiApp:
                         and clean(text) in spoken):
                     self.logger.log("ui", "echo_dropped", text=text)
                     continue
+                was_cancel = _looks_like_cancel(text)
                 self._user_message(text)
+                # 取消口令不播报 ack，避免停播后立刻又出声
+                if was_cancel or self._last_reply == CANCEL_ACK:
+                    continue
+                gen = self._tts_gen
                 tts_path = self.tts.synthesize(self._last_reply)
+                if gen != self._tts_gen:
+                    continue  # 合成期间被打断，丢弃旧音频
                 if tts_path:
                     self._last_spoken = self._last_reply
-                    self._tts_out.append(tts_path)
+                    with self._interrupt_lock:
+                        if gen == self._tts_gen:
+                            self._tts_out.append(tts_path)
                     self._last_tts_at = _t.time()
             except Exception as e:  # noqa: BLE001 - 工作线程绝不允许死
                 import traceback
@@ -949,17 +1151,14 @@ class LingxiApp:
         return self._ctl(lambda o: o.resume(), "继续")
 
     def btn_cancel(self):
-        dm = getattr(self, "dm", None)
-        if dm is not None and hasattr(dm, "clear_ovd"):
-            dm.clear_ovd()
+        # 采集进行中仍走 enrollment 取消；否则统一 interrupt
         orch = getattr(self, "orch", None)
         if orch is not None:
             ep = getattr(orch, "enrollment_progress", lambda: {})()
             if ep.get("state") in ("running", "cancelling"):
                 return self._ctl(lambda o: o.cancel_enrollment(), "取消采集")
-            if hasattr(orch, "clear_ovd_runtime"):
-                orch.clear_ovd_runtime()
-        return self._ctl(lambda o: o.cancel(), "取消")
+        self.request_interrupt(source="button", publish_ack=True)
+        return self.history()
 
     def btn_enroll_start(self):
         """学习待采集后启动腕部环拍；UI 不直接 render。"""
@@ -1334,11 +1533,16 @@ class LingxiApp:
     # ---------------- 定时刷新（只读 + 事件搬运，不做重活） ----------------
     def _speak(self, text: str):
         """合成一段播报并送往前端（独立线程调用，不阻塞 tick）。"""
+        gen = getattr(self, "_tts_gen", 0)
         path = self.tts.synthesize(text)
+        if getattr(self, "_tts_gen", 0) != gen:
+            return  # 合成期间被打断
         if path:
             import time as _t
             self._last_spoken = text
-            self._tts_out.append(path)
+            with getattr(self, "_interrupt_lock", threading.Lock()):
+                if getattr(self, "_tts_gen", 0) == gen:
+                    self._tts_out.append(path)
             self._last_tts_at = _t.time()
 
     def tick(self):
@@ -1346,15 +1550,22 @@ class LingxiApp:
         if mode == "switching":
             return (self._history_for_tick(), None, "场景切换中……",
                     aux_empty_frame(),
-                    gr.skip(), aux_label_for(AUX_MODE_RGBD), AUX_MODE_TO_CHOICE[AUX_MODE_RGBD])
+                    gr.skip(), aux_label_for(AUX_MODE_RGBD),
+                    AUX_MODE_TO_CHOICE[AUX_MODE_RGBD], gr.skip())
         if mode != "ok":
             return (self._history_for_tick(), None, "场景不可用，请重新切换。",
                     aux_empty_frame(),
-                    gr.skip(), aux_label_for(AUX_MODE_RGBD), AUX_MODE_TO_CHOICE[AUX_MODE_RGBD])
+                    gr.skip(), aux_label_for(AUX_MODE_RGBD),
+                    AUX_MODE_TO_CHOICE[AUX_MODE_RGBD], gr.skip())
         # 事件搬运用捕获的 events 引用；若已换代则跳过
         if events is not None and self._read_still_current(gen, session, orch):
             while events:
                 ev = events.popleft()
+                if ev.kind == "plan_cancelled":
+                    self._note_plan_cancelled_metric()
+                    # INTERRUPT-01 已发布「已暂停，等你下一句。」，避免再刷旧取消句
+                    if getattr(self, "_last_cancel_metrics", None):
+                        continue
                 if ev.message and ev.kind != "video_saved":
                     self._append("assistant", ev.message)
                     if ev.kind == "plan_failed" or "协助" in ev.message:
@@ -1364,10 +1575,15 @@ class LingxiApp:
         frame, status, _percep = self._read_view_bundle()
         aux = self.aux_frame()
         aux_mode = self.effective_aux_mode()
-        tts = self._tts_out.popleft() if self._tts_out else gr.skip()
+        stop_audio, stop_sig, did_stop = self._tts_stop_payload()
+        if did_stop:
+            tts = stop_audio  # None → 清空正在播的 audio
+        else:
+            tts = self._tts_out.popleft() if self._tts_out else gr.skip()
         return (
             self._history_for_tick(), frame, status, aux, tts,
             aux_label_for(aux_mode), AUX_MODE_TO_CHOICE[aux_mode],
+            stop_sig,
         )
 
     def _maybe_ask_low_conf(self):
@@ -2040,6 +2256,11 @@ body.lingxi-voice-mode #voice-waveform,
   line-height: 1.1 !important;
 }
 #reply-audio .empty { padding: 2px !important; }
+#tts-stop-sig {
+  display: none !important; width: 0 !important; height: 0 !important;
+  margin: 0 !important; padding: 0 !important; overflow: hidden !important;
+  position: absolute !important; pointer-events: none !important;
+}
 #chat-accordion { margin: 2px 0 !important; }
 #chat-log {
   height: 320px !important; max-height: 320px !important;
@@ -2055,6 +2276,40 @@ body.lingxi-voice-mode #voice-waveform,
 UI_HEAD = """
 <script>
 (function () {
+  function stopReplyAudio() {
+    var root = document.getElementById("reply-audio");
+    if (!root) return;
+    root.querySelectorAll("audio").forEach(function (a) {
+      try {
+        a.pause();
+        a.currentTime = 0;
+        a.removeAttribute("src");
+        a.load();
+      } catch (e) {}
+    });
+    // Gradio/WaveSurfer 播放器：尽量停掉可见波形播放
+    try {
+      var ws = root.querySelector("wave");
+      if (ws && ws.parentElement) {
+        var media = root.querySelector("audio");
+        if (media) { media.pause(); media.currentTime = 0; }
+      }
+    } catch (e) {}
+  }
+  window.__lingxiStopReplyAudio = stopReplyAudio;
+  function watchTtsStop() {
+    var sig = document.getElementById("tts-stop-sig");
+    if (!sig) return;
+    if (window.__lingxiTtsStopObs) return;
+    window.__lingxiTtsStopObs = new MutationObserver(function () {
+      stopReplyAudio();
+    });
+    window.__lingxiTtsStopObs.observe(sig, {
+      childList: true, subtree: true, characterData: true, attributes: true
+    });
+    // 若已有 stop token 也立刻停一次
+    if (sig.querySelector("[data-token]")) stopReplyAudio();
+  }
   function updateVoiceState() {
     var root = document.getElementById("mic-audio");
     var recording = !!(root && root.querySelector(".stop-button"));
@@ -2100,6 +2355,7 @@ UI_HEAD = """
     updateVoiceState();
     updateLearningLayout();
     ensureChatObserver();
+    watchTtsStop();
   }
   if (document.readyState === "loading")
     document.addEventListener("DOMContentLoaded", bind);
@@ -2109,6 +2365,7 @@ UI_HEAD = """
     updateVoiceState();
     updateLearningLayout();
     ensureChatObserver();
+    watchTtsStop();
   }, 500);
 })();
 </script>
@@ -2237,6 +2494,9 @@ def build_app(seed: int = 42) -> gr.Blocks:
                     label="机器人播报", autoplay=True, interactive=False,
                     elem_id="reply-audio", show_label=False,
                 )
+                # 对用户视觉隐藏（CSS），但 visible=True 以便 Gradio 可靠推送 stop token
+                tts_stop_sig = gr.HTML(
+                    "", elem_id="tts-stop-sig", visible=True)
 
         gr.HTML(
             '<div id="ptt-hint" data-ptt-mode="direct_mic_toggle"></div>',
@@ -2245,7 +2505,8 @@ def build_app(seed: int = 42) -> gr.Blocks:
         with gr.Accordion("对话记录", open=False, elem_id="chat-accordion"):
             chat = gr.Chatbot(label="对话", elem_id="chat-log")
 
-        box.submit(app.user_message, box, [box, chat])
+        box.submit(
+            app.user_message, box, [box, chat, reply_audio, tts_stop_sig])
         # VAD 回调仅做内存入队，关闭 Gradio 队列，避免持续录音锁住文字输入。
         mic.stream(app.voice_stream, mic, None, stream_every=0.3, queue=False)
         b_reset.click(app.btn_reset, None, chat)
@@ -2264,17 +2525,17 @@ def build_app(seed: int = 42) -> gr.Blocks:
         aux_mode.change(_on_aux_mode, aux_mode, [aux_img, aux_mode])
 
         def _tick_ui():
-            hist, frame, status_txt, aux, tts, label, choice = app.tick()
+            hist, frame, status_txt, aux, tts, label, choice, stop_sig = app.tick()
             return (
                 hist, frame, status_txt,
                 gr.update(value=aux, label=label),
-                tts, choice,
+                tts, choice, stop_sig,
             )
 
         timer = gr.Timer(TIMER_INTERVAL_S)  # 只读 latest-frame，不排队补旧帧
         timer.tick(
             _tick_ui, None,
-            [chat, camera, status, aux_img, reply_audio, aux_mode],
+            [chat, camera, status, aux_img, reply_audio, aux_mode, tts_stop_sig],
             queue=False)
         def _tick_learning():
             state = app.learning_panel_ui()

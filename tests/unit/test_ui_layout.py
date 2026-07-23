@@ -593,14 +593,19 @@ def test_tick_returns_single_aux_and_stays_readonly():
     app._aux_manual = False
     app._learning_was_active = False
     app._tts_out = __import__("collections").deque()
+    app._interrupt_lock = __import__("threading").Lock()
+    app._tts_gen = 0
+    app._tts_stop_token = 0
+    app._tts_stop_token_sent = 0
+    app._last_cancel_metrics = {}
     app._chat_lock = __import__("threading").Lock()
     app.chat_log = []
     app._capture_read_refs = MagicMock(  # type: ignore[method-assign]
         return_value=("switching", 1, None, None, None))
     app.history = MagicMock(return_value=[])  # type: ignore[method-assign]
     out = app.tick()
-    assert len(out) == 7
-    hist, frame, status, aux, tts, label, choice = out
+    assert len(out) == 8
+    hist, frame, status, aux, tts, label, choice, stop_sig = out
     assert frame is None
     assert aux is not None
     assert np.array_equal(aux, aux_empty_frame())

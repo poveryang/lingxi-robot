@@ -410,6 +410,7 @@ class Orchestrator:
         if self.state not in (RobotState.EXECUTING, RobotState.PAUSED,
                               RobotState.MONITORING):
             return False
+        import time as _time
         had_standing = False
         with self._lock:
             self._standing_generation += 1
@@ -424,6 +425,8 @@ class Orchestrator:
         if dropped:
             self._emit("queue_cleared", f"已清空 {dropped} 个排队任务。")
         self.state = RobotState.CANCELLING
+        self._cancel_req_mono = _time.monotonic()
+        self._log({"type": "plan_cancel_requested", "mono": self._cancel_req_mono})
         self.control.request_cancel()
         return True
 
@@ -917,6 +920,17 @@ class Orchestrator:
                     continue
                 self._safe_cancel(plan)
                 outcome, outcome_msg = "plan_cancelled", "任务已取消。"
+                import time as _time
+                done_mono = _time.monotonic()
+                req_mono = getattr(self, "_cancel_req_mono", None)
+                self._log({
+                    "type": "plan_cancelled",
+                    "mono": done_mono,
+                    "cancel_to_done_ms": (
+                        None if req_mono is None
+                        else int((done_mono - req_mono) * 1000)
+                    ),
+                })
                 break
 
             # ---- 失败恢复 ----

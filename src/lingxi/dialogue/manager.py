@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
@@ -21,6 +22,7 @@ from typing import Optional
 from lingxi.agent.parser import IntentParser
 from lingxi.agent.schemas import (
     ActionType,
+    ControlType,
     IntentType,
     ObjectQuery,
     TargetQuery,
@@ -71,6 +73,40 @@ def _looks_like_explicit_task(text: str) -> bool:
         "放到", "放进", "放入", "拿起来", "拿起", "抓取", "抓起来",
         "移到", "移动到", "搬到", "叠到", "放回", "捡起来",
     ))
+
+
+# INTERRUPT-01：打断口令确定性映射到 control=cancel（不经 LLM）
+CANCEL_ACK = "已暂停，等你下一句。"
+_CANCEL_EXACT = frozenset({
+    "停", "停下", "停下吧", "停止", "取消", "取消吧", "算了",
+    "等一下", "等下", "稍等", "稍等一下",
+    "先别动", "别动", "别做了", "不用做了", "不要做了",
+    "结束", "全部停止", "停止分拣", "停止任务", "取消任务",
+})
+
+
+def _normalize_utterance(text: str) -> str:
+    return re.sub(r"[^\w\u4e00-\u9fff]", "", (text or "").strip().lower())
+
+
+def _looks_like_cancel(text: str) -> bool:
+    """停/停止/等一下/取消/先别动等同义短句 → cancel；不吞 stop_rule / 换规则。"""
+    t = _normalize_utterance(text)
+    if not t:
+        return False
+    if _looks_like_standing_replace(text):
+        return False
+    # 指明类别的停规则：停止抓挂锁 / 别再抓X …
+    if re.search(r"(停止抓|别再抓|不要再抓|别抓|停掉).+", t):
+        return False
+    if t in _CANCEL_EXACT:
+        return True
+    # 「取消刚才的任务」等：含取消且无新动作
+    if "取消" in t and not _looks_like_explicit_task(text):
+        return True
+    if any(m in t for m in ("全部停止", "停止分拣", "先别动", "等一下", "等下", "稍等")):
+        return not _looks_like_explicit_task(text)
+    return False
 
 
 def _parse_learning_yes_no(text: str) -> str | None:
@@ -217,6 +253,14 @@ class DialogueManager:
     def _handle(self, user_text: str, snapshot: list[dict]) -> DialogueTurn:
         from lingxi.agent.llm_client import LLMCacheMiss
         from lingxi.agent.parser import ParseError
+
+        # INTERRUPT-01：取消口令优先于澄清 / OVD / 学习确认 / LLM
+        if _looks_like_cancel(user_text):
+            self.clear_ovd()
+            return self._handle_control(
+                UserIntent(intent=IntentType.CONTROL, control=ControlType.CANCEL),
+                snapshot,
+            )
 
         # OVD yes/no：优先确定性关键词，避免 LLM 覆盖确认门
         if self.state in (DialogueState.WAITING_OVD_CONFIRM,
@@ -899,15 +943,26 @@ class DialogueManager:
         if intent.control.value == "stop_rule":
             if intent.object_query is None:
                 # 没说清停哪类 → 当作全部停止
-                return DialogueTurn(reply="收到，停止全部持续任务。", state=self.state,
-                                    control="cancel")
+                return self._handle_control(
+                    UserIntent(intent=IntentType.CONTROL, control=ControlType.CANCEL),
+                    snapshot,
+                )
             what = (self._COLOR_CN.get(intent.object_query.color, "")
                     + ("零件" if self.scene and self.scene.key == "conveyor" else "物体"))
             return DialogueTurn(reply=f"收到，不再处理{what}，其余持续任务继续。",
                                 state=self.state, control="stop_rule",
                                 rule_query=intent.object_query)
+        if intent.control.value == "cancel":
+            self.state = DialogueState.IDLE
+            self._queue = []
+            self._last_question = ""
+            self.clear_ovd()
+            return DialogueTurn(
+                reply=CANCEL_ACK, state=self.state, control="cancel",
+                ovd_ui=self.ovd_ui_status(),
+            )
         ack = {"pause": "先暂停当前动作。", "resume": "继续执行。",
-               "cancel": "取消当前任务。", "modify": "按新的要求调整。"}[intent.control.value]
+               "modify": "按新的要求调整。"}[intent.control.value]
         return DialogueTurn(reply=f"收到，{ack}", state=self.state,
                             control=intent.control.value, patch_target_id=patch_id)
 
