@@ -214,13 +214,30 @@ def test_layout_css_single_aux_equal_height_aspect_ratio():
 
     for needle in (
         "lingxi-voice-mode", "updateVoiceState", ".stop-button",
-        "ensureTextInputEnabled", "updateLearningLayout", "ensureChatObserver",
+        "updateLearningLayout", "ensureChatObserver",
     ):
         assert needle in UI_HEAD, needle
+    assert "ensureTextInputEnabled" not in UI_HEAD
     assert "语音模式已开" not in UI_HEAD
     assert "已降级" not in UI_HEAD
     assert "reply-idle-wave" not in UI_CSS
     assert "reply-idle-wave" not in UI_HEAD
+    assert re.search(
+        r"#compose-input-half\s*\{[^}]*flex-wrap:\s*nowrap",
+        UI_CSS,
+        re.S,
+    ), "mic+textbox must stay on one row inside overflow:hidden half"
+    assert re.search(
+        r"#compose-box\s*\{[^}]*flex:\s*1\s+1\s+0",
+        UI_CSS,
+        re.S,
+    ), "compose-box must shrink beside mic"
+    assert re.search(
+        r"#compose-box\s*\[data-testid=\"status-tracker\"\]\s*\{[^}]*"
+        r"pointer-events:\s*none",
+        UI_CSS,
+        re.S,
+    ), "pending tracker must not steal clicks from textbox"
     assert re.search(
         r"#compose-input-half\.lingxi-voice-mode\s+#compose-box\s*\{[^}]*"
         r"display:\s*block",

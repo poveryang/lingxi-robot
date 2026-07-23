@@ -332,6 +332,8 @@ class LingxiApp:
         self._aux_manual = False
         self._learning_was_active = False
         self._selected_learning_slug: str | None = None
+        # LOCAL-LLM-02：进程级本地 worker（后台预热）；场景切换复用同一客户端
+        self.llm = LLMClient(logger=self.logger)
         self._run_on_owner(self._build_owner, scene_key, name=f"lingxi-boot-{scene_key}")
 
     def _vad_reset(self):
@@ -482,7 +484,7 @@ class LingxiApp:
                 auto_start=False,
             )
             self.dm = DialogueManager(
-                parser=IntentParser(LLMClient(logger=self.logger)), logger=self.logger,
+                parser=IntentParser(self.llm), logger=self.logger,
                 scene=self.spec)
             self.orch.start()  # publish_view；continuous 则启动唯一 monitor
             self._scene_failed = False
@@ -595,7 +597,12 @@ class LingxiApp:
                 obj_lines.append(f"- {name}：{'｜'.join(tags)}")
             else:
                 obj_lines.append(f"- {name}")
-        return "\n".join(obj_lines) if obj_lines else "当前没有可显示的场景对象。"
+        body = "\n".join(obj_lines) if obj_lines else "当前没有可显示的场景对象。"
+        llm = getattr(self, "llm", None)
+        llm_line = llm.local_ui_status() if llm is not None else ""
+        if llm_line:
+            return f"{body}\n\n{llm_line}"
+        return body
 
     def _read_view_bundle(self) -> tuple[object, str, object]:
         """同代读取 (frame, status, percep)。混代或切换中返回占位。"""
@@ -1901,6 +1908,7 @@ UI_CSS = """
 }
 #compose-input-half {
   display: flex !important; align-items: center !important;
+  flex-wrap: nowrap !important;
   gap: 0 !important; flex: 1 1 50% !important;
   width: 50% !important; min-width: 0 !important; margin: 0 !important;
   height: var(--lingxi-compose-h) !important;
@@ -1950,12 +1958,18 @@ UI_CSS = """
   position: relative !important; z-index: 3 !important;
   pointer-events: auto !important; cursor: text !important;
 }
+/* 与 mic 并排时必须可收缩；否则 flex 换行后被 overflow:hidden 裁掉，点击白区打不中 input。 */
 #compose-box {
-  flex: 1 1 auto !important; min-width: 0 !important;
+  flex: 1 1 0 !important; min-width: 0 !important; width: auto !important;
+  max-width: 100% !important;
   border: 0 !important; box-shadow: none !important; background: transparent !important;
   position: relative !important; z-index: 2 !important; pointer-events: auto !important;
 }
 #compose-box > div { border: 0 !important; box-shadow: none !important; background: transparent !important; }
+/* pending 遮罩不得截获键鼠；提交中仍允许继续点选输入框。 */
+#compose-box [data-testid="status-tracker"] {
+  pointer-events: none !important;
+}
 #voice-waveform {
   display: none !important; flex: 1 1 auto !important;
   height: var(--lingxi-compose-h) !important; min-width: 0 !important;
@@ -2049,17 +2063,6 @@ UI_HEAD = """
     if (compose) compose.classList.toggle("lingxi-voice-mode", recording);
     if (root) root.title = recording ? "正在听，再点停止" : "语音输入";
   }
-  function ensureTextInputEnabled() {
-    var root = document.getElementById("compose-box");
-    if (!root) return;
-    var input = root.querySelector("textarea, input");
-    if (!input) return;
-    input.disabled = false;
-    input.readOnly = false;
-    input.removeAttribute("disabled");
-    input.removeAttribute("readonly");
-    input.removeAttribute("aria-disabled");
-  }
   function updateLearningLayout() {
     var panel = document.getElementById("learning-panel");
     var cancel = document.getElementById("btn-enroll-cancel");
@@ -2095,14 +2098,18 @@ UI_HEAD = """
   }
   function bind() {
     updateVoiceState();
-    ensureTextInputEnabled();
     updateLearningLayout();
     ensureChatObserver();
   }
   if (document.readyState === "loading")
     document.addEventListener("DOMContentLoaded", bind);
   else bind();
-  setInterval(bind, 500);
+  // 仅同步语音/学习态 class，不轮询强制 unlock 输入框。
+  setInterval(function () {
+    updateVoiceState();
+    updateLearningLayout();
+    ensureChatObserver();
+  }, 500);
 })();
 </script>
 """
