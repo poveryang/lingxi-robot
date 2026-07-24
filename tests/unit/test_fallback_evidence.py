@@ -164,8 +164,8 @@ def test_park_recycled_not_counted_as_miss(monkeypatch, patch_viz):
     assert "part_padlock_01" in ev["fallback_misses"]
     assert ev["perception_ok"] is False
     assert out["part_padlock_01"] is not None
-    assert any(k == "fallback" for _, k, _ in logger.events)
-    fb = next(f for _, k, f in logger.events if k == "fallback")
+    assert any(k == "object_unbound" for _, k, _ in logger.events)
+    fb = next(f for _, k, f in logger.events if k == "object_unbound")
     assert "n_raw" in fb and "n_tracks" in fb and "n_bound" in fb
 
 
@@ -188,7 +188,7 @@ def test_fallback_rate_limit_same_set(monkeypatch, patch_viz):
     }
     for _ in range(FALLBACK_LOG_EVERY + 2):
         _run_positions(pwm, truth, monkeypatch)
-    fallbacks = [e for e in logger.events if e[1] == "fallback"]
+    fallbacks = [e for e in logger.events if e[1] == "object_unbound"]
     assert 2 <= len(fallbacks) <= 3, len(fallbacks)
 
 

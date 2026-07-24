@@ -144,7 +144,9 @@ class PerceivedWorldModel(WorldModel):
         self._active_backend = "truth"
         self._zero_detect_streak = 0
         if self.logger:
-            self.logger.log("perception", reason, backend="groundtruth", **extra)
+            self.logger.log(
+                "perception", "fallback", backend="groundtruth",
+                reason=reason, **extra)
 
     def _perceptor(self):
         if self._active_backend == "model" and self._model is not None:
@@ -409,7 +411,7 @@ class PerceivedWorldModel(WorldModel):
         self._last_out_of_fov_count = len(skipped_out_of_fov)
         if misses and self.logger and self._should_log_fallback(miss_set):
             self.logger.log(
-                "perception", "fallback", objects=sorted(misses),
+                "perception", "object_unbound", objects=sorted(misses),
                 backend=self._source_label(),
                 off_scene_skipped=sorted(skipped_off_scene),
                 out_of_fov_skipped=sorted(skipped_out_of_fov),

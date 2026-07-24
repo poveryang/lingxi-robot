@@ -59,5 +59,13 @@
 ## 交付段（Cursor 回写）
 
 - 实现摘要 / 实际涉及文件（含两个记录点的具体位置）：
+- `src/lingxi/perception/world.py`：仅修改日志语义，不改感知/执行流程。
+- 记录点 1（整体回退真值）：`PerceivedWorldModel._degrade_to_truth()` 内 `self.logger.log(...)` 改为固定 `kind="fallback"` 且 `backend="groundtruth"`，并新增 `reason` 字段承载原先原因（如 `model_capture_failed` / `model_load_failed`）。
+- 记录点 2（个别对象未绑定）：`PerceivedWorldModel.positions()` 中 `if misses and self.logger and self._should_log_fallback(miss_set):` 分支的日志 `kind` 从 `"fallback"` 改为 `"object_unbound"`，`backend=self._source_label()` 与 `objects`、`n_raw`、`n_tracker_input`、`n_tracks`、`n_bound`、`out_of_fov_skipped`、`off_scene_skipped` 等原字段全部保留；`misses` 为空时仍不产生日志。
+- `tests/unit/test_perception_log_semantics.py`（新增）：按卡补齐 T1-T4，使用假 logger 采集并断言日志语义与字段。
+- `tests/unit/test_fallback_evidence.py`：同步旧断言中的个别未绑定日志 `kind`（`fallback` → `object_unbound`），保持既有感知回归测试意图不变。
 - 测试结果（新增 T1–T4 + 回归）：
+- `uv run pytest -q tests/unit/test_perception_log_semantics.py tests/unit/test_fallback_evidence.py`：`15 passed`。
+- `uv run pytest -q`：`361 passed, 56 deselected`（全绿）。
 - 遗留/待 Fable5 决策：
+- 无。当前改动仅限日志 kind 语义与分类，感知/执行行为未变。
