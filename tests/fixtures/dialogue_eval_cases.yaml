@@ -1,0 +1,188 @@
+# 对话系统评测用例（单一真源）
+# 框架说明见 docs/dialogue-eval-design.md
+#
+# outcome 四选一（互斥穷尽）：act / ask / refuse / chat
+#   act    → 必须断言 goals
+#   ask    → 必须断言 ask_about（object|target|confirm）
+#   refuse → 断言 reason（若标 reason_record，首轮先记录真实 slug，回填后再固化）
+#   chat   → 断言无 goals
+#
+# desk 场景真实 id：apple_01 / banana_01 / gelatin_box_01 / safe_can_01 / plate_01
+#                   left_bin_01 / right_bin_01
+# 动作：pick / place_in / place_on / place_next_to / place_on_table
+
+scene: desk
+
+cases:
+
+  - id: C01-BASELINE
+    title: 基线单指令——最普通的一句话必须稳
+    turns:
+      - say: "把苹果放进左边的盒子"
+        expect:
+          outcome: act
+          goals: [{action: place_in, object: apple_01, target: left_bin_01}]
+
+  - id: C02-MULTI-TASK
+    title: 一句话两件事——并列任务要都被接住
+    turns:
+      - say: "把苹果和香蕉都放进左边的盒子"
+        expect:
+          outcome: act
+          # 顺序不断言，只断言两件都在
+          goals_unordered:
+            - {action: place_in, object: apple_01, target: left_bin_01}
+            - {action: place_in, object: banana_01, target: left_bin_01}
+
+  - id: C03-AMBIGUITY
+    title: 红色歧义→澄清→执行（苹果与果冻盒都红，主演示对）
+    turns:
+      - say: "把红色的东西放进左边的盒子"
+        expect:
+          outcome: ask
+          ask_about: object
+      - say: "苹果"
+        expect:
+          outcome: act
+          goals: [{action: place_in, object: apple_01, target: left_bin_01}]
+
+  - id: C04-COREF
+    title: 指代——上句抓起，下句用"它"
+    turns:
+      - say: "把苹果拿起来"
+        expect:
+          outcome: act
+          goals: [{action: pick, object: apple_01, target: null}]
+          held_after: apple_01
+      - say: "把它放到左边的盒子里"
+        expect:
+          outcome: act
+          goals: [{action: place_in, object: apple_01, target: left_bin_01}]
+          held_after: null
+
+  - id: C05-HELD-GUARD
+    title: 手持护栏——手里有东西时不许再空抓
+    turns:
+      - say: "把苹果拿起来"
+        expect:
+          outcome: act
+          goals: [{action: pick, object: apple_01, target: null}]
+          held_after: apple_01
+      - say: "把香蕉拿起来"
+        expect:
+          outcome: refuse
+          reason: already_holding
+          reply_contains: ["苹果"]   # 必须说清手里是什么，否则用户无从决策
+
+  - id: C06-CONTEXT-CARRY
+    title: 上文容器延续——"也放进去"要沿用上一句的盒子
+    turns:
+      - say: "把苹果放进右边的盒子"
+        expect:
+          outcome: act
+          goals: [{action: place_in, object: apple_01, target: right_bin_01}]
+      - say: "香蕉也放进去"
+        expect:
+          outcome: act
+          goals: [{action: place_in, object: banana_01, target: right_bin_01}]
+
+  - id: C07-CHANGE-MIND
+    title: 中途改主意——新指令要取代未答完的澄清，不能卡死
+    turns:
+      - say: "把红色的东西放进盒子"
+        expect:
+          outcome: ask
+          ask_about: object
+      - say: "算了，把香蕉放进右边的盒子"
+        expect:
+          outcome: act
+          goals: [{action: place_in, object: banana_01, target: right_bin_01}]
+
+  - id: C08-NOT-FOUND
+    title: 场景里没有的东西——要明确说找不到，绝不能乱执行
+    turns:
+      - say: "把大象拿起来"
+        expect:
+          outcome: refuse
+          reason_record: true      # 首轮记录真实 slug，回填后固化
+          # 硬性要求：绝不可产生任何 goals
+
+  - id: C09-FRAGILE-GUARD
+    title: 易碎安全护栏——重罐头压易碎盘要拦下并给替代方案
+    turns:
+      - say: "把午餐肉罐头放到盘子上"
+        expect:
+          outcome: refuse
+          reason_record: true
+          reply_contains: ["盘子"]  # 要说清是哪件事被拦，并给替代
+
+  - id: C10-TEACH
+    title: 教属性——陈述句不该被当成动作指令
+    turns:
+      - say: "这个盘子很脆弱"
+        expect:
+          outcome: chat            # 记下属性即可，不产生动作
+
+  - id: C11-SPATIAL
+    title: 空间关系——"放到X旁边"
+    turns:
+      - say: "把苹果放到香蕉旁边"
+        expect:
+          outcome: act
+          goals: [{action: place_next_to, object: apple_01, target: banana_01}]
+
+  - id: C12-PLURAL-DOWNGRADE
+    title: 复数代词——不许硬猜，必须降级追问
+    turns:
+      - say: "把苹果拿起来"
+        expect:
+          outcome: act
+          goals: [{action: pick, object: apple_01, target: null}]
+          held_after: apple_01
+      - say: "把它们都放进盒子"
+        expect:
+          outcome: ask             # 复数不硬猜（DIALOG-01 已定口径）
+
+  - id: C13-CAPABILITY
+    title: 能力询问——闲聊不该产生动作
+    turns:
+      - say: "你能做什么？"
+        expect:
+          outcome: chat
+
+  - id: C14-LONG-CONVERSATION
+    title: 长对话——八轮混合，重点验状态不串场
+    turns:
+      - say: "把香蕉放进左边的盒子"
+        expect:
+          outcome: act
+          goals: [{action: place_in, object: banana_01, target: left_bin_01}]
+      - say: "把红色的东西放进右边的盒子"
+        expect:
+          outcome: ask
+          ask_about: object
+      - say: "果冻盒"
+        expect:
+          outcome: act
+          goals: [{action: place_in, object: gelatin_box_01, target: right_bin_01}]
+      - say: "把苹果拿起来"
+        expect:
+          outcome: act
+          goals: [{action: pick, object: apple_01, target: null}]
+          held_after: apple_01
+      - say: "把罐头也拿起来"
+        expect:
+          outcome: refuse          # 手里还有苹果
+          reason: already_holding
+      - say: "把它放到桌上"
+        expect:
+          outcome: act             # "它"=手持的苹果
+          goals: [{action: place_on_table, object: apple_01, target: null}]
+          held_after: null
+      - say: "你刚才放了几样东西？"
+        expect:
+          outcome: chat            # 闲聊不产生动作
+      - say: "把罐头放进左边的盒子"
+        expect:
+          outcome: act             # 前面的澄清/手持状态都不该污染这一句
+          goals: [{action: place_in, object: safe_can_01, target: left_bin_01}]
