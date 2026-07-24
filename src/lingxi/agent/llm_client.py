@@ -81,6 +81,9 @@ class LLMClient:
         self.model = model or os.environ.get("LINGXI_LLM_MODEL", "deepseek-v4-flash")
         self.mode = mode or os.environ.get("LINGXI_LLM_MODE", "live")
         self.temperature = temperature
+        env_cache_dir = os.environ.get("LINGXI_LLM_CACHE_DIR")
+        if env_cache_dir and cache_dir == DEFAULT_CACHE_DIR:
+            cache_dir = Path(env_cache_dir)
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.enable_cache = enable_cache

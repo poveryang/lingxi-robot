@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"task\",\"tasks\":[{\"action\":\"place_on_table\",\"object_query\":{\"category\":\"can\"},\"contains_pronoun\":true}],\"reply_text\":\"\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 5237
+}

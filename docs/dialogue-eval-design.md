@@ -27,7 +27,7 @@
 ```yaml
 - say: "用户原话"
   expect:
-    outcome: act | ask | refuse | chat
+    outcome: act | ask | refuse | teach | chat
     goals:  [{action, object, target}]   # outcome=act 时必填
     ask_about: object | target | confirm # outcome=ask 时必填
     reason: <slug>                       # outcome=refuse 时必填
@@ -53,8 +53,11 @@
 
 先 live 跑一轮拿报告；报告认可后，缓存即成为该批对话的回归基线。
 两种模式跑的是**同一套用例、同一套断言代码**，只差 LLM 是真调还是重放。
+评测缓存固定在 `tests/fixtures/dialogue_eval_cache/` 并随代码版本化管理；
+cached 回归若缺条目会直接失败，提示先跑 live 刷新并提交 fixture。
+改提示词或切换模型后，必须先重跑一次 live，刷新 cached 回归基线。
 
-pytest 用仓库已有的 `llm` 标记，默认不跑。
+默认 `uv run pytest -q` 会执行 cached 重放回归；live 评测仍走 `llm` 标记入口手动触发。
 
 ## 三、自然度怎么判（诚实说明）
 

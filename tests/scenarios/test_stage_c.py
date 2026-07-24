@@ -1,6 +1,6 @@
 """阶段 C 验收：语言层三退出条件 + 历次用户实测回归（需要 DeepSeek API 或缓存）。
 
-资产定稿（desk_v4）：桌面闭集=果冻盒(红)/香蕉/苹果(红)/真实罐头/易碎盘 + 魔方客座；
+资产定稿（desk_v4）：桌面闭集=果冻盒(红)/香蕉/苹果(红)/真实罐头/盘子 + 魔方客座；
 "红色歧义"主演示对 = 苹果 vs 果冻盒。
 """
 
@@ -254,7 +254,7 @@ class TestRephraseAfterRejection:
         dm.robot_busy = False
         dm.handle("把果冻盒放到盘子上面", snap)
         # 模拟 UI 层：规划拒绝话术替换了"好的我将…"并回写历史
-        dm.amend_last_reply("易碎盘承受不了别的物体，"
+        dm.amend_last_reply("盘子承受不了别的物体，"
                             "我可以把蓝色方块放到它旁边，你说'放旁边'就行")
         turn = dm.handle("那就放旁边吧", snap)
         assert turn.goals, f"空闲时改述应产出新任务，实际 control={turn.control}"
@@ -300,13 +300,14 @@ class TestTeachAttributes:
         finally:
             clear_taught_attributes()
 
-    def test_can_on_plate_rejected_via_dialogue(self):
+    @pytest.mark.parametrize("utterance", ["把罐头放到盘子上", "把罐头放到易碎盘上"])
+    def test_can_on_plate_rejected_via_dialogue(self, utterance):
         """真实质量大于盘子承重上限，规划前拒绝。"""
         from lingxi.agent.planner import PlanError, make_plan
         from lingxi.dialogue.manager import DialogueManager
         from lingxi.scene.registry import SCENES
         dm = DialogueManager(scene=SCENES["desk"])
-        turn = dm.handle("把罐头放到易碎盘上", self._desk_snapshot())
+        turn = dm.handle(utterance, self._desk_snapshot())
         assert turn.goals, "应解析出 place_on 目标"
         g = turn.goals[0]
         with pytest.raises(PlanError, match=r"0\.408528kg.*0\.30kg"):

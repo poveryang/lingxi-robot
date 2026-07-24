@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"chitchat\",\"reply_text\":\"我刚才放了一个果冻盒进黄色盒子，还抓起了苹果，后来放下了苹果。一共移动了两次。\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 4921
+}

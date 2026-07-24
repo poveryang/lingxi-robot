@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"unsupported\",\"reply_text\":\"我操作不了大象，桌面上的物品我可以拿起来放好。\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 4554
+}

@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"task\",\"tasks\":[{\"action\":\"place_in\",\"object_query\":{\"category\":\"banana\"},\"target_query\":{\"position_hint\":\"right\"}}],\"reply_text\":\"\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 4791
+}

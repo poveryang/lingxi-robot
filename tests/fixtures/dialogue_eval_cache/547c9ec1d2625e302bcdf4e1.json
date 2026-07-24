@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"chitchat\",\"reply_text\":\"我可以帮你抓取和放置桌面上的小物件，比如把东西放进盒子或叠放起来。\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 4512
+}

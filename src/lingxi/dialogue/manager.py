@@ -93,6 +93,12 @@ def _normalize_utterance(text: str) -> str:
     return re.sub(r"[^\w\u4e00-\u9fff]", "", (text or "").strip().lower())
 
 
+def _canonicalize_parse_text(text: str) -> str:
+    """解析前同义归一：保留用户原话，仅提升旧口语兼容性。"""
+    normalized = text or ""
+    return normalized.replace("易碎盘", "盘子")
+
+
 def _looks_like_cancel(text: str) -> bool:
     """停/停止/等一下/取消/先别动等同义短句 → cancel；不吞 stop_rule / 换规则。"""
     t = _normalize_utterance(text)
@@ -303,6 +309,7 @@ class DialogueManager:
             "香蕉": "banana",
             "罐头": "can",
             "果冻盒": "box",
+            "易碎盘": "plate",
             "盘子": "plate",
             "魔方": "cube",
             "挂锁": "padlock",
@@ -337,6 +344,7 @@ class DialogueManager:
             ("苹果", "apple"),
             ("香蕉", "banana"),
             ("罐头", "can"),
+            ("易碎盘", "plate"),
             ("盘子", "plate"),
             ("挂锁", "padlock"),
             ("泡棉块", "foam_brick"),
@@ -414,8 +422,9 @@ class DialogueManager:
                                     DialogueState.WAITING_OVD_CONFIRM,
                                     DialogueState.WAITING_LEARN_CONFIRM)
                     else None)
+        parse_text = _canonicalize_parse_text(user_text)
         try:
-            intent = self.parser.parse(user_text, snapshot, awaiting_clarification=awaiting,
+            intent = self.parser.parse(parse_text, snapshot, awaiting_clarification=awaiting,
                                        history=list(self.history),
                                        scene_desc=self.scene.description if self.scene else None,
                                        standing_rules=self.standing_desc or None,
@@ -464,7 +473,10 @@ class DialogueManager:
         if intent.intent == IntentType.CORRECT:
             return self._handle_correct(intent, snapshot)
         if intent.intent in (IntentType.CHITCHAT, IntentType.UNSUPPORTED):
-            return DialogueTurn(reply=intent.reply_text or "好的。", state=self.state,
+            reply = intent.reply_text or "好的。"
+            if intent.intent == IntentType.UNSUPPORTED:
+                reply = self._unsupported_reply(user_text, reply, snapshot)
+            return DialogueTurn(reply=reply, state=self.state,
                                 ovd_ui=self.ovd_ui_status())
         if (intent.intent == IntentType.CLARIFY_ANSWER
                 and self.state == DialogueState.WAITING_OVD_CONFIRM):
@@ -500,8 +512,10 @@ class DialogueManager:
                              target_query=t.target_query,
                              reference_query=t.reference_query,
                              all_matching=t.all_matching,
-                             pronoun=(pronoun if self._is_under_specified_object_query(
-                                 t.object_query) else ""),
+                             pronoun=(pronoun if (
+                                 t.action == ActionType.PLACE_ON_TABLE
+                                 or self._is_under_specified_object_query(t.object_query)
+                             ) else ""),
                              contains_plural_pronoun=plural)
                 for t in tasks
             ]
@@ -586,6 +600,40 @@ class DialogueManager:
         if out and out[-1] not in "。！？!?":
             out += "。"
         return out
+
+    @staticmethod
+    def _snapshot_mentions_noun(snapshot: list[dict], noun: str) -> bool:
+        """基于当前快照事实判断名词是否可落到某个实体。"""
+        needle = (noun or "").strip()
+        if not needle:
+            return False
+        for entity in snapshot:
+            eid = str(entity.get("id") or "")
+            attrs = entity.get("attributes") or {}
+            labels = {
+                describe(eid),
+                describe(attrs.get("category") or ""),
+                describe(attrs.get("shape") or ""),
+            }
+            for label in labels:
+                text = (label or "").strip()
+                if not text:
+                    continue
+                if needle == text or needle in text or text in needle:
+                    return True
+        return False
+
+    @classmethod
+    def _unsupported_reply(cls, user_text: str, fallback: str, snapshot: list[dict]) -> str:
+        """超能力边界统一话术：先看场景事实，再补充能力限制。"""
+        text = user_text or ""
+        match = re.search(r"把([^，。！？,!? ]+?)(拿起来|拿起|抓起来|抓取|搬起来|搬走|搬动|抬起来)", text)
+        if not match:
+            return fallback
+        noun = match.group(1)
+        if cls._snapshot_mentions_noun(snapshot, noun):
+            return fallback
+        return f"场景里没有{noun}，而且我也搬不动{noun}。我只能操作桌面上的小型物体。"
 
     def _coerce_clarification(self, user_text: str, intent: UserIntent) -> UserIntent:
         """等待澄清时：纠正 LLM 常见误判，避免覆盖队列或漏掉 select_all。"""
@@ -849,7 +897,17 @@ class DialogueManager:
             if p.object_id is None:
                 under_specified = self._is_under_specified_object_query(p.object_query)
                 implicit_drop = (p.action == ActionType.PLACE_ON_TABLE and under_specified)
-                if p.pronoun and under_specified:
+                handled_drop_pronoun = False
+                # parser 偶尔会给代词句误注入类别；drop 语义优先用手持对象。
+                if p.action == ActionType.PLACE_ON_TABLE and p.pronoun:
+                    ref = self._resolve_pronoun_reference(p.pronoun, prefer_held=True)
+                    references.append(ref)
+                    handled_drop_pronoun = True
+                    if ref.object_id is not None:
+                        p.object_query = ObjectQuery(object_id=ref.object_id)
+                        under_specified = False
+                        implicit_drop = False
+                if p.pronoun and under_specified and not handled_drop_pronoun:
                     ref = self._resolve_pronoun_reference(
                         p.pronoun, prefer_held=(p.action != ActionType.PICK))
                     references.append(ref)

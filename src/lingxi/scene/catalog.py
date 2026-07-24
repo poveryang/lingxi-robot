@@ -59,7 +59,7 @@ OBJECT_META = {**DESK_OBJECTS, **CONVEYOR_OBJECTS}
 
 CN_NAMES = {
     "gelatin_box_01": "果冻盒", "banana_01": "香蕉", "apple_01": "苹果",
-    "safe_can_01": "午餐肉罐头", "plate_01": "易碎盘", "rubiks_01": "魔方",
+    "safe_can_01": "午餐肉罐头", "plate_01": "盘子", "rubiks_01": "魔方",
     "left_bin_01": "左边的灰色盒子", "right_bin_01": "右边的黄色盒子",
     **{f"part_padlock_{i:02d}": f"挂锁{i}号" for i in range(1, 6)},
     **{f"part_clamp_{i:02d}": f"夹钳{i}号" for i in range(1, 6)},
