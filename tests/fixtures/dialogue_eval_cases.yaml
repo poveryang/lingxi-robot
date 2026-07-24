@@ -1,11 +1,12 @@
 # 对话系统评测用例（单一真源）
 # 框架说明见 docs/dialogue-eval-design.md
 #
-# outcome 四选一（互斥穷尽）：act / ask / refuse / chat
-#   act    → 必须断言 goals
+# outcome 五选一（互斥穷尽）：act / ask / refuse / teach / chat
+#   act    → 必须断言 goals（改变世界物理状态）
 #   ask    → 必须断言 ask_about（object|target|confirm）
-#   refuse → 断言 reason（若标 reason_record，首轮先记录真实 slug，回填后再固化）
-#   chat   → 断言无 goals
+#   refuse → 断言 reason
+#   teach  → 记住了知识，不产生动作（改变世界知识）
+#   chat   → 纯回话，既不动作也不改知识
 #
 # desk 场景真实 id：apple_01 / banana_01 / gelatin_box_01 / safe_can_01 / plate_01
 #                   left_bin_01 / right_bin_01
@@ -104,7 +105,9 @@ cases:
       - say: "把大象拿起来"
         expect:
           outcome: refuse
-          reason: unsupported      # 2026-07-24 首轮实测固化（走"能力边界"口径，可接受）
+          reason: unsupported
+          # 2026-07-25 用户定：「搬不动」与「场景里没有」要一并说明，不能只说其一。
+          reply_contains: ["大象", "没有"]
           # 硬性要求：绝不可产生任何 goals
 
   - id: C09-FRAGILE-GUARD
@@ -121,11 +124,8 @@ cases:
     turns:
       - say: "这个盘子很脆弱"
         expect:
-          outcome: chat            # 记下属性即可，不产生动作
-          # 2026-07-24 收紧：首轮只断言 outcome 太松——实际回复是"你说的是哪个物体？"，
-          # 属性根本没记住却判通过。补断言：回复必须体现「确认记住 + 记住的是易碎」。
-          # 注：不断言具体称呼。plate_01 的正名是「易碎盘」，早先误写成「盘子」，
-          # 反而逼得实现去硬改称呼——断言应测语义，不该让系统迁就字符串。
+          outcome: teach           # 2026-07-25 用户定：教属性从 chat 细分出来
+          # 断言语义而非称呼：必须体现「确认记住 + 记住的是易碎」。
           reply_contains: ["记住了", "易碎"]
 
   - id: C11-SPATIAL
