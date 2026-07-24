@@ -72,8 +72,43 @@ pytest 用仓库已有的 **`llm` 标记**，默认不跑。
 ## 交付段（Cursor 回写）
 
 - 实现摘要 / 实际涉及文件：
+  - 新增评测核心模块 `tests/dialogue_eval_runner.py`：
+    - 单一 outcome 分类器 `classify_outcome()`（`act/ask/refuse/chat`，无法落类标 `unclassified`）。
+    - 单一断言器 `_assert_turn()`，支持 `goals`（顺序敏感）、`goals_unordered`（集合匹配）、`ask_about`、`reason`、`reason_record`（仅记录不硬断言 reason）、`reply_contains`、`held_after`。
+    - 同一运行器 `run_dialogue_eval(mode, strict)` 支持 live/cached 两模式，复用同一断言代码：
+      - live：出报告，不硬失败；
+      - cached：硬断言失败即抛错。
+    - 用例隔离：每个 case 新建 `DialogueManager(scene=SCENES["desk"])` + 新建 `DeskCaseSandbox`，用例间不共享状态；同 case 内按每轮实际可执行 goals 更新沙箱状态（含手持）。
+    - 报告落盘：`artifacts/logs/dialogue-eval/report-<ts>-<mode>.md/.json`，包含通过率、逐用例逐轮期望/实际、全部实际回复原文、`reason_record` slug 汇总。
+  - 新增 llm 入口 `tests/llm/test_dialogue_eval.py`（带 `pytest.mark.llm`，默认测试不跑）。
+  - 本卡未修改 `src/lingxi/` 业务代码。
 - **首轮 live 报告路径 + 总体通过率**：
+  - `artifacts/logs/dialogue-eval/report-20260724-220841-live.md`
+  - `artifacts/logs/dialogue-eval/report-20260724-220841-live.json`
+  - 已执行规模：`14` 个用例、`27` 轮（全部加载并执行）。
+  - 用例通过率：`13/14 = 92.86%`
+  - 轮次通过率：`26/27 = 96.30%`
 - **失败/可疑用例清单**（逐条：用例 id、哪一轮、期望什么、实际什么）：
+  - 失败：
+    - `C07-CHANGE-MIND` T2  
+      - 期望：`outcome=act`，`goals=[{action:place_in, object:banana_01, target:right_bin_01}]`  
+      - 实际：`outcome=ask`，`goals=[]`，仍复读上一轮歧义追问（未切换到新指令）。
+  - 可疑（结构通过但语义/话术值得复核）：
+    - `C08-NOT-FOUND` T1（`reason_record`）  
+      - 期望：仅记录 reason（不固化）  
+      - 实际：`reason=unsupported`，回复走“能力边界”口径（“无法搬运大象”），不是“场景找不到”口径。
+    - `C10-TEACH` T1（结构按 `chat` 通过）  
+      - 期望：教属性（chat，无动作）  
+      - 实际：回复“你说的是哪个物体？可以说颜色和形状。”，像澄清失败而非“记住属性”的确认话术。
 - `reason_record` 实际 slug 汇总（供 Fable5 固化）：
+  - `C08-NOT-FOUND#T1 -> unsupported`
+  - `C09-FRAGILE-GUARD#T1 -> plan_guard`
 - **自然度观察**（读回复原文后，哪些话术别扭/啰嗦/答非所问）：
+  - 多处澄清句尾出现“`？。`”双标点（如 C03/C07/C14），口语观感生硬。
+  - C07 第二轮“算了，把香蕉放进右边的盒子”被原问题复读，用户体感像“没听见改主意”。
+  - C08 “大象”回复语气偏模板化，直接引导“拿苹果或香蕉”略跳跃；若目标是“找不到”语义可更贴近用户原意。
+  - C13 能力介绍较长（两句并列），信息完整但略啰嗦，可考虑更短句式。
 - 遗留/待 Fable5 决策：
+  - 是否将 `C08` 的拒绝语义固化为 `unsupported`（能力边界）还是改成 `not_found`（场景缺失）后再回填 `reason` 预期。
+  - `C10` 是否要把“教属性”从“chat-only”细分为可追踪子类（如 `chat_teach`），便于后续自然度与成功率分开看。
+  - 当前 cached 严格回放可用且按预期硬失败（同一失败点 C07）；报告路径：`report-20260724-220806-cached.*`，是否将其纳入后续 CI 阶段门禁由 Fable5 决定。
