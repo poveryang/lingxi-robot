@@ -51,6 +51,16 @@ def point_in_camera_fov(position: np.ndarray, extrinsic: np.ndarray,
     return bool(-margin <= u < width + margin and -margin <= v < height + margin)
 
 
+def classify_unbound_kind(*, n_raw: int, n_tracks: int, n_bound: int) -> str:
+    """为 object_unbound 打确定性子类标签（仅基于本条计数器）。"""
+    if n_raw > n_tracks or n_bound < n_tracks:
+        return "detection_gap"
+    if n_bound == n_tracks:
+        return "identity_underdetermined"
+    # 防御性分支：计数器异常时偏向更保守的告警类。
+    return "detection_gap"
+
+
 class PerceivedWorldModel(WorldModel):
     def __init__(self, env, backend: str = "hsv", classify_shape: bool = False,
                  scene_key: str = "desk", logger=None, model_path=None,
@@ -410,13 +420,19 @@ class PerceivedWorldModel(WorldModel):
         self._last_fallback_count = len(misses)
         self._last_out_of_fov_count = len(skipped_out_of_fov)
         if misses and self.logger and self._should_log_fallback(miss_set):
+            n_raw = len(raw_dets)
+            n_tracker_input = len(tracker_dets)
+            n_tracks = len(tracks)
+            n_bound = len(bound)
             self.logger.log(
                 "perception", "object_unbound", objects=sorted(misses),
+                unbound_kind=classify_unbound_kind(
+                    n_raw=n_raw, n_tracks=n_tracks, n_bound=n_bound),
                 backend=self._source_label(),
                 off_scene_skipped=sorted(skipped_off_scene),
                 out_of_fov_skipped=sorted(skipped_out_of_fov),
-                n_raw=len(raw_dets), n_tracker_input=len(tracker_dets),
-                n_tracks=len(tracks), n_bound=len(bound),
+                n_raw=n_raw, n_tracker_input=n_tracker_input,
+                n_tracks=n_tracks, n_bound=n_bound,
             )
         elif not misses:
             self._last_fallback_set = frozenset()

@@ -60,6 +60,26 @@
 ## 交付段（Cursor 回写）
 
 - 判据实现与实际修改文件（记录点位置）：
+- `src/lingxi/perception/world.py`：
+  - 新增纯计数器判据函数 `classify_unbound_kind(n_raw, n_tracks, n_bound)`，规则为：
+    - `n_raw > n_tracks` **或** `n_bound < n_tracks` => `"detection_gap"`（优先）；
+    - 否则 `n_bound == n_tracks` => `"identity_underdetermined"`；
+    - 防御性兜底仍归 `"detection_gap"`（不引入第三类）。
+  - 记录点位置：`PerceivedWorldModel.positions()` 中原有 `self.logger.log("perception", "object_unbound", ...)` 调用处，仅新增字段 `unbound_kind=classify_unbound_kind(...)`；其余 `kind`、字段、日志条数与触发条件不变。
+- 本卡未改绑定/跟踪/感知/执行算法，无对象名或场景名硬编码分支。
 - 用现有 116 条日志自检的分流结果（identity_underdetermined vs detection_gap 各多少）：
+- 实现前按任务卡判据离线扫描 `artifacts/logs/sessions/*.jsonl` 中历史 `source="perception" & kind="fallback" & backend="YOLO model"` 共 **116** 条（即 ISSUE-01 前的同语义历史记录），分流结果：
+  - `identity_underdetermined`: **84**
+  - `detection_gap`: **32**
+- 计数器完整性：`missing_counters=0`，`bad_json_lines=0`。
 - 测试结果（新增 T1–T5 + 回归）：
+- 新增 `tests/unit/test_unbound_kind.py`，覆盖 T1-T5：
+  - T1 `n_bound == n_tracks` 且有 miss => `unbound_kind="identity_underdetermined"`
+  - T2 `n_bound < n_tracks` => `unbound_kind="detection_gap"`
+  - T3 `n_raw > n_tracks`（且 `n_bound == n_tracks`）=> `unbound_kind="detection_gap"`（优先级验证）
+  - T4 无 miss => 不产出 `object_unbound`
+  - T5 整体真值回退 => `kind="fallback"` + `backend="groundtruth"` 且不带 `unbound_kind`
+- `uv run pytest -q tests/unit/test_unbound_kind.py tests/unit/test_perception_log_semantics.py tests/unit/test_fallback_evidence.py`：`20 passed`
+- `uv run pytest -q`：`373 passed, 58 deselected`（全绿）
 - 遗留/待 Fable5 决策：
+- 无。
