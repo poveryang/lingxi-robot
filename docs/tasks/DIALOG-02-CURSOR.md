@@ -78,5 +78,16 @@ class PoseJournal:
 ## 交付段（Cursor 回写）
 
 - 实现摘要 / 实际涉及文件：
+  - 新增纯数据层 `PoseJournal`：`src/lingxi/scene/pose_journal.py`。
+  - 新增 `PoseRecord`（`initial/current/trajectory`），`trajectory` 使用有界 `deque(maxlen)`，默认 64，防止无界增长。
+  - `update(snapshot)`：从快照读取 `state.position`，首见对象捕获 `initial`，后续仅更新 `current` 并追加轨迹采样。
+  - `original_pose/current_pose/reset`：提供只读查询与 reset 后重捕获 initial 的语义。
+  - `log_to(logger, moved_eps)`：兼容 `obs.JsonlLogger.log(source, kind, **fields)`，仅当位移超过阈值写 `source="pose"`,`kind="moved"`，字段含 `object_id/old_position/new_position/distance`；未移动对象不刷日志。
+  - 新增单测 `tests/unit/test_pose_journal.py` 覆盖 T1-T6（含 trajectory 有界性 T3、moved_eps 行为 T6）。
+  - 本卡未修改技能/规划/执行/UI。
 - 测试结果（新增 + 回归）：
+  - `uv run pytest -q tests/unit/test_pose_journal.py`：6 passed（T1-T6 全过）。
+  - `uv run pytest -q`：**357 passed, 56 deselected**（全绿）。
 - 遗留/待 Fable5 决策：
+  - `log_to` 目前采用“相对上次已记录位姿”判定并增量写日志，能抑制重复刷屏；若后续离线分析更偏好“相对 initial 的累计位移”口径，建议在 DIALOG-03 前统一日志语义。
+  - 本卡只提供数据基础，未接入“返回原处”执行链路（按卡片范围留给 DIALOG-03）。
