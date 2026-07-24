@@ -54,8 +54,32 @@
 ## 交付段（Cursor 回写）
 
 - 三个问题各自的**根因**与修法（C10 请写清为何没走 teach）：
+  - **C07（改主意被吞）**
+    - 根因：澄清态下，LLM 会把完整新指令误标成 `clarify_answer`（且新任务塞在 `tasks` 里）；原逻辑仅把 `TASK` 视作“新指令”，导致 `clarify_answer+tasks` 被当澄清处理并复读旧问题。
+    - 修法（确定性）：
+      1) `waiting_clarification` + 用户文本命中“完整动作句”时，若解析结果是 `clarify_answer` 且带 `tasks`，强制转为 `TASK`，原子替换旧澄清队列；
+      2) 对短回答（如“果冻盒”）新增澄清载荷提炼：`clarify_answer.tasks[0]` 提炼回 `object_query/target_query`；
+      3) 若 `clarify_answer.object_query` 为空（全 None）或缺失，基于用户原文做确定性对象词推断（苹果/香蕉/果冻盒/盘子等），确保 C03/C14 的“澄清→回答”链路稳定。
+  - **“？。” 双标点**
+    - 根因：回复拼接逻辑固定在末尾补句号，问句片段结尾已有 `？` 时被再补 `。`，出现 `？。`。
+    - 修法：新增统一拼接函数 `_compose_reply(parts)`，按句尾标点规则拼接（已有 `。！？!?` 不再追加），从拼接层一次性修复，不写死语句特例。
+  - **C10（“这个盘子很脆弱”未记住）**
+    - 根因：并非被代词逻辑截胡；实际已走 `teach` 分支，但 `teach` 内先用 `resolve_object()`（仅匹配可抓物）解析对象，`plate_01` 不可抓导致解析失败，退化成“你说的是哪个物体”。
+    - 修法：
+      1) `teach` 解析改为“先 `resolve_object(prefer_grasped=True)`，失败再回退 `resolve_reference`（可匹配不可抓对象）”；
+      2) **第 2 轮修正**：删除 teach 分支中 `plate -> "盘子"` 的类别特例，恢复统一使用 `describe(res.matched_id)` 生成称呼（避免实现迁就测试字符串）；仍不产生动作（保持 `chat`）。
 - 实际修改文件：
+  - `src/lingxi/dialogue/manager.py`
+  - `tests/unit/test_dialogue_queue.py`
 - **新报告路径 + 新通过率（用例/轮次）**：
+  - `artifacts/logs/dialogue-eval/report-20260725-025251-live.md`
+  - `artifacts/logs/dialogue-eval/report-20260725-025251-live.json`
+  - 用例通过率：`14/14 = 100%`
+  - 轮次通过率：`27/27 = 100%`
+  - C10 实际回复原文：`记住了，易碎盘是陶瓷材质、易碎。我会轻柔夹取、轻拿轻放，较重的物体不会往它上面放。`
 - 仍失败的项（逐条：用例 id / 第几轮 / 期望 / 实际）：
+  - 无（本轮 live 报告全部通过）。
 - `uv run pytest -q` 结果：
+  - `367 passed, 57 deselected in 85.94s`
 - 遗留/待 Fable5 决策：
+  - 当前 `reason_record` 项已在上一卡固化为显式 `reason`，本轮报告 `reason_record` 汇总为空；若后续新增开放项可继续复用同一评测框架。

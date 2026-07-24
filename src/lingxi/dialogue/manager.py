@@ -330,6 +330,24 @@ class DialogueManager:
                 and query.category is None
                 and query.on_table is None)
 
+    @staticmethod
+    def _infer_object_query_from_text(user_text: str) -> ObjectQuery | None:
+        mapping = (
+            ("果冻盒", "box"),
+            ("苹果", "apple"),
+            ("香蕉", "banana"),
+            ("罐头", "can"),
+            ("盘子", "plate"),
+            ("挂锁", "padlock"),
+            ("泡棉块", "foam_brick"),
+            ("夹钳", "clamp"),
+            ("魔方", "cube"),
+        )
+        for phrase, category in mapping:
+            if phrase in user_text:
+                return ObjectQuery(category=category)
+        return None
+
     def _resolve_pronoun_reference(
         self,
         pronoun: str,
@@ -554,21 +572,72 @@ class DialogueManager:
             i += 1
         return merged
 
+    @staticmethod
+    def _compose_reply(parts: list[str]) -> str:
+        """统一拼接回复，避免出现 '？。' 这类双标点。"""
+        segments = [p.strip() for p in parts if p and p.strip()]
+        if not segments:
+            return "好的。"
+        out = segments[0]
+        for seg in segments[1:]:
+            if out and out[-1] not in "。！？!?":
+                out += "。"
+            out += seg
+        if out and out[-1] not in "。！？!?":
+            out += "。"
+        return out
+
     def _coerce_clarification(self, user_text: str, intent: UserIntent) -> UserIntent:
         """等待澄清时：纠正 LLM 常见误判，避免覆盖队列或漏掉 select_all。"""
         if self.state != DialogueState.WAITING_CLARIFICATION or not self._queue:
             return intent
+        if _looks_like_explicit_task(user_text):
+            if intent.intent == IntentType.TASK and intent.tasks:
+                # 用户给了完整的新动作句：后续 TASK 分支会原子替换旧队列。
+                return intent
+            if intent.intent == IntentType.CLARIFY_ANSWER and intent.tasks:
+                # LLM 偶尔把“算了，改成……”标成 clarify_answer；有完整 tasks 时
+                # 确定性转回 TASK，保证新指令能取代待答澄清。
+                return UserIntent(
+                    intent=IntentType.TASK,
+                    tasks=intent.tasks,
+                    standing_mode=intent.standing_mode,
+                    contains_pronoun=intent.contains_pronoun,
+                    contains_plural_pronoun=intent.contains_plural_pronoun,
+                    reply_text=intent.reply_text,
+                )
         if _looks_like_select_all(user_text) and not intent.select_all:
             # 关键词兜底：置 select_all，但保留 LLM 解析出的追加任务
             extra = [t for t in intent.tasks
                      if not self._duplicates_pending(t)] if intent.tasks else []
             return UserIntent(intent=IntentType.CLARIFY_ANSWER, select_all=True,
                               tasks=extra)
+        if (intent.intent == IntentType.CLARIFY_ANSWER
+                and not intent.select_all
+                and intent.object_query is None
+                and intent.target_query is None
+                and intent.reference_query is None
+                and not intent.tasks):
+            inferred = self._infer_object_query_from_text(user_text)
+            if inferred is not None:
+                return UserIntent(intent=IntentType.CLARIFY_ANSWER, object_query=inferred)
+        if (intent.intent == IntentType.CLARIFY_ANSWER
+                and intent.tasks
+                and intent.object_query is None
+                and intent.target_query is None
+                and intent.reference_query is None):
+            # 模型会把"果冻盒"这类澄清回答塞进 tasks[0]；提炼回澄清载荷。
+            t0 = intent.tasks[0]
+            return UserIntent(
+                intent=IntentType.CLARIFY_ANSWER,
+                object_query=t0.object_query,
+                target_query=t0.target_query,
+                reference_query=t0.reference_query,
+                select_all=intent.select_all,
+                tasks=intent.tasks[1:],
+            )
         # 把"红色方块"这类回答误标成 task 时，当作澄清，保留后续排队任务
         if intent.intent == IntentType.TASK and intent.tasks:
-            if _looks_like_explicit_task(user_text):
-                # 用户给了完整的新动作句：后续 TASK 分支会原子替换旧队列。
-                return intent
             t0 = intent.tasks[0]
             return UserIntent(
                 intent=IntentType.CLARIFY_ANSWER,
@@ -592,6 +661,9 @@ class DialogueManager:
         if intent.object_query is None:
             return DialogueTurn(reply="你说的是哪个物体？", state=self.state)
         res = resolve_object(intent.object_query, snapshot, prefer_grasped=True)
+        if res.status != ResolutionStatus.RESOLVED:
+            # teach 不应只限可抓物：如盘子这类不可抓对象需要回退到全对象解析。
+            res = resolve_reference(intent.object_query, snapshot)
         if res.status != ResolutionStatus.RESOLVED:
             return DialogueTurn(reply="你说的是哪个物体？可以说颜色和形状。",
                                 state=self.state)
@@ -713,11 +785,15 @@ class DialogueManager:
                     for c in p.candidates
                 ]
                 self._queue = expanded + self._queue[1:]
-            elif intent.object_query:
-                merged = p.object_query.model_copy(
-                    update={k: v for k, v in intent.object_query.model_dump().items() if v})
-                p.object_query = merged
-                p.candidates = []
+            else:
+                obj_query = intent.object_query
+                if obj_query is None or self._is_under_specified_object_query(obj_query):
+                    obj_query = self._infer_object_query_from_text(self._turn_user_text)
+                if obj_query:
+                    merged = p.object_query.model_copy(
+                        update={k: v for k, v in obj_query.model_dump().items() if v})
+                    p.object_query = merged
+                    p.candidates = []
         elif p.clarify_kind == "target" and intent.target_query:
             p.target_query = intent.target_query
         elif p.clarify_kind == "reference":
@@ -933,7 +1009,7 @@ class DialogueManager:
         else:
             self.state = (DialogueState.READY_TO_EXECUTE if goals else DialogueState.IDLE)
             self._last_question = ""
-        reply = "。".join(x.rstrip("。") for x in parts) + "。" if parts else "好的。"
+        reply = self._compose_reply(parts)
         return DialogueTurn(reply=reply, state=self.state, goals=goals,
                             references=references, precondition=precondition,
                             ovd_ui=self.ovd_ui_status())

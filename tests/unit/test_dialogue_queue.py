@@ -8,6 +8,7 @@ from lingxi.agent.schemas import (
     ActionType,
     IntentType,
     ObjectQuery,
+    TaughtAttributes,
     TargetQuery,
     TaskSpec,
     UserIntent,
@@ -161,3 +162,112 @@ def test_terse_task_shaped_answer_still_clarifies_object():
     assert dm.handle("拿一个东西", _snapshot()).state == DialogueState.WAITING_CLARIFICATION
     turn = dm.handle("苹果", _snapshot())
     assert turn.goals and turn.goals[0].object_id == "apple_01"
+
+
+def test_clarify_answer_empty_payload_can_infer_object_from_text():
+    ambiguous = UserIntent(
+        intent=IntentType.TASK,
+        tasks=[TaskSpec(action=ActionType.PLACE_IN,
+                        object_query=ObjectQuery(color="red"),
+                        target_query=TargetQuery(position_hint="right"))],
+    )
+    empty_answer = UserIntent(intent=IntentType.CLARIFY_ANSWER)
+    dm = DialogueManager(parser=FakeParser([ambiguous, empty_answer]))
+    first = dm.handle("把红色的东西放进右边的盒子", _snapshot())
+    assert first.state == DialogueState.WAITING_CLARIFICATION
+    second = dm.handle("果冻盒", _snapshot())
+    assert [(g.action, g.object_id, g.target_id) for g in second.goals] == [
+        (ActionType.PLACE_IN, "gelatin_box_01", "right_bin_01")]
+
+
+def test_clarify_answer_empty_object_query_still_infers_from_text():
+    ambiguous = UserIntent(
+        intent=IntentType.TASK,
+        tasks=[TaskSpec(action=ActionType.PLACE_IN,
+                        object_query=ObjectQuery(color="red"),
+                        target_query=TargetQuery(position_hint="right"))],
+    )
+    empty_obj_answer = UserIntent(
+        intent=IntentType.CLARIFY_ANSWER,
+        object_query=ObjectQuery(),
+    )
+    dm = DialogueManager(parser=FakeParser([ambiguous, empty_obj_answer]))
+    assert dm.handle("把红色的东西放进右边盒子", _snapshot()).state == \
+        DialogueState.WAITING_CLARIFICATION
+    second = dm.handle("果冻盒", _snapshot())
+    assert [(g.action, g.object_id, g.target_id) for g in second.goals] == [
+        (ActionType.PLACE_IN, "gelatin_box_01", "right_bin_01")]
+
+
+def test_clarify_answer_task_payload_can_be_lifted_to_object_answer():
+    ambiguous = UserIntent(
+        intent=IntentType.TASK,
+        tasks=[TaskSpec(action=ActionType.PLACE_IN,
+                        object_query=ObjectQuery(color="red"),
+                        target_query=TargetQuery(position_hint="right"))],
+    )
+    answer_in_tasks = UserIntent(
+        intent=IntentType.CLARIFY_ANSWER,
+        tasks=[TaskSpec(action=ActionType.PLACE_IN,
+                        object_query=ObjectQuery(category="box"),
+                        target_query=TargetQuery(position_hint="right"))],
+    )
+    dm = DialogueManager(parser=FakeParser([ambiguous, answer_in_tasks]))
+    assert dm.handle("把红色的东西放进右边盒子", _snapshot()).state == \
+        DialogueState.WAITING_CLARIFICATION
+    second = dm.handle("果冻盒", _snapshot())
+    assert [(g.action, g.object_id, g.target_id) for g in second.goals] == [
+        (ActionType.PLACE_IN, "gelatin_box_01", "right_bin_01")]
+
+
+def test_clarify_answer_with_explicit_task_replaces_stale_queue():
+    """待澄清时，clarify_answer 里带完整新任务也必须取代旧澄清。"""
+    stale = UserIntent(
+        intent=IntentType.TASK,
+        tasks=[TaskSpec(action=ActionType.PLACE_IN,
+                        object_query=ObjectQuery(color="red"))],
+    )
+    fresh_as_clarify = UserIntent(
+        intent=IntentType.CLARIFY_ANSWER,
+        tasks=[TaskSpec(action=ActionType.PLACE_IN,
+                        object_query=ObjectQuery(category="banana"),
+                        target_query=TargetQuery(position_hint="right"))],
+    )
+    dm = DialogueManager(parser=FakeParser([stale, fresh_as_clarify]))
+    first = dm.handle("把红色的东西放进盒子", _snapshot())
+    assert first.state == DialogueState.WAITING_CLARIFICATION
+
+    second = dm.handle("算了，把香蕉放进右边的盒子", _snapshot())
+    assert [(g.action, g.object_id, g.target_id) for g in second.goals] == [
+        (ActionType.PLACE_IN, "banana_01", "right_bin_01")]
+
+
+def test_clarify_question_reply_has_no_double_punctuation():
+    ambiguous = UserIntent(
+        intent=IntentType.TASK,
+        tasks=[TaskSpec(action=ActionType.PLACE_IN,
+                        object_query=ObjectQuery(color="red"),
+                        target_query=TargetQuery(position_hint="left"))],
+    )
+    dm = DialogueManager(parser=FakeParser([ambiguous]))
+    turn = dm.handle("把红色的东西放进左边盒子", _snapshot())
+    assert turn.state == DialogueState.WAITING_CLARIFICATION
+    assert "？。" not in turn.reply
+
+
+def test_teach_plate_fragile_should_ack_plate_and_no_goals():
+    from lingxi.scene.catalog import clear_taught_attributes
+
+    intent = UserIntent(
+        intent=IntentType.TEACH,
+        object_query=ObjectQuery(category="plate"),
+        taught=TaughtAttributes(fragile=True),
+    )
+    clear_taught_attributes()
+    try:
+        dm = DialogueManager(parser=FakeParser([intent]))
+        turn = dm.handle("这个盘子很脆弱", _snapshot())
+        assert "盘" in turn.reply
+        assert turn.goals == []
+    finally:
+        clear_taught_attributes()
