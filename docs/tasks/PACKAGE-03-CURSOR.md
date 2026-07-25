@@ -62,7 +62,49 @@
 ## 交付段（Cursor 回写）
 
 - `app.py` 实际改动位置与范围（行号/函数）：
+  - 仅修改 `src/lingxi/ui/app.py` 的 `LingxiApp._status_from_orch`（`app.py:713` 起）。
+  - 改动内容：按 `self.spec.key` 增加 `package` 分支输出（OK/NG 计数、逐件追溯、2×3 照片画廊）；`desk/conveyor` 走原有对象列表逻辑，保持原行为。
+  - 未修改任何 UI 构建代码（`build_app`）、CSS、Timer、线程调度、渲染链路、场景/模型/相机配置。
+
 - 为什么不影响渲染线程/帧率/queue=False（逐条对照不可回退清单）：
+  1. **不改渲染线程归属**：改动仅在只读函数 `_status_from_orch` 内，继续只读 `orch.snapshot()` 缓存，不触发 `env.step/render/world.snapshot`。
+  2. **不动帧率链路**：未改 `TIMER_INTERVAL_S`、25fps/JPEG 相关常量与会话编码路径。
+  3. **不动 `queue=False`**：未触及任何 `gr.Timer(...).tick(..., queue=False)` 绑定代码。
+  4. **不动 `delete_cache` 补丁和三列布局骨架**：未修改 Gradio patch 逻辑、`build_app` 结构、主网格列定义。
+  5. **1920/1280 无横向溢出**：仅返回右栏 markdown/HTML 文本；画廊固定 `table width:100%` + 两列 `width:50%`，不引入硬 min-width。
+  6. **desk/conveyor 行为不回退**：`desk` 与 `conveyor` 分支保持原对象列表输出路径；新增单测覆盖 desk 关键片段。
+  7. **不放宽 numpy<2 / 不改场景模型相机**：本卡无依赖/环境变更，仅 UI 只读文本拼装与单测新增。
+
 - package 面板输出样例（贴一段实际生成的文本/HTML）：
+  - 运行 `LingxiApp._status_from_orch`（`spec.key='package'`，两条 trace 记录，其中 1 条带有效 `photo_path`）得到：
+  ```text
+  **质检统计**
+  - OK：1
+  - NG：1
+  
+  **逐件追溯（系统分配编号）**
+  - PKG-001：OK
+  - PKG-005：NG
+  
+  **腕拍照片（2列×3行）**
+  <table style="width:100%;table-layout:fixed;border-collapse:separate;border-spacing:6px 4px;">
+  <tr>
+  <td style="width:50%;vertical-align:top;"><div><strong>PKG-001</strong>｜OK<br><img src="/gradio_api/file=/tmp/package_panel_sample.png" alt="PKG-001" style="width:100%;max-height:120px;object-fit:cover;border-radius:6px;"/></div></td>
+  <td style="width:50%;vertical-align:top;"><div style="color:#666;">暂无照片</div></td>
+  </tr>
+  ...
+  </table>
+  ```
+
 - 单测结果 + `uv run pytest -q`：
+  - 新增：`tests/unit/test_package_panel.py`
+    - `test_status_panel_desk_path_keeps_existing_output_semantics`
+    - `test_status_panel_package_includes_counts_trace_id_and_ng`
+    - `test_status_panel_package_without_trace_data_shows_placeholder`
+  - UI 回归子集：`uv run pytest -q tests/unit/test_package_panel.py tests/unit/test_ui_semantics.py tests/unit/test_ui_layout.py tests/unit/test_ui_thread_safety.py`
+    - 结果：`41 passed`
+  - 全量：`uv run pytest -q`
+    - 结果：`388 passed, 58 deselected, 6 warnings`
+
 - 遗留/待 Fable5 决策：
+  - 暂无阻塞项；若后续需要“处理中/待处理”状态展示规则（当前无 trace 时按友好占位）可在后续卡定义口径。

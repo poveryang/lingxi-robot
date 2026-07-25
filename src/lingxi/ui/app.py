@@ -715,21 +715,158 @@ class LingxiApp:
         from lingxi.scene.catalog import (
             UI_STATUS_HIDDEN_IDS,
             display_names_for_ids,
+            is_ng,
             object_display_tags,
         )
+        from lingxi.scene.package_trace import (
+            PACKAGE_TRACE_ID_BY_OBJECT,
+            build_trace_row,
+            summarize_trace_rows,
+        )
         snap = orch.snapshot()
-        # 编号仅按面板可见对象；料盒不进列表；不展示位置/inside/grasped
-        visible = [e for e in snap if e["id"] not in UI_STATUS_HIDDEN_IDS]
-        name_by_oid = display_names_for_ids([e["id"] for e in visible])
-        obj_lines = []
-        for e in visible:
-            tags = object_display_tags(e["id"], e.get("attributes") or {})
-            name = name_by_oid.get(e["id"], e["id"])
-            if tags:
-                obj_lines.append(f"- {name}：{'｜'.join(tags)}")
+        scene_key = getattr(getattr(self, "spec", None), "key", "desk")
+        if scene_key == "package":
+            trace_ids = set(PACKAGE_TRACE_ID_BY_OBJECT)
+            package_rows_by_oid: dict[str, dict] = {}
+            package_bins = {"ok_bin_01", "ng_bin_01"}
+
+            def _as_records(payload):
+                if callable(payload):
+                    try:
+                        payload = payload()
+                    except Exception:  # noqa: BLE001 - 状态栏必须容错
+                        return []
+                if isinstance(payload, list):
+                    return payload
+                return []
+
+            for attr in (
+                "trace_records",
+                "package_trace_records",
+                "trace_rows",
+                "package_trace_rows",
+            ):
+                records = _as_records(getattr(orch, attr, None))
+                if not records:
+                    continue
+                for rec in records:
+                    if not isinstance(rec, dict):
+                        continue
+                    oid = rec.get("object_id")
+                    routed_bin = rec.get("routed_bin")
+                    if oid not in trace_ids or routed_bin not in package_bins:
+                        continue
+                    photo_path = rec.get("photo_path")
+                    if not isinstance(photo_path, str):
+                        photo_path = None
+                    package_rows_by_oid[oid] = build_trace_row(
+                        object_id=oid,
+                        is_ng=is_ng(oid),
+                        routed_bin=routed_bin,
+                        photo_path=photo_path,
+                    )
+                if package_rows_by_oid:
+                    break
+
+            if not package_rows_by_oid:
+                for e in snap:
+                    oid = e.get("id")
+                    if oid not in trace_ids:
+                        continue
+                    state = e.get("state") or {}
+                    routed_bin = state.get("inside")
+                    if routed_bin not in package_bins:
+                        continue
+                    attrs = e.get("attributes") or {}
+                    photo_path = attrs.get("photo_path")
+                    if not isinstance(photo_path, str):
+                        photo_path = state.get("photo_path")
+                    if not isinstance(photo_path, str):
+                        photo_path = None
+                    package_rows_by_oid[oid] = build_trace_row(
+                        object_id=oid,
+                        is_ng=is_ng(oid),
+                        routed_bin=routed_bin,
+                        photo_path=photo_path,
+                    )
+
+            package_rows = sorted(
+                package_rows_by_oid.values(), key=lambda row: row.get("id", "")
+            )
+            summary = summarize_trace_rows(package_rows)
+            row_lines = [
+                f"- {row['id']}：{row['result']}" for row in package_rows
+                if row.get("id") and row.get("result")
+            ]
+            if not row_lines:
+                row_lines = ["- 暂无已处理成品盒（开始分拣后会显示追溯明细）。"]
+
+            photo_cells: list[str] = []
+            for row in package_rows:
+                photo_path = row.get("photo_path")
+                if not isinstance(photo_path, str):
+                    continue
+                photo_file = Path(photo_path).expanduser()
+                if not photo_file.is_file():
+                    continue
+                photo_url = f"/gradio_api/file={photo_file.as_posix()}"
+                photo_cells.append(
+                    (
+                        f"<div><strong>{row['id']}</strong>｜{row['result']}<br>"
+                        f"<img src=\"{photo_url}\" alt=\"{row['id']}\" "
+                        "style=\"width:100%;max-height:120px;object-fit:cover;"
+                        "border-radius:6px;\"/></div>"
+                    )
+                )
+                if len(photo_cells) >= 6:
+                    break
+            while len(photo_cells) < 6:
+                photo_cells.append(
+                    '<div style="color:#666;">暂无照片</div>'
+                )
+
+            if package_rows:
+                gallery_rows = [
+                    "<table style=\"width:100%;table-layout:fixed;border-collapse:separate;"
+                    "border-spacing:6px 4px;\">"
+                ]
+                for idx in range(0, 6, 2):
+                    gallery_rows.append("<tr>")
+                    gallery_rows.append(
+                        f"<td style=\"width:50%;vertical-align:top;\">{photo_cells[idx]}</td>"
+                    )
+                    gallery_rows.append(
+                        f"<td style=\"width:50%;vertical-align:top;\">"
+                        f"{photo_cells[idx + 1]}</td>"
+                    )
+                    gallery_rows.append("</tr>")
+                gallery_rows.append("</table>")
+                gallery = "\n".join(gallery_rows)
             else:
-                obj_lines.append(f"- {name}")
-        body = "\n".join(obj_lines) if obj_lines else "当前没有可显示的场景对象。"
+                gallery = "暂无腕拍照片（处理完成且生成照片后显示）。"
+
+            body = (
+                "**质检统计**\n"
+                f"- OK：{summary['ok_count']}\n"
+                f"- NG：{summary['ng_count']}\n\n"
+                "**逐件追溯（系统分配编号）**\n"
+                f"{chr(10).join(row_lines)}\n\n"
+                "**腕拍照片（2列×3行）**\n"
+                f"{gallery}"
+            )
+        else:
+            # 编号仅按面板可见对象；料盒不进列表；不展示位置/inside/grasped
+            visible = [e for e in snap if e["id"] not in UI_STATUS_HIDDEN_IDS]
+            name_by_oid = display_names_for_ids([e["id"] for e in visible])
+            obj_lines = []
+            for e in visible:
+                tags = object_display_tags(e["id"], e.get("attributes") or {})
+                name = name_by_oid.get(e["id"], e["id"])
+                if tags:
+                    obj_lines.append(f"- {name}：{'｜'.join(tags)}")
+                else:
+                    obj_lines.append(f"- {name}")
+            body = "\n".join(obj_lines) if obj_lines else "当前没有可显示的场景对象。"
         llm = getattr(self, "llm", None)
         llm_line = llm.local_ui_status() if llm is not None else ""
         if llm_line:
