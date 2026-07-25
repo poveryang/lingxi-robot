@@ -1,0 +1,88 @@
+# PILLBOX-01｜药盒质检分拣场景：装配 + 选盒 spike + ng 隐藏标（Cursor 执行卡）
+
+> 归属会话：**「场景/仿真」类 Cursor 会话（首卡）**。需求出处：需求池 **REQ-01**（决策已定）。
+> 这是 REQ-01 的**第一张卡**：只做**场景装配 + 抓取选盒 + ng 隐藏属性**。
+> **不做**处理循环 / 腕拍 / NG 叠标 / UI（那些是 PILLBOX-02）。
+
+## 角色与边界
+
+写代码 + 单测 + 出**仿真证据**，回写「交付段」。**不 commit、不改 `docs/handoff.md` 正文。**
+不放宽 `numpy<2`、不碰 torch 源。**不改动 desk / conveyor 两个既有场景**（新增独立场景，别动冻结资产）。
+守线程铁律：机器人线程独占 `env`。跨任务架构决策记录交回 Fable5。
+
+## 已定（用户 2026-07-24 拍板）
+
+- **不训练**：新场景感知走 `perception="groundtruth"`（真值兜底），**不为本场景采集/训练**。
+- **药盒 = 好夹取的 YCB 盒替身**：由本卡的**抓取 spike** 从候选里选定。
+- **NG = 脚本化隐藏标签**：后台给个别盒子隐藏 `ng=True`（确定性 seed），**只为演示重复动作，不宣称视觉判 NG**。
+  能顺手做个真实视觉记号（贴色块/划线 actor）就试；做不动就退纯隐藏标签（不阻塞本卡）。
+
+## 参照现有模式（照抄结构，勿另造）
+
+- 场景注册：`src/lingxi/scene/registry.py` 的 `SceneSpec` + `SCENES` 字典（字段：`key/env_id/cn_name/
+  description/ui_hint/continuous/narration/perception/env_kwargs`）。
+- 场景装配：`src/lingxi/simulation/desk_scene.py`（`OBJECT_LAYOUT`/`BIN_LAYOUT`、`get_ycb_builder`、
+  `info_pick_v0.json` 取 bbox/scale 定 z、`set_initial_pose`）。盘子资产 = `029_plate`（desk 的 `plate_01` 即用它）。
+- 目录属性：`src/lingxi/scene/catalog.py` 的 `DESK_OBJECTS`（隐藏属性就是 dict 里加个 key，如 `guest`/`defect`/
+  `mass_kg`；`ng` 同理）。中文名进 `CN_NAMES`。
+- 抓取 spike 模板：`scripts/spike_desk_safe_can.py`（desk-safe 罐头选型就是这么做的：多次抓取数 5/5）。
+- 可达性检查模板：`scripts/vis01_spread_reachability.py`。
+
+## 目标：一个能加载、可达、可抓的静态药盒场景
+
+### 1. 新场景（静态，非流水线）
+- 新 `SceneSpec`：`key="pillbox"`，`env_id="PillboxSort-v1"`，`cn_name="药盒质检分拣"`，
+  `continuous=False`，`perception="groundtruth"`，`env_kwargs={"wrist_camera": True}`（PILLBOX-02 腕拍要用）。
+  `description`/`ui_hint` 写清"两个大盘（OK/NG）+ 中间一堆药盒"。
+- 新 `simulation/pillbox_scene.py`：注册 env `PillboxSort-v1`；装配
+  - **两个大盘**（复用 `029_plate`）：一个 **OK 盘**、一个 **NG 盘**，左右或前后分开，互不碰撞、都在可达区。
+  - **中央一簇药盒**：**5 个**（数量可微调，够体现"重复动作"又不过挤）；用选定的 YCB 盒。
+  - 机器人 + 相机沿用 desk 的做法（前相机 + 腕相机），**新构图，别套用 desk 冻结相机**。
+
+### 2. 抓取 spike 选盒（出证据）
+- 候选：`004_sugar_box` / `008_pudding_box` / `009_gelatin_box`（必要时加 `003_cracker_box`）。
+- 对每个候选，在本场景布局下跑**多次抓取→放到盘**（照 `spike_desk_safe_can` 的 5 次口径），记录成功率。
+- **选定成功率最高、尺寸最像药盒的一个**，冻结为本场景药盒资产，把 **5/N 成功数写进交付段**（如实，不美化）。
+- 顺带跑一次**可达性检查**：5 个药盒位 + 两盘的投放点都在 Panda 稳定可达区。
+
+### 3. ng 隐藏属性
+- catalog 给药盒加 `ng`：确定性 seed 选 **1–2 个** 药盒 `ng=True`，其余 `ng=False`。**隐藏**（不进 UI 已知列表、
+  不影响真值感知）。加一个只读查询（如 `is_ng(object_id)`）供 PILLBOX-02 路由用。
+- **视觉记号（可选，尽力而为）**：试给 `ng=True` 的盒贴一个小色块/划线 visual actor（不影响物理/抓取）。
+  做不动就跳过，在交付段说明。
+
+## 测试与证据
+
+**纯单测（必须）**：
+- 场景注册可查（`build_scene("pillbox")` 不报错，返回含两盘 + 5 药盒的世界）。
+- catalog：药盒条目属性正确；`ng=True` 的数量 = 预期（1–2 个），`is_ng()` 只读查询正确。
+- 可达性：投放/药盒位在可达区（照 vis01 的判据写成断言）。
+- `uv run pytest -q` 全绿，不回退既有场景测试。
+
+**仿真证据（写进交付段，供 Fable5 + 用户看）**：
+- 每个候选盒的抓取成功数（5/N）、最终选定哪个及理由。
+- 一张场景预览渲染图路径（两盘 + 一簇药盒的构图），放 `artifacts/models/` 或 `artifacts/images/` 下的
+  本场景子目录（gitignore 内，仅本地证据）。
+
+## 涉及文件（预估）
+
+新增 `src/lingxi/simulation/pillbox_scene.py`；改 `src/lingxi/scene/registry.py`（+SceneSpec）、
+`src/lingxi/scene/catalog.py`（+药盒条目/ng/中文名/`is_ng`）；新增选盒 spike 脚本
+`scripts/spike_pillbox_grasp.py`；新增 `tests/unit/test_pillbox_scene.py`。**不改 desk/conveyor。**
+
+## 验收标准
+
+1. `build_scene("pillbox")` 可加载：两盘（OK/NG）+ 5 药盒，全部可达。
+2. 选盒 spike 出证据，选定盒的抓取成功率写进交付段（如实）。
+3. `ng` 隐藏属性正确（1–2 个），`is_ng()` 可查；视觉记号做了或明确说明未做。
+4. 纯单测全绿；未触碰既有两场景。
+5. 交付段附场景预览图路径 + 各候选抓取成功数。
+
+## 交付段（Cursor 回写）
+
+- 选盒 spike 结果（各候选 5/N + 选定 + 理由）：
+- 场景装配摘要（两盘/5盒位置、相机构图）+ 预览图路径：
+- `ng` 实现（几个、seed、is_ng、视觉记号做没做）：
+- 实际修改/新增文件：
+- 纯单测结果 + `uv run pytest -q`：
+- 遗留/待 Fable5 决策：
