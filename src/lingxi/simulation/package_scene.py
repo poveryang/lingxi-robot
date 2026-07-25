@@ -1,4 +1,7 @@
-"""PillboxSort-v1：药盒质检分拣静态场景（两盒 + 六盒）。"""
+"""PackageQC-v1：成品包装质检静态场景（两料盒 + 六件成品包装）。
+
+内部标识沿用 package_* 命名（显示口径为「成品包装质检」，见 registry/catalog）。
+"""
 
 from __future__ import annotations
 
@@ -24,15 +27,15 @@ from lingxi.video import RENDER_SIZE
 OK_BIN_ID = "ok_bin_01"
 NG_BIN_ID = "ng_bin_01"
 INSPECT_PLATFORM_ID = "inspect_platform_01"
-PILLBOX_IDS = tuple(f"pillbox_{i:02d}" for i in range(1, 7))
+PACKAGE_IDS = tuple(f"package_{i:02d}" for i in range(1, 7))
 
-PILLBOX_CANDIDATES = (
+PACKAGE_CANDIDATES = (
     "004_sugar_box",
     "008_pudding_box",
     "009_gelatin_box",
     "003_cracker_box",
 )
-DEFAULT_PILLBOX_YCB_ID = "008_pudding_box"
+DEFAULT_PACKAGE_YCB_ID = "008_pudding_box"
 
 # 新构图（不同于 desk 冻结视角）
 FRONT_CAMERA_EYE = (0.62, -0.05, 0.70)
@@ -58,14 +61,14 @@ BIN_INNER_EXTENTS = {
     OK_BIN_ID: (0.115, 0.115, 0.095, 0.095),
     NG_BIN_ID: (0.115, 0.115, 0.095, 0.095),
 }
-PILLBOX_LAYOUT = {
+PACKAGE_LAYOUT = {
     # 6 盒平行整齐摆放：一条近基座直线，减小抓取前干扰并提高“当前目标唯一性”。
-    "pillbox_01": (-0.18, -0.20),
-    "pillbox_02": (-0.18, -0.12),
-    "pillbox_03": (-0.18, -0.04),
-    "pillbox_04": (-0.18, 0.04),
-    "pillbox_05": (-0.18, 0.12),
-    "pillbox_06": (-0.18, 0.20),
+    "package_01": (-0.18, -0.20),
+    "package_02": (-0.18, -0.12),
+    "package_03": (-0.18, -0.04),
+    "package_04": (-0.18, 0.04),
+    "package_05": (-0.18, 0.12),
+    "package_06": (-0.18, 0.20),
 }
 # 盒内可放置点（用于 reachability 断言）
 BIN_DROP_POINTS = {
@@ -90,8 +93,8 @@ def ycb_z_from_info(ycb_db: dict, ycb_id: str, z_offset: float = 0.002) -> float
     return float(-entry["bbox"]["min"][2] * scale + z_offset)
 
 
-@register_env("PillboxSort-v1", max_episode_steps=1_000_000)
-class PillboxSortEnv(BaseEnv):
+@register_env("PackageQC-v1", max_episode_steps=1_000_000)
+class PackageQCEnv(BaseEnv):
     SUPPORTED_ROBOTS = ["panda"]
     SUPPORTED_REWARD_MODES = ("none", "sparse")
     agent: Panda
@@ -104,18 +107,18 @@ class PillboxSortEnv(BaseEnv):
         front_width: int = FRONT_CAMERA_SIZE[0],
         front_height: int = FRONT_CAMERA_SIZE[1],
         review_camera: bool = False,
-        pillbox_ycb_id: str = DEFAULT_PILLBOX_YCB_ID,
+        package_ycb_id: str = DEFAULT_PACKAGE_YCB_ID,
         **kwargs,
     ):
-        if pillbox_ycb_id not in PILLBOX_CANDIDATES:
+        if package_ycb_id not in PACKAGE_CANDIDATES:
             raise ValueError(
-                f"pillbox_ycb_id={pillbox_ycb_id} 不在候选列表 {PILLBOX_CANDIDATES}"
+                f"package_ycb_id={package_ycb_id} 不在候选列表 {PACKAGE_CANDIDATES}"
             )
         self.wrist_camera = wrist_camera
         self.front_width = int(front_width)
         self.front_height = int(front_height)
         self.review_camera = bool(review_camera)
-        self.pillbox_ycb_id = pillbox_ycb_id
+        self.package_ycb_id = package_ycb_id
         super().__init__(*args, robot_uids=robot_uids, **kwargs)
 
     @property
@@ -222,11 +225,11 @@ class PillboxSortEnv(BaseEnv):
             INSPECT_PLATFORM_XY,
         )
 
-        for oid in PILLBOX_IDS:
-            builder = get_ycb_builder(self.scene, id=self.pillbox_ycb_id)
-            z0 = ycb_z_from_info(self._ycb_db, self.pillbox_ycb_id)
+        for oid in PACKAGE_IDS:
+            builder = get_ycb_builder(self.scene, id=self.package_ycb_id)
+            z0 = ycb_z_from_info(self._ycb_db, self.package_ycb_id)
             self._ycb_z[oid] = z0
-            builder.set_initial_pose(sapien.Pose(p=[*PILLBOX_LAYOUT[oid], z0]))
+            builder.set_initial_pose(sapien.Pose(p=[*PACKAGE_LAYOUT[oid], z0]))
             self.objects[oid] = builder.build(name=oid)
 
     def _build_inspect_platform(self, name: str, xy: tuple[float, float]):
@@ -246,7 +249,7 @@ class PillboxSortEnv(BaseEnv):
             layout = {
                 **BIN_LAYOUT,
                 INSPECT_PLATFORM_ID: INSPECT_PLATFORM_XY,
-                **PILLBOX_LAYOUT,
+                **PACKAGE_LAYOUT,
             }
             for oid, (x, y) in layout.items():
                 xyz = torch.zeros((b, 3))

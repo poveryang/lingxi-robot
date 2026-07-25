@@ -1,4 +1,4 @@
-"""PILLBOX 腕拍图像工具：NG 叠标、存图、照片墙。"""
+"""PACKAGE 腕拍图像工具：NG 叠标、存图、照片墙。"""
 
 from __future__ import annotations
 
@@ -83,7 +83,7 @@ def overlay_roi_box(
     return out
 
 
-def save_pillbox_photo(
+def save_package_photo(
     image_rgb: np.ndarray,
     run_dir: Path | str,
     object_id: str,

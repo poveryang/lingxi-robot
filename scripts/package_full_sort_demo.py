@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""PILLBOX-02B 全流程演示：平台中转腕拍 + NG 叠标 + 路由落盒。"""
+"""PACKAGE-02B 全流程演示：平台中转腕拍 + NG 叠标 + 路由落盒。"""
 
 from __future__ import annotations
 
@@ -14,16 +14,16 @@ import sapien
 os.environ.setdefault("LINGXI_PERCEPTION", "groundtruth")
 
 from lingxi.perception.enrollment import _hand_to_tcp, _ik_to_lookat, capture_hand_rgb
-from lingxi.perception.pillbox_photo import (
+from lingxi.perception.package_photo import (
     build_photo_wall,
     default_roi_rect,
-    save_pillbox_photo,
+    save_package_photo,
 )
-from lingxi.scene.catalog import PILLBOX_IDS, is_ng
-from lingxi.scene.pillbox_trace import build_trace_row, summarize_trace_rows, trace_id_for_object
+from lingxi.scene.catalog import PACKAGE_IDS, is_ng
+from lingxi.scene.package_trace import build_trace_row, summarize_trace_rows, trace_id_for_object
 from lingxi.scene.registry import build_scene
-from lingxi.simulation.pillbox_scene import (
-    DEFAULT_PILLBOX_YCB_ID,
+from lingxi.simulation.package_scene import (
+    DEFAULT_PACKAGE_YCB_ID,
     INSPECT_PLATFORM_COLOR_RGBA,
     INSPECT_PLATFORM_HALF_SIZE,
     INSPECT_PLATFORM_ID,
@@ -35,9 +35,9 @@ from lingxi.simulation.pillbox_scene import (
 from lingxi.skills.core import CARRY_Z, pick, place_in
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT_VIDEO_DIR = ROOT / "artifacts/videos/pillbox"
-OUT_LOG_DIR = ROOT / "artifacts/logs/pillbox"
-OUT_IMAGE_DIR = ROOT / "artifacts/images/pillbox"
+OUT_VIDEO_DIR = ROOT / "artifacts/videos/package"
+OUT_LOG_DIR = ROOT / "artifacts/logs/package"
+OUT_IMAGE_DIR = ROOT / "artifacts/images/package"
 
 INSPECT_XY = INSPECT_PLATFORM_XY
 INSPECT_RELEASE_Z = INSPECT_PLATFORM_TOP_Z + 0.072
@@ -126,19 +126,19 @@ def main() -> int:
     photo_dir.mkdir(parents=True, exist_ok=True)
 
     _, env, session = build_scene(
-        "pillbox",
+        "package",
         seed=42,
-        pillbox_ycb_id=DEFAULT_PILLBOX_YCB_ID,
+        package_ycb_id=DEFAULT_PACKAGE_YCB_ID,
     )
     session.capture_every = 1
     # 使用固定交付帧率采样，录制缓冲由 session 有界 ring-buffer 保障。
     session._recording_interval_s = 1 / 25
 
     report = {
-        "task": "PILLBOX-02B",
+        "task": "PACKAGE-02B",
         "stamp": stamp,
-        "scene": "pillbox",
-        "pillbox_ycb_id": DEFAULT_PILLBOX_YCB_ID,
+        "scene": "package",
+        "package_ycb_id": DEFAULT_PACKAGE_YCB_ID,
         "action": "pick_to_inspect_capture_mark_pick_back_place_in",
         "routing_rule": {"ng_true_to": NG_BIN_ID, "ng_false_to": OK_BIN_ID},
         "inspect_xy": [INSPECT_XY[0], INSPECT_XY[1]],
@@ -173,7 +173,7 @@ def main() -> int:
         session.start_recording(external=False)
         session.settle(10)
 
-        for oid in PILLBOX_IDS:
+        for oid in PACKAGE_IDS:
             released_before = False
             if session.world.grasped_id() is not None:
                 session.open_gripper()
@@ -232,7 +232,7 @@ def main() -> int:
                 if roi_xyxy is None:
                     roi_xyxy = default_roi_rect(image_rgb.shape)
                     report["roi_xyxy"] = [int(v) for v in roi_xyxy]
-                path = save_pillbox_photo(
+                path = save_package_photo(
                     image_rgb,
                     photo_dir,
                     oid,

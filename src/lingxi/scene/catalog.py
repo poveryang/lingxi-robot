@@ -57,16 +57,16 @@ CONVEYOR_OBJECTS = {
                         affordances=["container"], position_hint="right"),
 }
 
-PILLBOX_IDS = tuple(f"pillbox_{i:02d}" for i in range(1, 7))
-PILLBOX_NG_SEED = 20260725
-PILLBOX_NG_COUNT = 1
+PACKAGE_IDS = tuple(f"package_{i:02d}" for i in range(1, 7))
+PACKAGE_NG_SEED = 20260725
+PACKAGE_NG_COUNT = 1
 # NG 盒限定在第 3–5 位（不放第一个也不放最后一个，顺序不至于太可预测）。
-_PILLBOX_NG_POOL = PILLBOX_IDS[2:5]  # pillbox_03 / 04 / 05
-_PILLBOX_NG_IDS = frozenset(
-    random.Random(PILLBOX_NG_SEED).sample(list(_PILLBOX_NG_POOL), k=PILLBOX_NG_COUNT)
+_PACKAGE_NG_POOL = PACKAGE_IDS[2:5]  # package_03 / 04 / 05
+_PACKAGE_NG_IDS = frozenset(
+    random.Random(PACKAGE_NG_SEED).sample(list(_PACKAGE_NG_POOL), k=PACKAGE_NG_COUNT)
 )
 
-PILLBOX_OBJECTS = {
+PACKAGE_OBJECTS = {
     **{
         oid: dict(
             category="box",
@@ -74,9 +74,9 @@ PILLBOX_OBJECTS = {
             shape="box",
             affordances=["pickable", "stackable"],
             weight="light",
-            ng=oid in _PILLBOX_NG_IDS,
+            ng=oid in _PACKAGE_NG_IDS,
         )
-        for oid in PILLBOX_IDS
+        for oid in PACKAGE_IDS
     },
     "ok_bin_01": dict(
         category="bin",
@@ -103,7 +103,7 @@ PILLBOX_OBJECTS = {
     ),
 }
 
-OBJECT_META = {**DESK_OBJECTS, **CONVEYOR_OBJECTS, **PILLBOX_OBJECTS}
+OBJECT_META = {**DESK_OBJECTS, **CONVEYOR_OBJECTS, **PACKAGE_OBJECTS}
 
 CN_NAMES = {
     "gelatin_box_01": "果冻盒", "banana_01": "香蕉", "apple_01": "苹果",
@@ -114,7 +114,7 @@ CN_NAMES = {
     "part_foam_brick_01": "泡棉块1号", "part_foam_brick_02": "泡棉块2号",
     "part_foam_brick_03": "泡棉块3号",
     "defect_bin_01": "左边的废料盒", "good_bin_01": "右边的成品盒",
-    **{f"pillbox_{i:02d}": f"药盒{i}" for i in range(1, 7)},
+    **{f"package_{i:02d}": f"成品盒{i}" for i in range(1, 7)},
     "ok_bin_01": "OK盒",
     "ng_bin_01": "NG盒",
     "inspect_platform_01": "检视平台",
@@ -138,7 +138,7 @@ UI_BASE_CN = {
     **{f"part_clamp_{i:02d}": "夹钳" for i in range(1, 6)},
     **{f"part_foam_brick_{i:02d}": "泡棉块" for i in range(1, 4)},
     "defect_bin_01": "左侧盒", "good_bin_01": "右侧盒",
-    **{f"pillbox_{i:02d}": "药盒" for i in range(1, 7)},
+    **{f"package_{i:02d}": "成品盒" for i in range(1, 7)},
     "ok_bin_01": "OK盒",
     "ng_bin_01": "NG盒",
     "inspect_platform_01": "检视平台",
@@ -156,7 +156,7 @@ UI_BASE_EN = {
     **{f"part_clamp_{i:02d}": "clamp" for i in range(1, 6)},
     **{f"part_foam_brick_{i:02d}": "foam-brick" for i in range(1, 4)},
     "defect_bin_01": "left-bin", "good_bin_01": "right-bin",
-    **{f"pillbox_{i:02d}": "pillbox" for i in range(1, 7)},
+    **{f"package_{i:02d}": "package" for i in range(1, 7)},
     "ok_bin_01": "ok-bin",
     "ng_bin_01": "ng-bin",
     "inspect_platform_01": "inspect-platform",

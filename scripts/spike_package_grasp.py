@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""PILLBOX-01 抓取选盒 spike：候选盒 5 次抓取→放盒统计。"""
+"""PACKAGE-01 抓取选盒 spike：候选盒 5 次抓取→放盒统计。"""
 
 from __future__ import annotations
 
@@ -18,19 +18,19 @@ os.environ.setdefault("LINGXI_PERCEPTION", "groundtruth")
 from mani_skill import ASSET_DIR
 
 from lingxi.scene.registry import build_scene
-from lingxi.simulation.pillbox_scene import (
+from lingxi.simulation.package_scene import (
     BIN_LAYOUT,
-    DEFAULT_PILLBOX_YCB_ID,
+    DEFAULT_PACKAGE_YCB_ID,
     NG_BIN_ID,
     OK_BIN_ID,
-    PILLBOX_IDS,
-    PILLBOX_LAYOUT,
+    PACKAGE_IDS,
+    PACKAGE_LAYOUT,
 )
 from lingxi.skills.core import pick, place_in
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT_LOG_DIR = ROOT / "artifacts/logs/pillbox"
-OUT_IMG_DIR = ROOT / "artifacts/images/pillbox"
+OUT_LOG_DIR = ROOT / "artifacts/logs/package"
+OUT_IMG_DIR = ROOT / "artifacts/images/package"
 N_TRIALS = 5
 TRIAL_SEED = 42
 
@@ -43,7 +43,7 @@ CANDIDATES = [
 # 尺寸越接近该目标越像药盒（用于同成功数时的次序）
 TARGET_FOOTPRINT_M = 0.085
 TARGET_HEIGHT_M = 0.035
-PILLBOX_LIKE_HEIGHT_CAP_M = 0.090
+PACKAGE_LIKE_HEIGHT_CAP_M = 0.090
 
 
 def _log(fp, msg: str):
@@ -70,10 +70,10 @@ def _ycb_size(ycb_id: str) -> dict:
     }
 
 
-def _pillbox_like_score(size: dict) -> float:
+def _package_like_score(size: dict) -> float:
     h = size["height_m"]
     long_edge = size["footprint_long_m"]
-    if h > PILLBOX_LIKE_HEIGHT_CAP_M:
+    if h > PACKAGE_LIKE_HEIGHT_CAP_M:
         return -1.0
     return 1.0 - (
         abs(long_edge - TARGET_FOOTPRINT_M) + abs(h - TARGET_HEIGHT_M)
@@ -92,7 +92,7 @@ def _run_candidate(ycb_id: str, label: str, fp) -> dict:
         "ycb_id": ycb_id,
         "label": label,
         "size": size,
-        "pillbox_like_score": _pillbox_like_score(size),
+        "package_like_score": _package_like_score(size),
         "n_trials": N_TRIALS,
         "trials": [],
         "n_ok": 0,
@@ -101,12 +101,12 @@ def _run_candidate(ycb_id: str, label: str, fp) -> dict:
     _log(
         fp,
         f"=== candidate={label} ycb={ycb_id} size={size['xyz_m']} "
-        f"pillbox_like={rep['pillbox_like_score']:.4f} ===",
+        f"package_like={rep['package_like_score']:.4f} ===",
     )
     _, env, session = build_scene(
-        "pillbox",
+        "package",
         seed=TRIAL_SEED,
-        pillbox_ycb_id=ycb_id,
+        package_ycb_id=ycb_id,
         review_camera=False,
     )
     session.capture_every = 10**9
@@ -115,7 +115,7 @@ def _run_candidate(ycb_id: str, label: str, fp) -> dict:
             env.reset(seed=TRIAL_SEED + i)
             session.open_gripper()
             session.settle(12)
-            source_id = PILLBOX_IDS[(i - 1) % len(PILLBOX_IDS)]
+            source_id = PACKAGE_IDS[(i - 1) % len(PACKAGE_IDS)]
             row = {
                 "trial": i,
                 "source_id": source_id,
@@ -181,7 +181,7 @@ def _select_candidate(results: dict[str, dict]) -> tuple[str, dict]:
         results.items(),
         key=lambda kv: (
             kv[1].get("n_ok", 0),
-            kv[1].get("pillbox_like_score", -1.0),
+            kv[1].get("package_like_score", -1.0),
             kv[1].get("n_pick_ok", 0),
         ),
         reverse=True,
@@ -191,9 +191,9 @@ def _select_candidate(results: dict[str, dict]) -> tuple[str, dict]:
 
 def _render_selected_preview(ycb_id: str, out_path: Path):
     _, env, session = build_scene(
-        "pillbox",
+        "package",
         seed=TRIAL_SEED,
-        pillbox_ycb_id=ycb_id,
+        package_ycb_id=ycb_id,
         review_camera=True,
     )
     session.capture_every = 10**9
@@ -208,24 +208,24 @@ def main():
     OUT_LOG_DIR.mkdir(parents=True, exist_ok=True)
     OUT_IMG_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_path = OUT_LOG_DIR / f"pillbox_spike_{stamp}.log"
-    json_path = OUT_LOG_DIR / f"pillbox_spike_{stamp}.json"
-    latest_path = OUT_LOG_DIR / "pillbox_spike_latest.json"
-    preview_path = OUT_IMG_DIR / f"pillbox_scene_preview_{stamp}.png"
+    log_path = OUT_LOG_DIR / f"package_spike_{stamp}.log"
+    json_path = OUT_LOG_DIR / f"package_spike_{stamp}.json"
+    latest_path = OUT_LOG_DIR / "package_spike_latest.json"
+    preview_path = OUT_IMG_DIR / f"package_scene_preview_{stamp}.png"
 
     out: dict = {
-        "task": "PILLBOX-01",
+        "task": "PACKAGE-01",
         "stamp": stamp,
         "policy": {
             "n_trials": N_TRIALS,
             "action": "pick_then_place_in_ok_bin",
             "scene_layout": {
                 "bins": BIN_LAYOUT,
-                "pillboxes": PILLBOX_LAYOUT,
+                "packagees": PACKAGE_LAYOUT,
                 "ok_bin": OK_BIN_ID,
                 "ng_bin": NG_BIN_ID,
             },
-            "default_scene_ycb": DEFAULT_PILLBOX_YCB_ID,
+            "default_scene_ycb": DEFAULT_PACKAGE_YCB_ID,
         },
         "candidates": {},
         "selected": None,
@@ -233,7 +233,7 @@ def main():
     }
 
     with open(log_path, "w", encoding="utf-8") as fp:
-        _log(fp, "pillbox spike start")
+        _log(fp, "package spike start")
         for ycb_id, label in CANDIDATES:
             rep = _run_candidate(ycb_id, label, fp)
             out["candidates"][label] = rep
@@ -248,7 +248,7 @@ def main():
             "ycb_id": selected_rep["ycb_id"],
             "pick_success": f"{selected_rep['n_pick_ok']}/{N_TRIALS}",
             "pick_place_success": f"{selected_rep['n_ok']}/{N_TRIALS}",
-            "pillbox_like_score": selected_rep["pillbox_like_score"],
+            "package_like_score": selected_rep["package_like_score"],
             "reason": (
                 "按 pick+place 成功数优先；同分按药盒形态分与 pick 成功数排序"
             ),

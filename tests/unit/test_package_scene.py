@@ -1,14 +1,14 @@
-"""PILLBOX-01：药盒场景注册、隐藏 ng 属性与可达性断言。"""
+"""PACKAGE-01：成品包装质检场景注册、隐藏 ng 属性与可达性断言。"""
 
 from __future__ import annotations
 
 import numpy as np
 import sapien
 
-from lingxi.scene.catalog import OBJECT_META, PILLBOX_IDS, PILLBOX_NG_COUNT, is_ng
+from lingxi.scene.catalog import OBJECT_META, PACKAGE_IDS, PACKAGE_NG_COUNT, is_ng
 from lingxi.scene.registry import SCENES, build_scene
 from lingxi.scene.world_model import CONTAINER_IDS
-from lingxi.simulation.pillbox_scene import (
+from lingxi.simulation.package_scene import (
     BIN_DROP_POINTS,
     BIN_INNER_EXTENTS,
     INSPECT_PLATFORM_HALF_SIZE,
@@ -17,7 +17,7 @@ from lingxi.simulation.pillbox_scene import (
     INSPECT_PLATFORM_XY,
     NG_BIN_ID,
     OK_BIN_ID,
-    PILLBOX_LAYOUT,
+    PACKAGE_LAYOUT,
 )
 from lingxi.skills.core import CARRY_Z, RELEASE_Z, _compute_grasp_pose
 
@@ -31,37 +31,37 @@ def _ik_ok(session, pose: sapien.Pose) -> bool:
 
 
 def test_scene_registry_and_build_scene():
-    spec = SCENES["pillbox"]
-    assert spec.env_id == "PillboxSort-v1"
+    spec = SCENES["package"]
+    assert spec.env_id == "PackageQC-v1"
     assert spec.continuous is False
     assert spec.perception == "groundtruth"
     assert spec.env_kwargs["wrist_camera"] is True
 
-    built_spec, env, session = build_scene("pillbox", seed=42)
+    built_spec, env, session = build_scene("package", seed=42)
     try:
-        assert built_spec.key == "pillbox"
+        assert built_spec.key == "package"
         assert set(env.unwrapped.objects) == {
             OK_BIN_ID,
             NG_BIN_ID,
             INSPECT_PLATFORM_ID,
-            *PILLBOX_IDS,
+            *PACKAGE_IDS,
         }
         snapshot = session.world.snapshot()
         ids = {row["id"] for row in snapshot}
-        assert ids == {OK_BIN_ID, NG_BIN_ID, INSPECT_PLATFORM_ID, *PILLBOX_IDS}
+        assert ids == {OK_BIN_ID, NG_BIN_ID, INSPECT_PLATFORM_ID, *PACKAGE_IDS}
         assert OK_BIN_ID in CONTAINER_IDS
         assert NG_BIN_ID in CONTAINER_IDS
         ok_ext = BIN_INNER_EXTENTS[OK_BIN_ID]
         ng_ext = BIN_INNER_EXTENTS[NG_BIN_ID]
-        # 两盒保持等大，且满足 2x2 药盒放置余量目标（长边>=0.22m，短边>=0.18m）
+        # 两盒保持等大，且满足 2x2 成品盒放置余量目标（长边>=0.22m，短边>=0.18m）
         assert ok_ext == ng_ext
         inner_x = ok_ext[0] + ok_ext[1]
         inner_y = ok_ext[2] + ok_ext[3]
         assert max(inner_x, inner_y) >= 0.22
         assert min(inner_x, inner_y) >= 0.18
         # 6 盒应保持平行整齐布局：同一 x，y 递增。
-        ys = [float(PILLBOX_LAYOUT[oid][1]) for oid in PILLBOX_IDS]
-        xs = [float(PILLBOX_LAYOUT[oid][0]) for oid in PILLBOX_IDS]
+        ys = [float(PACKAGE_LAYOUT[oid][1]) for oid in PACKAGE_IDS]
+        xs = [float(PACKAGE_LAYOUT[oid][0]) for oid in PACKAGE_IDS]
         assert max(xs) - min(xs) <= 1e-9
         assert ys == sorted(ys)
     finally:
@@ -69,10 +69,10 @@ def test_scene_registry_and_build_scene():
 
 
 def test_catalog_ng_property_and_query():
-    ng_ids = [oid for oid in PILLBOX_IDS if is_ng(oid)]
-    assert len(ng_ids) == PILLBOX_NG_COUNT
+    ng_ids = [oid for oid in PACKAGE_IDS if is_ng(oid)]
+    assert len(ng_ids) == PACKAGE_NG_COUNT
     assert len(ng_ids) == 1
-    for oid in PILLBOX_IDS:
+    for oid in PACKAGE_IDS:
         assert OBJECT_META[oid]["category"] == "box"
         assert "pickable" in OBJECT_META[oid]["affordances"]
         assert OBJECT_META[oid]["ng"] is is_ng(oid)
@@ -85,23 +85,23 @@ def test_catalog_ng_property_and_query():
 
 
 def test_ng_hidden_from_snapshot_attributes():
-    _, env, session = build_scene("pillbox", seed=42)
+    _, env, session = build_scene("package", seed=42)
     try:
         snapshot = session.world.snapshot()
         rows = {row["id"]: row for row in snapshot}
-        for oid in PILLBOX_IDS:
+        for oid in PACKAGE_IDS:
             assert "ng" not in rows[oid]["attributes"]
     finally:
         env.close()
 
 
-def test_pillbox_and_bin_drop_points_reachable():
-    _, env, session = build_scene("pillbox", seed=42)
+def test_package_and_bin_drop_points_reachable():
+    _, env, session = build_scene("package", seed=42)
     try:
         base = env.unwrapped
         tcp_q = base.agent.tcp.pose.sp.q
 
-        for oid in PILLBOX_IDS:
+        for oid in PACKAGE_IDS:
             grasp = _compute_grasp_pose(session, base.objects[oid])
             reach = sapien.Pose(
                 [float(grasp.p[0]), float(grasp.p[1]), float(grasp.p[2] + 0.08)],
@@ -125,7 +125,7 @@ def test_pillbox_and_bin_drop_points_reachable():
 
         # 保底几何约束：各点到机械臂基座半径在 pick 预检阈值内
         base_xy = np.asarray(base.agent.robot.pose.sp.p[:2], dtype=float)
-        for oid in PILLBOX_IDS:
+        for oid in PACKAGE_IDS:
             xy = np.asarray(base.objects[oid].pose.sp.p[:2], dtype=float)
             assert np.linalg.norm(xy - base_xy) <= 0.82
         assert INSPECT_PLATFORM_HALF_SIZE[0] >= 0.06

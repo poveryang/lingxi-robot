@@ -1,24 +1,23 @@
 #!/usr/bin/env python
-"""PILLBOX-01 动图证据：真实执行一次 pick -> place_in(ok_bin_01)。"""
+"""PACKAGE-01 动图证据：真实执行一次 pick -> place_in(ok_bin_01)。"""
 
 from __future__ import annotations
 
 import json
 import os
-import sys
 from datetime import datetime
 from pathlib import Path
 
 os.environ.setdefault("LINGXI_PERCEPTION", "groundtruth")
 
 from lingxi.scene.registry import build_scene
-from lingxi.simulation.pillbox_scene import DEFAULT_PILLBOX_YCB_ID, OK_BIN_ID
+from lingxi.simulation.package_scene import DEFAULT_PACKAGE_YCB_ID, OK_BIN_ID
 from lingxi.skills.core import pick, place_in
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT_VIDEO_DIR = ROOT / "artifacts/videos/pillbox"
-OUT_LOG_DIR = ROOT / "artifacts/logs/pillbox"
-SOURCE_ID = "pillbox_01"
+OUT_VIDEO_DIR = ROOT / "artifacts/videos/package"
+OUT_LOG_DIR = ROOT / "artifacts/logs/package"
+SOURCE_ID = "package_01"
 
 
 def main() -> int:
@@ -30,18 +29,18 @@ def main() -> int:
     latest_path = OUT_LOG_DIR / "pick_place_demo_latest.json"
 
     _, env, session = build_scene(
-        "pillbox",
+        "package",
         seed=42,
-        pillbox_ycb_id=DEFAULT_PILLBOX_YCB_ID,
+        package_ycb_id=DEFAULT_PACKAGE_YCB_ID,
     )
     session.capture_every = 1
     session._recording_interval_s = 1 / 25  # 真实壁钟节奏，不做加速伪造
 
     report: dict = {
-        "task": "PILLBOX-01",
+        "task": "PACKAGE-01",
         "stamp": stamp,
-        "scene": "pillbox",
-        "pillbox_ycb_id": DEFAULT_PILLBOX_YCB_ID,
+        "scene": "package",
+        "package_ycb_id": DEFAULT_PACKAGE_YCB_ID,
         "source_id": SOURCE_ID,
         "target_id": OK_BIN_ID,
         "action": "pick_then_place_in_ok_bin",

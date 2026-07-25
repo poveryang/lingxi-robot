@@ -1,19 +1,19 @@
-"""PILLBOX 追溯号分配与运行记录结构。"""
+"""PACKAGE 追溯号分配与运行记录结构。"""
 
 from __future__ import annotations
 
-from lingxi.scene.catalog import PILLBOX_IDS
+from lingxi.scene.catalog import PACKAGE_IDS
 
-PILLBOX_TRACE_ID_BY_OBJECT = {
-    oid: f"PB-{idx:03d}" for idx, oid in enumerate(PILLBOX_IDS, start=1)
+PACKAGE_TRACE_ID_BY_OBJECT = {
+    oid: f"PKG-{idx:03d}" for idx, oid in enumerate(PACKAGE_IDS, start=1)
 }
 
 
 def trace_id_for_object(object_id: str) -> str:
-    """返回药盒对象的系统分配追溯号（非 OCR/读码）。"""
-    if object_id not in PILLBOX_TRACE_ID_BY_OBJECT:
-        raise KeyError(f"未知 pillbox 对象: {object_id}")
-    return PILLBOX_TRACE_ID_BY_OBJECT[object_id]
+    """返回成品包装的系统分配追溯号（系统分配，非 OCR/读码）。"""
+    if object_id not in PACKAGE_TRACE_ID_BY_OBJECT:
+        raise KeyError(f"未知 package 对象: {object_id}")
+    return PACKAGE_TRACE_ID_BY_OBJECT[object_id]
 
 
 def build_trace_row(
@@ -23,7 +23,7 @@ def build_trace_row(
     routed_bin: str,
     photo_path: str | None,
 ) -> dict:
-    """构造 PILLBOX-03 面板可消费的单盒结构化记录。"""
+    """构造 PACKAGE-03 面板可消费的单盒结构化记录。"""
     return {
         "id": trace_id_for_object(object_id),
         "object_id": object_id,
