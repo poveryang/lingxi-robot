@@ -60,8 +60,10 @@ CONVEYOR_OBJECTS = {
 PILLBOX_IDS = tuple(f"pillbox_{i:02d}" for i in range(1, 7))
 PILLBOX_NG_SEED = 20260725
 PILLBOX_NG_COUNT = 1
+# NG 盒限定在第 3–5 位（不放第一个也不放最后一个，顺序不至于太可预测）。
+_PILLBOX_NG_POOL = PILLBOX_IDS[2:5]  # pillbox_03 / 04 / 05
 _PILLBOX_NG_IDS = frozenset(
-    random.Random(PILLBOX_NG_SEED).sample(list(PILLBOX_IDS), k=PILLBOX_NG_COUNT)
+    random.Random(PILLBOX_NG_SEED).sample(list(_PILLBOX_NG_POOL), k=PILLBOX_NG_COUNT)
 )
 
 PILLBOX_OBJECTS = {
