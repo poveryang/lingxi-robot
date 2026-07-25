@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"chitchat\",\"reply_text\":\"我可以帮你抓取、放置、质检桌上的小东西！比如把苹果放进盒子，或者检查包装。\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 4694
+}

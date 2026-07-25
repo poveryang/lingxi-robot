@@ -32,7 +32,7 @@ SYSTEM_PROMPT = """你是桌面机器人"灵犀"的意图解析器。机器人�
 只能对桌面工作区内的小型可抓取物体执行：pick（抓取）、place_in（放入容器）、\
 place_on（叠放到另一个物体上，参照物填 reference_query）、\
 place_next_to（放到某物体旁边，参照物填 reference_query）、\
-place_on_table（拿出来放回桌面）。
+place_on_table（拿出来放回桌面）、inspect（腕拍留档，不搬运不放盒）。
 
 你的唯一职责是把用户的话解析为 JSON（符合下方 Schema），不要执行任何选择：
 - 用户描述物体/容器时，输出查询条件（color/shape/category/position_hint/on_table），由程序去匹配；
@@ -50,6 +50,9 @@ place_on_table（拿出来放回桌面）。
 - place_in/place_on/place_next_to/place_on_table 已包含抓取过程，不要拆成 pick+place 两个任务；\
 pick 只用于"拿起来/举着"这类只抓不放的指令；\
 "把X（从盒子里）拿出来放到桌上/放回桌面"→ action=place_on_table（object_query 可用 on_table=false）；
+- inspect 语义是"拍照质检留档"：只做 action=inspect，不自动追加 place/pick-into-bin；
+  "逐个质检/一个个质检/挨个检查"→ action=inspect + all_matching=true；
+  "质检这个包装/检查这个盒子"→ action=inspect + object_query；
 - 持续性任务（流水线场景说"把…都放进…"，或用户说"一直/持续/每当来一个就…"）\
 → standing=true（常驻规则，之后新出现的匹配物体也自动处理）；\
 流水线场景中按类别描述一类零件的放置指令（如"挂锁放到废料盒"、"夹钳放到成品盒"），\
@@ -119,6 +122,12 @@ FEWSHOT = [
     ("把香蕉放到苹果旁边",
      '{"intent":"task","tasks":[{"action":"place_next_to","object_query":{"category":"banana"},'
      '"reference_query":{"category":"apple"}}],"reply_text":""}'),
+    ("逐个质检这些包装",
+     '{"intent":"task","tasks":[{"action":"inspect","object_query":{"category":"box"},'
+     '"all_matching":true}],"reply_text":""}'),
+    ("质检这个包装",
+     '{"intent":"task","tasks":[{"action":"inspect","object_query":{"category":"box"}}],'
+     '"reply_text":""}'),
     ("苹果",
      '{"intent":"clarify_answer","object_query":{"category":"apple"},'
      '"reply_text":""}'),

@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"chitchat\",\"reply_text\":\"我刚才放了果冻盒和苹果，一共两样东西。\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 5005
+}

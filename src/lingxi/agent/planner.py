@@ -64,6 +64,9 @@ def make_plan(goal: TaskGoal, snapshot: list[dict]) -> Plan:
         steps.append(PlanStep("pick", {"object_id": goal.object_id,
                                        "gentle": gentle}))
         explanation = f"我将抓取{describe(goal.object_id)}{soft_note}"
+    elif goal.action.value == "inspect":
+        steps.append(PlanStep("inspect", {"object_id": goal.object_id}))
+        explanation = f"我将对{describe(goal.object_id)}进行腕拍质检留档"
     elif goal.action.value == "place_on_table":
         if obj["state"].get("inside") is None and not obj["state"].get("grasped"):
             raise PlanAlreadySatisfied(f"{describe(goal.object_id)} 已经在桌面上了")

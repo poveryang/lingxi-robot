@@ -1,0 +1,5 @@
+{
+ "content": "{\n  \"intent\": \"teach\",\n  \"object_query\": {\n    \"category\": \"plate\",\n    \"shape\": \"plate\"\n  },\n  \"taught\": {\n    \"fragile\": true\n  },\n  \"contains_pronoun\": true\n}",
+ "model": "deepseek-v4-flash",
+ "usage": 4778
+}

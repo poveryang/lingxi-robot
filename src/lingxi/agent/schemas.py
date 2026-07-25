@@ -28,6 +28,7 @@ class ActionType(str, Enum):
     PLACE_ON = "place_on"              # 抓起并叠放到另一个物体上
     PLACE_NEXT_TO = "place_next_to"    # 抓起并放到某物体旁边
     PLACE_ON_TABLE = "place_on_table"  # 抓起并放回桌面（"从盒子里拿出来放桌上"）
+    INSPECT = "inspect"                # 腕拍留档（拍照+NG叠标+追溯记录）
 
 
 class ObjectQuery(BaseModel):
@@ -92,10 +93,6 @@ class StandingRule(BaseModel):
     description: str = ""            # 播报用（"红色零件 → 废料盒"）
     # 拾取区矩形（键：x_min/x_max/y_min/y_max，均可省略）；None = 不限区域
     zone: Optional[dict] = None
-    # PACKAGE-04：运行时工序模式（默认 None 走普通常驻匹配）。
-    mode: Optional[str] = None
-    # mode 对应的结构化参数（如 package_qc 的 staging/inspect/route）。
-    process: Optional[dict] = None
 
 
 class UserIntent(BaseModel):

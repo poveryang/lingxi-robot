@@ -28,6 +28,11 @@ class TestMakePlan:
         plan = make_plan(TaskGoal(ActionType.PICK, "banana_01"), _snapshot())
         assert [s.skill for s in plan.steps] == ["pick"]
 
+    def test_inspect_only_without_place(self):
+        plan = make_plan(TaskGoal(ActionType.INSPECT, "banana_01"), _snapshot())
+        assert [s.skill for s in plan.steps] == ["inspect"]
+        assert all("place" not in s.skill for s in plan.steps)
+
     def test_unknown_object_rejected(self):
         with pytest.raises(PlanError):
             make_plan(TaskGoal(ActionType.PLACE_IN, "green_ball_01", "left_bin_01"), _snapshot())

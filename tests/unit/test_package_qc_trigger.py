@@ -1,18 +1,30 @@
-"""PACKAGE-04：可组合工序口述触发的确定性解析。"""
+"""PACKAGE-05：inspect 一等动作与旁路清理回归。"""
 
 from __future__ import annotations
 
+import inspect as pyinspect
+
 import numpy as np
 
+import lingxi.dialogue.manager as manager_mod
+import lingxi.execution.orchestrator as orchestrator_mod
+from lingxi.agent.planner import make_plan
+from lingxi.agent.schemas import ActionType, IntentType, ObjectQuery, TaskSpec, UserIntent
 from lingxi.dialogue.manager import DialogueManager
+from lingxi.scene.catalog import PACKAGE_IDS
 from lingxi.scene.registry import SCENES
 from lingxi.scene.world_model import build_snapshot
 from lingxi.simulation.package_scene import BIN_LAYOUT, INSPECT_PLATFORM_XY, PACKAGE_LAYOUT
 
 
-class FailParser:
-    def parse(self, *args, **kwargs):  # noqa: D401
-        raise AssertionError("该路径应走确定性工序解析，不应调用 LLM parser")
+class FakeParser:
+    def __init__(self, intents: list[UserIntent]):
+        self._intents = list(intents)
+
+    def parse(self, *args, **kwargs):
+        if not self._intents:
+            raise AssertionError("FakeParser intents exhausted")
+        return self._intents.pop(0)
 
 
 def _package_snapshot():
@@ -22,54 +34,41 @@ def _package_snapshot():
     return build_snapshot(positions)
 
 
-def test_same_process_phrasings_parse_to_equivalent_structure():
+def test_taskspec_inspect_plan_contains_no_place_steps():
     snap = _package_snapshot()
-    phrases = [
-        "把包装盒放到中间平台，逐个质检，NG 放 NG 盒",
-        "把这些包装一个个放到检视平台检查，次品放灰色盒",
-        "挨个拍照记录，放到中转平台，不良放右边那个盒",
-    ]
-    specs = []
-    for text in phrases:
-        dm = DialogueManager(parser=FailParser(), scene=SCENES["package"])
-        turn = dm.handle(text, snap)
-        assert turn.standing_rules
-        rule = turn.standing_rules[0]
-        assert rule.mode == "package_qc"
-        specs.append(rule.process)
-    assert specs[0] == specs[1] == specs[2]
-    assert specs[0] == {
-        "staging": "inspect_platform_01",
-        "each": True,
-        "inspect": "photo",
-        "route": {"ng": "ng_bin_01", "default": "ok_bin_01"},
-    }
+    goal = make_plan(
+        manager_mod.TaskGoal(ActionType.INSPECT, "package_01"),
+        snap,
+    )
+    assert [step.skill for step in goal.steps] == ["inspect"]
+    assert all("place" not in step.skill for step in goal.steps)
 
 
-def test_phrase_each_qc_parses_without_staging():
-    dm = DialogueManager(parser=FailParser(), scene=SCENES["package"])
+def test_phrase_each_qc_uses_all_matching_and_never_routes():
+    intent = UserIntent(
+        intent=IntentType.TASK,
+        tasks=[
+            TaskSpec(
+                action=ActionType.INSPECT,
+                object_query=ObjectQuery(category="box"),
+                all_matching=True,
+            )
+        ],
+    )
+    dm = DialogueManager(parser=FakeParser([intent]), scene=SCENES["package"])
     turn = dm.handle("逐个质检", _package_snapshot())
-    rule = turn.standing_rules[0]
-    assert rule.process["staging"] is None
-    assert rule.process["inspect"] == "photo"
-    assert rule.process["each"] is True
+    assert len(turn.goals) == len(PACKAGE_IDS)
+    for goal in turn.goals:
+        assert goal.action == ActionType.INSPECT
+        assert goal.target_id is None
+        plan = make_plan(goal, _package_snapshot())
+        assert [step.skill for step in plan.steps] == ["inspect"]
+        assert all("place" not in step.skill for step in plan.steps)
 
 
-def test_ng_route_can_switch_to_other_container():
-    dm = DialogueManager(parser=FailParser(), scene=SCENES["package"])
-    turn = dm.handle("逐个质检，NG 放左边那个盒", _package_snapshot())
-    assert turn.standing_rules[0].process["route"]["ng"] == "ok_bin_01"
-
-
-def test_unsupported_ng_target_clarifies_instead_of_silent_default():
-    dm = DialogueManager(parser=FailParser(), scene=SCENES["package"])
-    turn = dm.handle("逐个质检，NG 放桌子上", _package_snapshot())
-    assert not turn.standing_rules
-    assert "目标" in turn.reply
-
-
-def test_non_package_scene_rejects_deterministically():
-    dm = DialogueManager(parser=FailParser(), scene=SCENES["desk"])
-    turn = dm.handle("逐个质检", _package_snapshot())
-    assert not turn.standing_rules
-    assert "当前不是成品包装质检场景" in turn.reply
+def test_package_qc_side_route_removed_from_schema_manager_orchestrator():
+    assert "process" not in TaskSpec.model_fields
+    assert not hasattr(manager_mod.DialogueManager, "_handle_package_process_intent")
+    assert not any(name.startswith("_PACKAGE_QC_") for name in dir(manager_mod))
+    src = pyinspect.getsource(orchestrator_mod.Orchestrator.start_standing)
+    assert "package_qc" not in src

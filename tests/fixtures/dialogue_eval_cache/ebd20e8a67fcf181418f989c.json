@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"unsupported\",\"reply_text\":\"我只能操作桌面上的小型物体，比如苹果、香蕉等。请换一个我能抓取的物体。\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 4704
+}

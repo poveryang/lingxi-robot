@@ -1,0 +1,5 @@
+{
+ "content": "{\n  \"intent\": \"task\",\n  \"tasks\": [\n    {\n      \"action\": \"place_on_table\",\n      \"object_query\": {},\n      \"contains_pronoun\": true\n    }\n  ],\n  \"reply_text\": \"\"\n}",
+ "model": "deepseek-v4-flash",
+ "usage": 5075
+}

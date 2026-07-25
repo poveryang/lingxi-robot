@@ -73,8 +73,31 @@ PACKAGE-04 给质检造了**一套专用旁路**：`TaskSpec.process` 定制字�
 ## 交付段（Cursor 回写）
 
 - `inspect` 技能的注册/派发点（与 pick/place 同一处的证据）：
+  - `src/lingxi/agent/schemas.py`：`ActionType` 新增 `INSPECT="inspect"`。
+  - `src/lingxi/agent/planner.py`：`make_plan()` 新增 `inspect` 分支，产出 `steps=["inspect"]`（不自动拼接任何 place/pick-into-bin）。
+  - `src/lingxi/skills/core.py`：新增 `inspect(...)` 技能，内部复用 `package_photo`（`capture_hand_rgb` + `save_package_photo`）与 `package_trace`（`build_trace_row`）。
+  - `src/lingxi/skills/core.py` `SKILL_REGISTRY`：`inspect` 与 `pick/place_in/place_on/...` 在同一注册表派发；`src/lingxi/execution/orchestrator.py` 仍统一通过 `SKILL_REGISTRY[step.skill]["fn"]` 执行（无专用分支）。
 - 删除清单（逐项确认旁路已删净）：
+  - `schemas.py`：移除 `StandingRule.mode/process`（PACKAGE-04 专用旁路字段）；`TaskSpec` 本身无 `process` 字段。
+  - `dialogue/manager.py`：已删除 `_handle_package_process_intent`、`_looks_like_package_qc_phrase`、`_PACKAGE_QC_*` 四张关键词表及相关路由解析函数。
+  - `execution/orchestrator.py`：已删除 `_start_package_qc` / `_run_package_qc` 与 `mode=="package_qc"` 分派入口。
+  - `execution/package_runtime.py`：删除整套 `run_package_qc_cycle/normalize_process` 编排；仅保留单件 `inspect_one_package()` 封装。
+  - `scripts/package_full_sort_demo.py`：改为 `pick/place_on/inspect/place_in` 的原语组合薄壳，不再调用专用流程模式。
 - "逐个质检" 的实际分解结果（贴计划结构，证明不含 place）：
+  - 单测使用 `TaskSpec(action=inspect, all_matching=true)` 驱动 `DialogueManager` 展开后，6 个 `goal.action` 全为 `inspect`，`goal.target_id` 全为 `None`。
+  - 对每个 goal 调 `make_plan()`，步骤结构恒为：
+    - `["inspect"]`
+  - 断言通过：计划中不含任何 `place_*` 步骤（覆盖用户反馈的“逐个质检却被放盒”问题）。
 - 组合工序怎么表达的；哪部分需要用户分两句说：
+  - 已支持（靠既有多任务机制）：`放到中间平台`（`place_on`） + `逐个质检`（`inspect+all_matching`）可以按多任务顺序组合。
+  - 需要分两句（当前不新造专用语法）：**条件路由**“NG→某盒，其余→另一盒”难以在一个通用 `TaskSpec` 里表达条件分支，建议交互拆句：
+    1) 先说“逐个质检”；2) 再说“把 NG 的放到 NG 盒”（或由后续卡定义条件执行机制）。
 - 单测结果 + `uv run pytest -q`：
+  - 新增/改写：
+    - `tests/unit/test_package_qc_trigger.py`：覆盖 `inspect` 单步计划、`逐个质检(all_matching)` 不放盒、旁路删净断言。
+    - `tests/unit/test_package_runtime_records.py`：覆盖单件 inspect 记录实时递增 `1→2→3`、有界 `deque(maxlen=64)`。
+    - `tests/unit/test_planner.py`：新增 `inspect` 计划仅一条 `inspect` 步骤断言。
+  - 全量结果：`uv run pytest -q` → `395 passed, 58 deselected`。
+  - 说明：因修改了解析提示词，先按仓库规范刷新了 `tests/fixtures/dialogue_eval_cache`（live 回灌 1 次），随后全量回归全绿。
 - 遗留/待 Fable5 决策：
+  - “条件路由（按 NG/OK 分流）”建议是否升级为通用条件任务 DSL（避免再次回到专用模式）；当前按本卡要求不新增语法，先采用分句交互。

@@ -60,6 +60,7 @@ class ExecEvent:
 
 STEP_NARRATION = {
     "pick": "正在抓取{obj}…",
+    "inspect": "正在对{obj}进行腕拍质检…",
     "place_in": "正在把{obj}放入{tgt}…",
     "place_on": "正在把{obj}放到{tgt}上面…",
     "place_next_to": "正在把{obj}放到{tgt}旁边…",
@@ -461,74 +462,9 @@ class Orchestrator:
             self.trace_records = rows
             self.package_trace_rows = rows
 
-    def _in_package_scene(self) -> bool:
-        objects = getattr(getattr(self.session, "base_env", None), "objects", {}) or {}
-        return all(oid in objects for oid in ("package_01", "ok_bin_01", "ng_bin_01"))
-
-    def _start_package_qc(self, process: Optional[dict]) -> bool:
-        with self._lock:
-            if self.state != RobotState.IDLE or self._monitor_alive:
-                return False
-            if not self._in_package_scene():
-                return False
-            self._reset_package_trace_locked()
-            self.state = RobotState.EXECUTING
-        self.control.reset()
-        self._patch_target = None
-        self._thread = threading.Thread(
-            target=self._run_package_qc, args=(process,), daemon=True
-        )
-        self._thread.start()
-        return True
-
-    def _run_package_qc(self, process: Optional[dict]):
-        from lingxi.execution.package_runtime import run_package_qc_cycle
-
-        self._owner_tid = threading.get_ident()
-        repo_root = Path(__file__).resolve().parents[3]
-        stamp = __import__("time").strftime("%Y%m%d_%H%M%S")
-        photo_dir = (
-            repo_root / "artifacts" / "images" / "package" / f"runtime_{stamp}" / "wrist_photos"
-        )
-        photo_dir.mkdir(parents=True, exist_ok=True)
-        self._emit("plan_started", "开始执行成品包装质检流程。")
-        try:
-            result = run_package_qc_cycle(
-                self.session,
-                photo_dir=photo_dir,
-                process=process,
-                trace_append=self._append_package_trace_record,
-                stop_check=self.control.checkpoint,
-            )
-            if result.get("cancelled"):
-                self._emit("plan_cancelled", "质检流程已停止。")
-            else:
-                summary = result.get("trace_summary", {})
-                self._emit(
-                    "plan_done",
-                    f"质检完成：OK {summary.get('ok_count', 0)}，NG {summary.get('ng_count', 0)}。",
-                )
-        except SkillCancelled:
-            self._emit("plan_cancelled", "质检流程已停止。")
-        except Exception as e:  # noqa: BLE001
-            self._emit("plan_failed", f"质检流程异常中断：{e}")
-            self._log({"type": "package_qc_crash", "error": repr(e)})
-        finally:
-            try:
-                if self.session.world.grasped_id() is not None:
-                    self.session.open_gripper()
-                    self.session.settle(8)
-            except Exception:  # noqa: BLE001
-                pass
-            self.control.reset()
-            with self._lock:
-                self.state = RobotState.IDLE
-
     def start_standing(self, rule: StandingRule) -> bool:
         """新增一条常驻规则。监控线程在跑（常开或已有规则）→ 热追加/替换
         （查询条件相同时替换，如"红色改放另一个盒子"）；否则启动监控线程。"""
-        if getattr(rule, "mode", None) == "package_qc":
-            return self._start_package_qc(getattr(rule, "process", None))
         with self._lock:
             if self._monitor_alive:
                 self._standing_rules = (
@@ -957,6 +893,8 @@ class Orchestrator:
             kwargs = dict(step.args)
             if step.skill == "pick":
                 kwargs["max_retries"] = 0  # 重试叙事由编排器负责
+            if step.skill == "inspect":
+                kwargs.setdefault("trace_append", self._append_package_trace_record)
             result = SKILL_REGISTRY[step.skill]["fn"](self.session, **kwargs)
             result_record = {"type": "skill_result", **result.to_dict()}
             if step.skill == "pick" and hasattr(plan, "_standing_gen"):
@@ -1099,6 +1037,8 @@ class Orchestrator:
             return f"{obj}已经叠放到{tgt}上面，任务完成。"
         if action == "place_next_to":
             return f"{obj}已经放到{tgt}旁边，任务完成。"
+        if action == "inspect":
+            return f"{obj}已完成腕拍质检留档。"
         if plan.goal.target_id:
             return f"{obj}已经放入{tgt}，任务完成。"
         return f"我已经拿起了{obj}。"

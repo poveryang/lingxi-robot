@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import functools
+from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -17,7 +19,11 @@ from mani_skill.examples.motionplanning.base_motionplanner.utils import (
     get_actor_obb,
 )
 
+from lingxi.perception.enrollment import _hand_to_tcp, _ik_to_lookat, capture_hand_rgb
+from lingxi.perception.package_photo import default_roi_rect, save_package_photo
 from lingxi.scene.catalog import cn_name as _cn
+from lingxi.scene.catalog import is_ng
+from lingxi.scene.package_trace import build_trace_row
 from lingxi.scene.world_model import CONTAINER_IDS, PICKABLE_IDS
 from lingxi.skills.base import SkillCancelled, SkillErrorCode, SkillResult
 
@@ -28,6 +34,9 @@ GENTLE_RELEASE_Z = 0.075   # 轻放释放高度（易破/重物：贴近壁沿�
 GENTLE_SLOW = 3            # 轻柔轨迹：每轨迹点保持仿真步数（慢接近/慢移动）
 GENTLE_SETTLE = 30         # 轻放后稳定步数
 FINGER_LENGTH = 0.025
+INSPECT_EYE_Z_OFFSET = 0.16
+INSPECT_TARGET_Z_OFFSET = 0.02
+INSPECT_MIN_EYE_Z = 0.14
 
 
 def _guard(fn):
@@ -444,6 +453,87 @@ def place_on_table(session, object_id: str, gentle: bool = False) -> SkillResult
                        message=f"已将 {_cn(object_id)} 放回桌面")
 
 
+def _default_inspect_photo_dir(session) -> Path:
+    run_dir = getattr(session, "_inspect_photo_dir", None)
+    if run_dir is not None:
+        return Path(run_dir)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    root = Path(__file__).resolve().parents[3]
+    path = root / "artifacts" / "images" / "package" / f"inspect_{stamp}" / "wrist_photos"
+    path.mkdir(parents=True, exist_ok=True)
+    setattr(session, "_inspect_photo_dir", str(path))
+    return path
+
+
+@_guard
+def inspect(
+    session,
+    object_id: str,
+    *,
+    photo_dir: str | Path | None = None,
+    routed_bin: str = "inspect_only",
+    trace_append=None,
+) -> SkillResult:
+    """腕拍留档：仅拍照+叠标+追溯记录，不做搬运/路由。"""
+    if object_id not in session.base_env.objects:
+        return _fail("inspect", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
+                     f"场景中不存在对象 {_cn(object_id)}")
+    if object_id not in PICKABLE_IDS:
+        return _fail("inspect", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
+                     f"{_cn(object_id)} 不支持质检拍照")
+    base = session.env.unwrapped
+    if "hand_camera" not in base.scene.sensors:
+        return _fail("inspect", "pre_check", SkillErrorCode.PRECONDITION_FAILED,
+                     "场景未挂载 hand_camera，无法执行质检拍照")
+
+    pos = np.asarray(session.world.positions()[object_id], dtype=float)
+    t_hand_tcp = _hand_to_tcp(base)
+    eye = np.array(
+        [pos[0], pos[1], max(float(pos[2]) + INSPECT_EYE_Z_OFFSET, INSPECT_MIN_EYE_Z)],
+        dtype=np.float64,
+    )
+    tgt = np.array([pos[0], pos[1], float(pos[2]) + INSPECT_TARGET_Z_OFFSET], dtype=np.float64)
+    if not _ik_to_lookat(session, eye, tgt, t_hand_tcp):
+        return _fail("inspect", "move_hand_camera", SkillErrorCode.PLAN_FAILED,
+                     f"无法规划到 {_cn(object_id)} 的腕拍位姿")
+
+    session.settle(4)
+    session.capture_frame()
+    image_rgb = capture_hand_rgb(session.env, "hand_camera")
+    if image_rgb is None:
+        return _fail("inspect", "capture", SkillErrorCode.VERIFY_FAILED,
+                     "capture_hand_rgb 返回 None")
+
+    out_dir = _default_inspect_photo_dir(session) if photo_dir is None else Path(photo_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ng_flag = bool(is_ng(object_id))
+    roi_xyxy = default_roi_rect(image_rgb.shape)
+    saved = save_package_photo(
+        image_rgb,
+        out_dir,
+        object_id,
+        is_ng=ng_flag,
+        roi_xyxy=roi_xyxy,
+    )
+    trace_row = build_trace_row(
+        object_id=object_id,
+        is_ng=ng_flag,
+        routed_bin=routed_bin,
+        photo_path=str(saved),
+    )
+    if callable(trace_append):
+        trace_append(dict(trace_row))
+    result = SkillResult(
+        skill="inspect",
+        success=True,
+        phase="done",
+        message=f"已完成 {_cn(object_id)} 的腕拍质检留档",
+    )
+    result.trace_row = dict(trace_row)
+    result.photo_path = str(saved)
+    return result
+
+
 # 技能注册表：阶段 C 由此生成 LLM 的工具 Schema
 SKILL_REGISTRY = {
     "pick": {
@@ -470,6 +560,11 @@ SKILL_REGISTRY = {
         "fn": place_next_to,
         "description": "把当前夹持的物体放到参照物体旁边的空位",
         "params": {"object_id": "当前夹持的对象 ID", "target_id": "参照对象 ID"},
+    },
+    "inspect": {
+        "fn": inspect,
+        "description": "对目标物体执行腕拍留档（拍照+追溯）",
+        "params": {"object_id": "要质检留档的对象 ID"},
     },
     "verify": {
         "fn": verify,
