@@ -38,15 +38,18 @@ class ObjectQuery(BaseModel):
         "box", "banana", "apple", "rubiks", "cup", "ball",
         "padlock", "foam_brick", "wrench",
         "cube", "cylinder", "can", "plate", "marker", "clamp",
+        "platform",
     ]] = None
     # 真实物品优先用类别描述
     category: Optional[Literal[
         "box", "banana", "apple", "cube", "cup", "ball", "can", "plate",
-        "padlock", "foam_brick", "clamp", "part",
+        "padlock", "foam_brick", "clamp", "part", "platform",
     ]] = None
     object_id: Optional[str] = None
     # 状态条件："桌上剩下的/最后一个"→ on_table=true；"盒子里的"→ on_table=false
     on_table: Optional[bool] = None
+    # 质检分流："NG/不合格"→ true；"OK/合格"→ false（程序按 catalog.is_ng 匹配）
+    is_ng: Optional[bool] = None
 
 
 class TargetQuery(BaseModel):

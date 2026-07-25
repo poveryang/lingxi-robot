@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"task\",\"tasks\":[{\"action\":\"place_on\",\"object_query\":{\"category\":\"can\"},\"reference_query\":{\"category\":\"plate\"}}],\"reply_text\":\"\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 5043
+}

@@ -34,3 +34,84 @@ def test_left_box_answer_moves_object_query_to_target_query():
         raw, "左边那个", "你希望我放进哪个盒子？"))
     assert data["target_query"] == {"position_hint": "left"}
     assert "object_query" not in data
+
+
+def test_center_platform_reference_normalized_and_box_place_gets_all_matching():
+    raw = json.dumps({
+        "intent": "task",
+        "tasks": [{
+            "action": "place_on",
+            "object_query": {"category": "box"},
+            "reference_query": {"position_hint": "center"},
+            "all_matching": False,
+        }, {
+            "action": "inspect",
+            "object_query": {"category": "box"},
+            "all_matching": False,
+        }],
+    })
+    data = json.loads(normalize_intent_json(raw, "把包装盒放到中间平台,逐个质检"))
+    place, inspect = data["tasks"]
+    assert place["reference_query"] == {"category": "platform"}
+    assert place["all_matching"] is True
+    assert inspect["all_matching"] is True
+    parsed = UserIntent.model_validate(data)
+    assert parsed.tasks[0].reference_query.category == "platform"
+    assert parsed.tasks[0].all_matching is True
+    assert parsed.tasks[1].all_matching is True
+
+
+def test_inspect_platform_01_category_coerced_to_platform():
+    raw = json.dumps({
+        "intent": "task",
+        "tasks": [{
+            "action": "place_on",
+            "object_query": {"category": "box"},
+            "reference_query": {"category": "inspect_platform_01"},
+            "all_matching": True,
+        }],
+    })
+    data = json.loads(normalize_intent_json(raw, "放到中间平台,逐个质检"))
+    assert data["tasks"][0]["reference_query"]["category"] == "platform"
+    parsed = UserIntent.model_validate(data)
+    assert parsed.tasks[0].reference_query.category == "platform"
+
+
+def test_route_phrase_injects_ok_ng_place_in_after_inspect():
+    raw = json.dumps({
+        "intent": "task",
+        "tasks": [{
+            "action": "inspect",
+            "object_query": {"category": "box"},
+            "all_matching": True,
+        }],
+    })
+    data = json.loads(normalize_intent_json(
+        raw, "逐个质检，OK 放左边，否则放右边"))
+    actions = [t["action"] for t in data["tasks"]]
+    assert actions.count("inspect") >= 1
+    assert actions.count("place_in") == 2
+    routes = [t for t in data["tasks"] if t["action"] == "place_in"]
+    assert {t["object_query"]["is_ng"] for t in routes} == {False, True}
+    parsed = UserIntent.model_validate(data)
+    assert any(t.object_query.is_ng is False for t in parsed.tasks
+               if t.action == ActionType.PLACE_IN)
+    assert any(t.object_query.is_ng is True for t in parsed.tasks
+               if t.action == ActionType.PLACE_IN)
+
+
+def test_platform_qc_phrase_injects_place_on_when_model_omits_it():
+    raw = json.dumps({
+        "intent": "task",
+        "tasks": [{
+            "action": "inspect",
+            "object_query": {"category": "box"},
+            "all_matching": True,
+        }],
+    })
+    data = json.loads(normalize_intent_json(
+        raw, "把成品逐个放到中间平台进行质检，合格的放左边，否则放右边"))
+    assert data["tasks"][0]["action"] == "place_on"
+    assert data["tasks"][0]["reference_query"]["category"] == "platform"
+    assert any(t["action"] == "inspect" for t in data["tasks"])
+    assert sum(1 for t in data["tasks"] if t["action"] == "place_in") == 2

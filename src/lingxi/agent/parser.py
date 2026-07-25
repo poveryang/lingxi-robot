@@ -50,9 +50,21 @@ place_on_table（拿出来放回桌面）、inspect（腕拍留档，不搬运�
 - place_in/place_on/place_next_to/place_on_table 已包含抓取过程，不要拆成 pick+place 两个任务；\
 pick 只用于"拿起来/举着"这类只抓不放的指令；\
 "把X（从盒子里）拿出来放到桌上/放回桌面"→ action=place_on_table（object_query 可用 on_table=false）；
-- inspect 语义是"拍照质检留档"：只做 action=inspect，不自动追加 place/pick-into-bin；
-  "逐个质检/一个个质检/挨个检查"→ action=inspect + all_matching=true；
+- inspect 语义是"拍照质检留档"：只做 action=inspect；未说放置就不要追加 place；
+  "逐个质检/一个个质检/挨个检查/逐个质检这些包装"→ action=inspect + all_matching=true
+  （可带 object_query.category=box）；单独说"逐个质检"同样 all_matching=true；
   "质检这个包装/检查这个盒子"→ action=inspect + object_query；
+- "把包装盒/成品盒放到中间平台/检视平台/平台"（复数或未指明某一个）→ place_on +
+  all_matching=true + reference_query.category=platform（不要写 object_id）；
+  复合句若含「逐个/一个个/挨个」+ 平台 + 质检 → 仍输出
+  [place_on(all)+platform, inspect(all)]（可再加分盒 place_in）；
+  **程序会按件交错展开**（一件：上平台→质检→分盒），不要理解成先全部堆上平台；
+- 用户明确要求质检后分盒（"OK放左边/NG放右边/合格进OK盒/不合格进NG盒"等）→
+  在 inspect 之后追加两条 place_in（仍是原语组合，不是新模式）：
+  place_in(object_query={{category:box,is_ng:false}}, target left/OK) all_matching +
+  place_in(object_query={{category:box,is_ng:true}}, target right/NG) all_matching；
+  完整示例："放到平台逐个质检，OK放左边否则右边"→
+  [place_on+platform, inspect, place_in OK, place_in NG]（均 all_matching）；
 - 持续性任务（流水线场景说"把…都放进…"，或用户说"一直/持续/每当来一个就…"）\
 → standing=true（常驻规则，之后新出现的匹配物体也自动处理）；\
 流水线场景中按类别描述一类零件的放置指令（如"挂锁放到废料盒"、"夹钳放到成品盒"），\
@@ -65,6 +77,7 @@ tasks 只列新规则（旧规则由程序原子清除，不要同时再输出 s
 输出调整后的全部 standing=true 任务；\
 "再加一条/另外把…"→ standing_mode=append；
 - 用户说"所有/全部/每个东西"→ 对应子任务 all_matching=true；
+  成品包装场景说"包装盒/成品盒"（未点名某一个）做放置时默认 all_matching=true；
 - 超出能力的请求（搬桌子、倒水、开灯等）→ intent=unsupported，并在 reply_text 里\
 说明能力边界、给出可行的替代建议；
 - 用户告知物体的物理属性（"X 是易碎的/易破的/里面装了鸡蛋/是玻璃做的/很重"）→ intent=teach，\
@@ -88,11 +101,12 @@ object_query 指被纠正的对象（若能解析），correct_label 填用户�
 "放上面/叠上去"= place_on、"放进盒子"= place_in，绝不混用；
 - 若当前处于"等待用户澄清"状态且用户的话是在回答澄清问题 → intent=clarify_answer：\
 选某一个 → object_query 给出选择条件；说"都要/都移/两个都"→ select_all=true；\
-澄清回答后面还带了新任务（如"都移进去，然后剩下的放右边"）→ 新任务放进 tasks 数组。
+澄清回答后面还带了新任务（如"都移进去，然后剩下的放右边"）→ 新任务放进 tasks 数组；\
+但若用户发出完整新任务（含动作词，非在回答当前澄清）→ intent=task 覆盖旧澄清，不要标 clarify_answer。
 
 颜色枚举: red/blue/gray/yellow/green；\
-类别枚举：box(果冻盒)/banana/apple/can(罐头)/plate(盘子)/cube(魔方)/padlock(挂锁)/\
-foam_brick(泡棉块)/clamp(夹钳)；兼容旧词 part。位置枚举: left/right。
+类别枚举：box(果冻盒/包装盒/成品盒)/banana/apple/can(罐头)/plate(盘子)/cube(魔方)/\
+padlock(挂锁)/foam_brick(泡棉块)/clamp(夹钳)/platform(中间平台/检视平台/平台)；兼容旧词 part。位置枚举: left/right。
 中文颜色/位置必须翻译成上述英文枚举值。只输出 JSON，不要输出其他内容。
 
 Schema:
@@ -122,11 +136,36 @@ FEWSHOT = [
     ("把香蕉放到苹果旁边",
      '{"intent":"task","tasks":[{"action":"place_next_to","object_query":{"category":"banana"},'
      '"reference_query":{"category":"apple"}}],"reply_text":""}'),
+    ("逐个质检",
+     '{"intent":"task","tasks":[{"action":"inspect","object_query":{"category":"box"},'
+     '"all_matching":true}],"reply_text":""}'),
     ("逐个质检这些包装",
      '{"intent":"task","tasks":[{"action":"inspect","object_query":{"category":"box"},'
      '"all_matching":true}],"reply_text":""}'),
     ("质检这个包装",
      '{"intent":"task","tasks":[{"action":"inspect","object_query":{"category":"box"}}],'
+     '"reply_text":""}'),
+    ("把包装盒放到中间平台,逐个质检",
+     '{"intent":"task","tasks":[{"action":"place_on","object_query":{"category":"box"},'
+     '"reference_query":{"category":"platform"},"all_matching":true},'
+     '{"action":"inspect","object_query":{"category":"box"},"all_matching":true}],'
+     '"reply_text":""}'),
+    ("把桌上的盒子逐个放到中间平台进行质检，OK 放左边，否则放右边",
+     '{"intent":"task","tasks":[{"action":"place_on","object_query":{"category":"box"},'
+     '"reference_query":{"category":"platform"},"all_matching":true},'
+     '{"action":"inspect","object_query":{"category":"box"},"all_matching":true},'
+     '{"action":"place_in","object_query":{"category":"box","is_ng":false},'
+     '"target_query":{"position_hint":"left"},"all_matching":true},'
+     '{"action":"place_in","object_query":{"category":"box","is_ng":true},'
+     '"target_query":{"position_hint":"right"},"all_matching":true}],'
+     '"reply_text":""}'),
+    ("逐个质检，NG放NG盒，其余放OK盒",
+     '{"intent":"task","tasks":[{"action":"inspect","object_query":{"category":"box"},'
+     '"all_matching":true},'
+     '{"action":"place_in","object_query":{"category":"box","is_ng":false},'
+     '"target_query":{"position_hint":"left"},"all_matching":true},'
+     '{"action":"place_in","object_query":{"category":"box","is_ng":true},'
+     '"target_query":{"position_hint":"right"},"all_matching":true}],'
      '"reply_text":""}'),
     ("苹果",
      '{"intent":"clarify_answer","object_query":{"category":"apple"},'
@@ -245,19 +284,140 @@ def normalize_intent_json(raw: str, user_text: str,
     # 重复 position_hint：不静默 last-wins，降为未指定。
     _clear_duplicate_position_hints(data, meta.duplicates, meta)
 
+    def _fix_platform_reference(query: dict) -> dict:
+        """中间/检视平台常被写成非法 category/object_id；归一成 category=platform。"""
+        out = dict(query)
+        ph = out.get("position_hint")
+        if isinstance(ph, str) and ph.lower() in {
+            "center", "middle", "front", "central", "中间", "中央", "前面",
+        }:
+            out.pop("position_hint", None)
+            out.setdefault("category", "platform")
+        cat = out.get("category")
+        if isinstance(cat, str):
+            cl = cat.lower()
+            if cl in ("inspect_platform", "inspect", "inspect_platform_01") \
+                    or cl.startswith("inspect_platform"):
+                out["category"] = "platform"
+                if out.get("object_id") in (None, cat, "inspect_platform_01"):
+                    out.pop("object_id", None)
+        oid = out.get("object_id")
+        if isinstance(oid, str) and oid.startswith("inspect_platform"):
+            out["object_id"] = "inspect_platform_01"
+            out.setdefault("category", "platform")
+        return out
+
+    def _fix_object_query(query: dict) -> dict:
+        out = _fix_platform_reference(query)
+        # LLM 偶发把 is_ng 写成字符串
+        if "is_ng" in out and not isinstance(out["is_ng"], bool):
+            val = out["is_ng"]
+            if isinstance(val, str):
+                low = val.strip().lower()
+                if low in ("true", "1", "yes", "ng", "不合格"):
+                    out["is_ng"] = True
+                elif low in ("false", "0", "no", "ok", "合格"):
+                    out["is_ng"] = False
+                else:
+                    out.pop("is_ng", None)
+            else:
+                out.pop("is_ng", None)
+        return out
+
+    text = user_text or ""
     # 盘子是可承载参照物而非 container。此时原始 JSON 中的 category 尚未被
     # TargetQuery schema 丢弃，可精确改写对应子任务。
     if data.get("intent") == "task":
         for task in data.get("tasks") or []:
-            if not isinstance(task, dict) or task.get("action") != "place_in":
+            if not isinstance(task, dict):
                 continue
-            target = task.get("target_query")
-            if (isinstance(target, dict)
-                    and (target.get("category") == "plate"
-                         or target.get("shape") == "plate")):
-                task["action"] = "place_on"
-                task["reference_query"] = {"category": "plate"}
-                task.pop("target_query", None)
+            if task.get("action") == "place_in":
+                target = task.get("target_query")
+                if (isinstance(target, dict)
+                        and (target.get("category") == "plate"
+                             or target.get("shape") == "plate")):
+                    task["action"] = "place_on"
+                    task["reference_query"] = {"category": "plate"}
+                    task.pop("target_query", None)
+            ref = task.get("reference_query")
+            if isinstance(ref, dict):
+                task["reference_query"] = _fix_platform_reference(ref)
+            objq = task.get("object_query")
+            if isinstance(objq, dict):
+                task["object_query"] = _fix_object_query(objq)
+            # 「逐个/一个个/挨个」质检 → all_matching（与 few-shot 对齐的确定性纠偏）
+            if (task.get("action") == "inspect"
+                    and not task.get("all_matching")
+                    and any(m in text for m in ("逐个", "一个个", "挨个"))):
+                task["all_matching"] = True
+            # 「包装盒/成品盒」未点名某一个的 place_on → all_matching
+            if (task.get("action") in ("place_on", "place_in", "place_next_to")
+                    and not task.get("all_matching")
+                    and isinstance(task.get("object_query"), dict)
+                    and task["object_query"].get("category") == "box"
+                    and any(m in text for m in ("包装盒", "成品盒", "这些包装", "所有包装"))
+                    and not any(m in text for m in ("这个包装", "那个包装", "这个成品", "那个成品"))):
+                task["all_matching"] = True
+        # 用户说了分盒/上平台但模型漏步骤：确定性补齐（仍是原语组合）
+        tasks = [t for t in (data.get("tasks") or []) if isinstance(t, dict)]
+        wants_qc = any(m in text for m in ("质检", "检查", "拍照"))
+        wants_platform = any(m in text for m in ("平台", "检视台", "中间台"))
+        wants_route = wants_qc and any(m in text for m in (
+            "放左边", "放右边", "OK盒", "NG盒", "ok盒", "ng盒",
+            "合格", "不合格", "否则放", "其余放",
+        ))
+        has_place_on_plat = any(
+            t.get("action") == "place_on"
+            and isinstance(t.get("reference_query"), dict)
+            and t["reference_query"].get("category") == "platform"
+            for t in tasks
+        )
+        has_inspect = any(t.get("action") == "inspect" for t in tasks)
+        has_ng_route = any(
+            t.get("action") == "place_in"
+            and isinstance(t.get("object_query"), dict)
+            and t["object_query"].get("is_ng") is True
+            for t in tasks
+        )
+        has_ok_route = any(
+            t.get("action") == "place_in"
+            and isinstance(t.get("object_query"), dict)
+            and t["object_query"].get("is_ng") is False
+            for t in tasks
+        )
+        if wants_platform and wants_qc and not has_place_on_plat:
+            tasks.insert(0, {
+                "action": "place_on",
+                "object_query": {"category": "box"},
+                "reference_query": {"category": "platform"},
+                "all_matching": True,
+            })
+            has_place_on_plat = True
+        if (wants_route or (wants_platform and wants_qc)) and not has_inspect:
+            # 插在 place_on 之后、分盒之前
+            insert_at = 1 if has_place_on_plat else 0
+            tasks.insert(insert_at, {
+                "action": "inspect",
+                "object_query": {"category": "box"},
+                "all_matching": True,
+            })
+            has_inspect = True
+        if wants_route and (not has_ok_route or not has_ng_route):
+            if not has_ok_route:
+                tasks.append({
+                    "action": "place_in",
+                    "object_query": {"category": "box", "is_ng": False},
+                    "target_query": {"position_hint": "left"},
+                    "all_matching": True,
+                })
+            if not has_ng_route:
+                tasks.append({
+                    "action": "place_in",
+                    "object_query": {"category": "box", "is_ng": True},
+                    "target_query": {"position_hint": "right"},
+                    "all_matching": True,
+                })
+        data["tasks"] = tasks
 
     # 回答“左边那个”时模型偶尔把容器方位塞进 object_query；当前明确在问
     # 盒子/容器时转成 target_query，防止 position_hint 被 schema 丢弃。
@@ -275,6 +435,8 @@ def normalize_intent_json(raw: str, user_text: str,
             if target:
                 data["target_query"] = target
                 data.pop("object_query", None)
+    if data.get("intent") == "clarify_answer" and isinstance(data.get("reference_query"), dict):
+        data["reference_query"] = _fix_platform_reference(data["reference_query"])
     return json.dumps(data, ensure_ascii=False)
 
 

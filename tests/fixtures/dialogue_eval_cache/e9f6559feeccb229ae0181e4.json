@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"clarify_answer\",\"object_query\":{\"id\":\"apple_01\",\"category\":\"apple\",\"color\":\"red\",\"on_table\":true},\"reply_text\":\"\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 5088
+}

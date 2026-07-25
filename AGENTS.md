@@ -9,25 +9,51 @@
 工业流水线持续分拣，RGBD 感知，公司黑客松参赛项目（2026-07-20~27）。
 背景/计划：docs/planning.md、docs/roadmap-v2.md；完整历史：docs/development-log.md。
 
-## 分工（2026-07-24 重组，此前历史见 git）
+## 分工（2026-07-25 重组）
 
-当前拓扑：**Fable5 规划 / Cursor 执行**（Codex 退出，此前 Codex 会话作废）。
+当前拓扑：**IDE Terra 规划 / Cursor CLI Grok 执行**（Claude/Fable5、Codex 统筹均已退出）。
 
-- **Fable5（Claude）— 统揽全局与规划。** 出方案、拆任务卡、做架构判断、核验产出、直接与
-  用户对话，维护 docs/handoff.md。**为省 token，Fable5 尽量少亲自翻代码/查工作**：把计划
-  拆清楚、交付与验收文档写死，具体探查与实现交给 Cursor，靠卡片规格 + Cursor 回报推进。
-- **Cursor — 具体执行。** 接收 Fable5 拆好的任务卡，写代码、跑测试、出证据，做完把状态与
-  证据回写进卡片的交付段。跨任务的架构决策交回 Fable5，不自作主张。
+```
+用户  ⇄  Cursor IDE（GPT-5.6 Terra medium：规划/拆卡/核验/对话）
+              └─ nohup agent --model cursor-grok-4.5-* --resume <chatId>
+                 （Cursor CLI：按任务卡改代码、跑测、回写交付段）
+```
+
+- **规划者（IDE Terra）**— 对用户、查日志定根因、写 `docs/tasks/<卡>-CURSOR.md`、
+  维护 `docs/handoff.md`、派 CLI、核验产出。跨任务架构决策留在规划侧，执行者不自作主张。
+- **执行者（CLI Grok）**— 严格按任务卡实现；跑验收命令；回写卡片「交付段」与 handoff 状态。
+  **不得在用户验收前 commit**。
 
 ### 会话复用（重要）
 
-**同一类型的任务必须在同一 Cursor 会话里做完，不要每次新开。** 新开会话＝上下文归零，
-既浪费 token 重述背景，也容易做出与前一轮不一致的决定。
+**同一类型的任务必须复用同一个 Cursor CLI chatId，不要每次 create-chat。**
+新开会话＝上下文归零，既浪费 token，也容易与前一轮不一致。
 
-- **Fable5 规划会话**：就是用户开的 Claude 对话本身，天然连续。
-- **Cursor 执行会话**（按任务类型分组，一类一个）：每类任务固定复用一个 Cursor 会话——
-  首次开该类任务时建会话，之后同类卡一律回到同一会话续接；只有不同类的任务才另开会话。
-- Fable5 在 docs/handoff.md 顶部维护「任务类型 → Cursor 会话」登记表，派卡时标明归属会话。
+- 规划会话：用户开的 Cursor IDE 对话（Terra），按任务线尽量复用同一聊天。
+- 执行会话：按任务类型分组，一类一个 CLI chatId；登记在 `docs/handoff.md` 顶部表。
+- 2026-07-25 起旧 Fable5 时代 CLI 会话已整批归档到
+  `~/.cursor/chats-archive/lingxi-robot-cli-*`，**勿再 `--resume` 旧 id**；新任务线重新
+  `agent create-chat` 后回填手off。
+
+### 派工模板（规划者照此派）
+
+```bash
+cd /data/yjunj/lingxi-robot
+mkdir -p artifacts/logs/agent-runs
+# 首卡：CHAT_ID=$(agent create-chat)
+# 续卡：CHAT_ID=<handoff 表中该类 id>
+pgrep -af 'cursor-agent|/.local/share/cursor-agent' || true   # 同 id 禁止并发
+nohup agent --print --force --trust --sandbox disabled \
+  --workspace /data/yjunj/lingxi-robot \
+  --model cursor-grok-4.5-medium \
+  --resume "$CHAT_ID" \
+  "执行 docs/tasks/<卡>-CURSOR.md：严格按卡实现、跑验收、回写交付段与 docs/handoff.md。不要 commit。" \
+  > "artifacts/logs/agent-runs/<卡>-$(date +%Y%m%d_%H%M%S).log" 2>&1 &
+```
+
+- **必须 nohup 落盘**，禁止把派卡输出接管道（会丢报告）。
+- 吃力再升 `--model cursor-grok-4.5-high`。
+- 备选（非默认）：同会话手切 picker 为 Grok 后直接 Build；或 IDE Task subagent 钉模型。
 
 ## 铁律（违反会炸）
 
@@ -39,6 +65,8 @@
 4. **线程模型**：机器人线程独占 env.step/渲染；主线程只碰控制接口与带锁快照。
    流水线场景监控线程常开（orchestrator continuous）。UI 重建场景期间 `_switching` 防线。
 5. **LLM 只做语言→结构化翻译**；匹配/规划/触发全部确定性代码。
+6. **架构判据**：指令只能分解到既有原语；要新增的只能是「原语」，不能是「模式」
+   （专用流程字典 / 关键词旁路表 / 场景专用编排分支）。
 
 ## 常用命令
 
@@ -55,10 +83,10 @@ uv run python scripts/perception_report.py    # 感知/真值误差报告
 - `agent/`：LLM 解析（parser 提示词+few-shot）、schemas（意图/任务/规则）、planner（确定性计划模板+合法性校验）
 - `dialogue/`：manager（对话状态机+任务队列+澄清）、resolver（确定性对象匹配）
 - `execution/`：orchestrator（机器人线程、常驻规则集、失败恢复）、session（可步进执行器）
-- `skills/`：pick/place_in/place_on/place_next_to/verify（步间控制点可打断）
+- `skills/`：pick/place_in/place_on/place_next_to/inspect/verify（步间控制点可打断）
 - `perception/`：rgbd（HSV+深度反投影）、world（PerceivedWorldModel，真值兜底）
 - `voice/`：asr（faster-whisper 本地）、tts（edge-tts）
-- `simulation/`：desk_scene、conveyor_scene；`scene/`：catalog（对象目录）、registry（场景注册）、world_model（真值场景图）
+- `simulation/`：desk_scene、conveyor_scene、package_scene；`scene/`：catalog、registry、world_model
 - `ui/app.py`：Gradio（常听语音 VAD+听说解耦、画面优先布局）
 
 ## 环境

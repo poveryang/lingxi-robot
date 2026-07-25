@@ -12,6 +12,7 @@ from enum import Enum
 from typing import Optional
 
 from lingxi.agent.schemas import ObjectQuery, TargetQuery
+from lingxi.scene.catalog import is_ng
 
 
 class ResolutionStatus(str, Enum):
@@ -61,6 +62,8 @@ def resolve_object(query: ObjectQuery, snapshot: list[dict],
             hits = [e for e in hits if e["state"].get("inside") is None]
         elif query.on_table is False:   # 在某个容器内
             hits = [e for e in hits if e["state"].get("inside") is not None]
+        if query.is_ng is not None:
+            hits = [e for e in hits if is_ng(e["id"]) is bool(query.is_ng)]
         if exclude_ids:
             hits = [e for e in hits if e["id"] not in exclude_ids]
     return _to_resolution(hits)

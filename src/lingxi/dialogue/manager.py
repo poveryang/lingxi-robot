@@ -28,6 +28,8 @@ from lingxi.agent.schemas import (
     TargetQuery,
     UserIntent,
 )
+from lingxi.scene.catalog import is_ng
+from lingxi.scene.catalog import is_ng as catalog_is_ng
 from lingxi.dialogue.resolver import (
     Resolution,
     ResolutionStatus,
@@ -437,7 +439,7 @@ class DialogueManager:
         except LLMCacheMiss:
             return DialogueTurn(reply="（离线模式下没有这句话的缓存，请换用已彩排的话术）",
                                 state=self.state, ovd_ui=self.ovd_ui_status())
-        intent = self._coerce_clarification(user_text, intent)
+        intent = self._coerce_clarification(user_text, intent, snapshot=snapshot)
         if self.logger:
             self.logger.log(
                 "dialogue", "intent_normalized",
@@ -519,6 +521,7 @@ class DialogueManager:
                              contains_plural_pronoun=plural)
                 for t in tasks
             ]
+            self._interleave_per_item_pipeline(user_text, snapshot)
             return self._resolve_queue(snapshot)
         return DialogueTurn(reply="我没太理解，你可以说：把苹果放进左边盒子。",
                             state=self.state, ovd_ui=self.ovd_ui_status())
@@ -640,10 +643,40 @@ class DialogueManager:
             return fallback
         return f"场景里没有{noun}，而且我也搬不动{noun}。我只能操作桌面上的小型物体。"
 
-    def _coerce_clarification(self, user_text: str, intent: UserIntent) -> UserIntent:
+    def _coerce_clarification(self, user_text: str, intent: UserIntent,
+                              snapshot: list[dict] | None = None) -> UserIntent:
         """等待澄清时：纠正 LLM 常见误判，避免覆盖队列或漏掉 select_all。"""
         if self.state != DialogueState.WAITING_CLARIFICATION or not self._queue:
             return intent
+        pending_kind = self._queue[0].clarify_kind or ""
+        compact = user_text.strip().replace(" ", "").replace("　", "")
+
+        def _answers_pending(ans: UserIntent) -> bool:
+            if pending_kind == "object":
+                return bool(ans.select_all or ans.object_query is not None)
+            if pending_kind == "target":
+                return bool(ans.target_query is not None)
+            if pending_kind == "reference":
+                # 参照物澄清只认 reference_query（或非空 object_query 且不像新任务）
+                ref = ans.reference_query
+                if ref is not None and ref.model_dump(exclude_none=True):
+                    return True
+                return False
+            return False
+
+        def _looks_like_fresh_task_over_clarify() -> bool:
+            """完整新任务（尤其质检）不得被旧澄清吞掉。"""
+            if any(m in compact for m in (
+                "逐个质检", "一个个质检", "挨个检查", "逐个检查", "一个个检查",
+            )):
+                return True
+            if "质检" in compact and any(m in compact for m in ("把", "对所有", "所有")):
+                return True
+            # 「把…放到/放进…」完整新句（短答「放到左边」通常更短且无「把」）
+            if compact.startswith("把") and _looks_like_explicit_task(user_text) and len(compact) >= 8:
+                return True
+            return False
+
         if _looks_like_explicit_task(user_text):
             if intent.intent == IntentType.TASK and intent.tasks:
                 # 用户给了完整的新动作句：后续 TASK 分支会原子替换旧队列。
@@ -659,6 +692,28 @@ class DialogueManager:
                     contains_plural_pronoun=intent.contains_plural_pronoun,
                     reply_text=intent.reply_text,
                 )
+            # 完整新任务被标成空壳 clarify_answer → 去掉澄清偏置重解析
+            if (intent.intent == IntentType.CLARIFY_ANSWER
+                    and not intent.tasks
+                    and (_looks_like_fresh_task_over_clarify() or not _answers_pending(intent))
+                    and snapshot is not None
+                    and hasattr(self.parser, "parse")):
+                try:
+                    fresh = self.parser.parse(
+                        _canonicalize_parse_text(user_text),
+                        snapshot,
+                        awaiting_clarification=None,
+                        history=list(self.history),
+                        scene_desc=self.scene.description if self.scene else None,
+                        standing_rules=self.standing_desc or None,
+                        robot_busy=self.robot_busy,
+                    )
+                except Exception:  # noqa: BLE001 - 重解析失败则保留原 intent
+                    fresh = None
+                if (fresh is not None
+                        and fresh.intent == IntentType.TASK
+                        and fresh.tasks):
+                    return fresh
         if _looks_like_select_all(user_text) and not intent.select_all:
             # 关键词兜底：置 select_all，但保留 LLM 解析出的追加任务
             extra = [t for t in intent.tasks
@@ -834,7 +889,8 @@ class DialogueManager:
                 expanded = [
                     _PendingTask(action=p.action,
                                  object_query=ObjectQuery(object_id=c["id"]),
-                                 target_query=p.target_query)
+                                 target_query=p.target_query,
+                                 reference_query=p.reference_query)
                     for c in p.candidates
                 ]
                 self._queue = expanded + self._queue[1:]
@@ -865,6 +921,108 @@ class DialogueManager:
                     target_query=t.target_query, reference_query=t.reference_query,
                     all_matching=t.all_matching))
 
+    # ---------------- 按件交错（逐个上平台质检） ----------------
+    def _interleave_per_item_pipeline(
+            self, user_text: str, snapshot: list[dict]) -> None:
+        """「逐个/一个个 + 上平台质检」→ 一件：place_on→inspect→place_in，而非先堆满平台。
+
+        仍只用既有原语；只改展开顺序。无平台时的「逐个质检+分盒」同样按件交错。
+        """
+        text = user_text or ""
+        if not any(m in text for m in ("逐个", "一个个", "挨个")):
+            return
+        if not self._queue:
+            return
+
+        place_on = next(
+            (p for p in self._queue
+             if p.action == ActionType.PLACE_ON and p.all_matching
+             and p.reference_query is not None
+             and (p.reference_query.category == "platform"
+                  or (p.reference_query.object_id or "").startswith(
+                      "inspect_platform"))),
+            None,
+        )
+        inspect_t = next(
+            (p for p in self._queue
+             if p.action == ActionType.INSPECT and p.all_matching),
+            None,
+        )
+        ok_route = next(
+            (p for p in self._queue
+             if p.action == ActionType.PLACE_IN and p.all_matching
+             and p.object_query is not None
+             and p.object_query.is_ng is False),
+            None,
+        )
+        ng_route = next(
+            (p for p in self._queue
+             if p.action == ActionType.PLACE_IN and p.all_matching
+             and p.object_query is not None
+             and p.object_query.is_ng is True),
+            None,
+        )
+        # 需要平台质检管线，或「逐个质检+分盒」管线
+        if inspect_t is None:
+            return
+        if place_on is None and ok_route is None and ng_route is None:
+            return
+        if place_on is None and not any(m in text for m in ("平台", "检视")):
+            # 无平台句：仅当同时有分盒才交错 inspect+place_in
+            if ok_route is None and ng_route is None:
+                return
+
+        seed_query = (
+            place_on.object_query if place_on is not None else inspect_t.object_query
+        )
+        res = resolve_object(seed_query, snapshot, exclude_ids=None)
+        if res.status == ResolutionStatus.NOT_FOUND:
+            return
+        hits = res.candidates or []
+        if res.matched_id:
+            hits = [{"id": res.matched_id}]
+        oids = [h["id"] for h in hits if h.get("id")]
+        if not oids:
+            return
+
+        # 平台参照解析一次，写入每件 place_on
+        platform_id = None
+        if place_on is not None and place_on.reference_query is not None:
+            pref = resolve_reference(place_on.reference_query, snapshot)
+            if pref.status == ResolutionStatus.RESOLVED:
+                platform_id = pref.matched_id
+
+        interleaved: list[_PendingTask] = []
+        for oid in oids:
+            if place_on is not None:
+                interleaved.append(_PendingTask(
+                    action=ActionType.PLACE_ON,
+                    object_query=ObjectQuery(object_id=oid),
+                    target_query=None,
+                    reference_query=place_on.reference_query,
+                    object_id=oid,
+                    target_id=platform_id,
+                ))
+            interleaved.append(_PendingTask(
+                action=ActionType.INSPECT,
+                object_query=ObjectQuery(object_id=oid),
+                target_query=None,
+                object_id=oid,
+            ))
+            route = ng_route if is_ng(oid) else ok_route
+            if route is not None:
+                interleaved.append(_PendingTask(
+                    action=ActionType.PLACE_IN,
+                    object_query=ObjectQuery(object_id=oid),
+                    target_query=route.target_query,
+                    object_id=oid,
+                ))
+
+        # 保留队列里非本管线的其它任务（若有）接在后面
+        pipeline_ids = {id(p) for p in (place_on, inspect_t, ok_route, ng_route) if p}
+        rest = [p for p in self._queue if id(p) not in pipeline_ids]
+        self._queue = interleaved + rest
+
     # ---------------- 队列解析 ----------------
     def _resolve_queue(self, snapshot: list[dict]) -> DialogueTurn:
         goals: list[TaskGoal] = []
@@ -872,8 +1030,13 @@ class DialogueManager:
         references: list[ReferenceResolution] = []
         question = ""
         precondition: PreconditionCheck | None = None
-        # 本轮已认领对象：后续任务的"剩下的/所有"不再匹配它们
-        claimed = {p.object_id for p in self._queue if p.object_id}
+        # 本轮已认领：按「动作类型」排他。place_on→inspect→place_in 同批物体合法；
+        # 同一动作重复认领同一物体仍互斥（如两次 place_in 同一盒）。
+        claimed_by_action: dict[str, set[ActionType]] = {}
+        for pending in self._queue:
+            if pending.object_id:
+                claimed_by_action.setdefault(pending.object_id, set()).add(
+                    pending.action)
 
         while self._queue:
             p = self._queue[0]
@@ -956,8 +1119,16 @@ class DialogueManager:
                             ovd_ui=self.ovd_ui_status(),
                         )
 
-                res = resolve_object(p.object_query, snapshot, exclude_ids=claimed,
-                                     prefer_grasped=p.action != ActionType.PICK)
+                same_action_claimed = {
+                    oid for oid, acts in claimed_by_action.items()
+                    if p.action in acts
+                }
+                res = resolve_object(
+                    p.object_query, snapshot,
+                    # inspect 永不吃排他；其它动作只排除「同动作」已认领对象。
+                    exclude_ids=(None if p.action == ActionType.INSPECT
+                                 else (same_action_claimed or None)),
+                    prefer_grasped=p.action != ActionType.PICK)
                 self._log_resolution("object", p.object_query, res)
                 if p.all_matching and res.status != ResolutionStatus.NOT_FOUND:
                     hits = res.candidates or []
@@ -966,7 +1137,8 @@ class DialogueManager:
                     expanded = [
                         _PendingTask(action=p.action,
                                      object_query=ObjectQuery(object_id=c["id"]),
-                                     target_query=p.target_query)
+                                     target_query=p.target_query,
+                                     reference_query=p.reference_query)
                         for c in hits
                     ]
                     self._queue = expanded + self._queue[1:]
@@ -992,7 +1164,7 @@ class DialogueManager:
                     question = f"我看到了{names}。你希望我移动哪一个，还是都要？"
                     break
                 p.object_id = res.matched_id
-                claimed.add(p.object_id)
+                claimed_by_action.setdefault(p.object_id, set()).add(p.action)
 
             # -- 参照物（place_on / place_next_to）--
             if p.action in (ActionType.PLACE_ON, ActionType.PLACE_NEXT_TO) \

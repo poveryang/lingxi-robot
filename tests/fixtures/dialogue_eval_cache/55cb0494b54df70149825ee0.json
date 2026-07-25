@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"chitchat\",\"reply_text\":\"我刚刚放了果冻盒到右边盒子，还有苹果放回桌面。\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 5159
+}

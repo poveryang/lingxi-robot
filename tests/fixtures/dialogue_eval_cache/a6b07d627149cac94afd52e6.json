@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"unsupported\",\"reply_text\":\"抱歉，我无法操作大象，因为桌面上的物体只有果冻盒、香蕉、苹果、罐头和盘子。您可以让我拿这些物品。\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 5027
+}

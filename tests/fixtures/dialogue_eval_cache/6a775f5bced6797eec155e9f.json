@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"chitchat\",\"reply_text\":\"我可以用机械臂抓取桌面上的小物件，比如水果、盒子，还可以放进盒子或叠放。你试试说“把香蕉放进左边盒子”吧。\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 4994
+}

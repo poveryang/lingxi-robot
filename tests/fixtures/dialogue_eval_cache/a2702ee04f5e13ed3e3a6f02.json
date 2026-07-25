@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"teach\",\"object_query\":{\"category\":\"plate\"},\"taught\":{\"fragile\":true},\"contains_pronoun\":true,\"reply_text\":\"好的，我记住了这个盘子是易碎的。\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 5070
+}

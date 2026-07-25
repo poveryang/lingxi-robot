@@ -710,11 +710,15 @@ class LingxiApp:
             self._chat_tick_version = version
             return newest_turns_first(list(self.chat_log))
 
-    def _status_panel_visibility(self) -> tuple[bool, bool]:
-        """右栏标题/在线学习可见性：package 隐藏，其余场景保持原样。"""
+    def _status_panel_visibility(self) -> tuple[bool, bool | str]:
+        """右栏标题/在线学习可见性：package 用不占布局的 hidden，其余场景保持原样。
+
+        Gradio 语义：visible=False 仍占 flex 空间；visible=\"hidden\" 不占布局。
+        """
         scene_key = getattr(getattr(self, "spec", None), "key", "desk")
-        package_mode = scene_key == "package"
-        return (not package_mode, not package_mode)
+        if scene_key == "package":
+            return (False, "hidden")
+        return (True, True)
 
     # ---------------- 画面与状态（纯只读，同代原子） ----------------
     def _status_from_orch(self, orch) -> str:
@@ -735,7 +739,7 @@ class LingxiApp:
         if scene_key == "package":
             trace_ids = set(PACKAGE_TRACE_ID_BY_OBJECT)
             package_rows_by_oid: dict[str, dict] = {}
-            package_bins = {"ok_bin_01", "ng_bin_01"}
+            package_bins = {"ok_bin_01", "ng_bin_01", "inspect_only"}
 
             def _as_records(payload):
                 if callable(payload):
@@ -746,6 +750,14 @@ class LingxiApp:
                 if isinstance(payload, (list, tuple, deque)):
                     return payload
                 return []
+
+            def _accept_qc_record(oid, routed_bin, photo_path) -> bool:
+                """入盒记录与纯 inspect（inspect_only / 有腕拍）均纳入统计与预览。"""
+                if oid not in trace_ids:
+                    return False
+                if routed_bin in package_bins:
+                    return True
+                return isinstance(photo_path, str) and bool(photo_path)
 
             for attr in (
                 "trace_records",
@@ -761,15 +773,15 @@ class LingxiApp:
                         continue
                     oid = rec.get("object_id")
                     routed_bin = rec.get("routed_bin")
-                    if oid not in trace_ids or routed_bin not in package_bins:
-                        continue
                     photo_path = rec.get("photo_path")
                     if not isinstance(photo_path, str):
                         photo_path = None
+                    if not _accept_qc_record(oid, routed_bin, photo_path):
+                        continue
                     package_rows_by_oid[oid] = build_trace_row(
                         object_id=oid,
                         is_ng=is_ng(oid),
-                        routed_bin=routed_bin,
+                        routed_bin=routed_bin if isinstance(routed_bin, str) else "inspect_only",
                         photo_path=photo_path,
                     )
                 if package_rows_by_oid:
@@ -782,18 +794,18 @@ class LingxiApp:
                         continue
                     state = e.get("state") or {}
                     routed_bin = state.get("inside")
-                    if routed_bin not in package_bins:
-                        continue
                     attrs = e.get("attributes") or {}
                     photo_path = attrs.get("photo_path")
                     if not isinstance(photo_path, str):
                         photo_path = state.get("photo_path")
                     if not isinstance(photo_path, str):
                         photo_path = None
+                    if not _accept_qc_record(oid, routed_bin, photo_path):
+                        continue
                     package_rows_by_oid[oid] = build_trace_row(
                         object_id=oid,
                         is_ng=is_ng(oid),
-                        routed_bin=routed_bin,
+                        routed_bin=routed_bin if isinstance(routed_bin, str) else "inspect_only",
                         photo_path=photo_path,
                     )
 
@@ -2044,7 +2056,9 @@ UI_CSS = """
 #aux-preview .upload-container .icon-wrap,
 #aux-preview .upload-container svg { display: none !important; }
 
-/* C：状态卡边框/圆角/内边距；与主区等高可滚动 */
+/* C：状态卡边框/圆角/内边距；与主区等高可滚动。
+   默认三行：标题 / 状态(≤36%) / 在线学习(1fr)——desk 用。
+   学习区隐藏（package）时改为两行，状态占满剩余高度，避免下半空白。 */
 #status-panel.lingxi-info-card,
 .lingxi-info-card {
   display: grid !important;
@@ -2063,6 +2077,25 @@ UI_CSS = """
   align-self: stretch !important;
   min-width: 0 !important;
   margin: 0 !important;
+}
+/* package：显式 class（比 :has 更稳，不依赖 Gradio hide DOM 形态） */
+#status-panel.status-full {
+  grid-template-rows: auto minmax(0, 1fr) !important;
+}
+#status-panel.status-full #status-md {
+  max-height: none !important;
+  height: 100% !important;
+  min-height: 0 !important;
+}
+#status-panel.status-full #learning-panel {
+  display: none !important;
+  height: 0 !important;
+  min-height: 0 !important;
+  flex: 0 0 0 !important;
+  overflow: hidden !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: none !important;
 }
 #status-card-title { margin: 0 0 6px !important; }
 #status-card-title h3, #status-card-title p {
@@ -2084,9 +2117,38 @@ UI_CSS = """
   min-height: 34px !important;
 }
 #learning-panel {
-  display: flex !important; flex-direction: column !important;
+  flex-direction: column !important;
   min-height: 0 !important; height: 100% !important;
   overflow-y: auto !important; overflow-x: hidden !important;
+}
+/* 可见时才强制 flex；勿用 display:!important 覆盖 Gradio visible=False/"hidden"。 */
+#learning-panel:not(.hide):not([style*="display: none"]):not([aria-hidden="true"]) {
+  display: flex !important;
+}
+/* package 用 visible="hidden"：显式清零占位，避免仍吃 status-panel flex。 */
+#learning-panel.hide,
+#learning-panel[style*="display: none"],
+#learning-panel[aria-hidden="true"] {
+  display: none !important;
+  height: 0 !important;
+  min-height: 0 !important;
+  flex: 0 0 0 !important;
+  overflow: hidden !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: none !important;
+  visibility: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+#learning-panel.hide *,
+#learning-panel[style*="display: none"] *,
+#learning-panel[aria-hidden="true"] * {
+  display: none !important;
+  visibility: hidden !important;
+  height: 0 !important;
+  max-height: 0 !important;
+  overflow: hidden !important;
 }
 /* 采集中切成纯点云工作区：仅保留右上角取消按钮。 */
 #learning-panel.lingxi-capturing #learning-head,
@@ -2530,7 +2592,7 @@ def build_app(seed: int = 42) -> gr.Blocks:
     install_gradio_delete_cache_patch()
     app = LingxiApp(seed=seed)
 
-    def _panel_visibility() -> tuple[bool, bool]:
+    def _panel_visibility() -> tuple[bool, bool | str]:
         fn = getattr(app, "_status_panel_visibility", None)
         if callable(fn):
             try:
@@ -2538,7 +2600,11 @@ def build_app(seed: int = 42) -> gr.Blocks:
             except Exception:  # noqa: BLE001 - UI 构建与定时器刷新都需要稳健兜底
                 value = None
             if isinstance(value, (tuple, list)) and len(value) == 2:
-                return bool(value[0]), bool(value[1])
+                title_vis = bool(value[0])
+                learning_vis = value[1]
+                if learning_vis == "hidden":
+                    return title_vis, "hidden"
+                return title_vis, bool(learning_vis)
         return True, True
 
     with gr.Blocks(
@@ -2587,8 +2653,11 @@ def build_app(seed: int = 42) -> gr.Blocks:
                     buttons=[],
                 )
             show_status_title, show_learning_panel = _panel_visibility()
+            _status_classes = ["lingxi-info-card"]
+            if show_learning_panel == "hidden" or show_learning_panel is False:
+                _status_classes.append("status-full")
             with gr.Column(scale=2, elem_id="status-panel",
-                           elem_classes=["lingxi-info-card"]):
+                           elem_classes=_status_classes) as status_panel:
                 status_title = gr.Markdown(
                     "### 场景对象",
                     elem_id="status-card-title",
@@ -2688,21 +2757,35 @@ def build_app(seed: int = 42) -> gr.Blocks:
         learning_targets.input(
             app.select_learning_target, learning_targets, None, queue=False)
 
+        def _status_panel_classes(learning_visible) -> list[str]:
+            classes = ["lingxi-info-card"]
+            if learning_visible == "hidden" or learning_visible is False:
+                classes.append("status-full")
+            return classes
+
         def _on_scene_switch(scene_cn: str):
             hist, frame, status_txt = app.switch_scene(scene_cn)
             title_visible, learning_visible = _panel_visibility()
+            # 切到 package 立刻清掉学习区文案，避免切换瞬间闪一下。
+            if learning_visible == "hidden":
+                learning_md_upd = gr.update(value="", visible=False)
+            else:
+                learning_md_upd = gr.skip()
             return (
                 hist,
                 frame,
                 status_txt,
                 gr.update(visible=title_visible),
                 gr.update(visible=learning_visible),
+                learning_md_upd,
+                gr.update(elem_classes=_status_panel_classes(learning_visible)),
             )
 
         scene_dd.change(
             _on_scene_switch,
             scene_dd,
-            [chat, camera, status, status_title, learning_panel],
+            [chat, camera, status, status_title, learning_panel, learning_md,
+             status_panel],
         )
 
         def _on_aux_mode(choice: str):
@@ -2720,15 +2803,31 @@ def build_app(seed: int = 42) -> gr.Blocks:
                 tts, choice, stop_sig,
                 gr.update(visible=title_visible),
                 gr.update(visible=learning_visible),
+                gr.update(elem_classes=_status_panel_classes(learning_visible)),
             )
 
         timer = gr.Timer(TIMER_INTERVAL_S)  # 只读 latest-frame，不排队补旧帧
         timer.tick(
             _tick_ui, None,
             [chat, camera, status, aux_img, reply_audio, aux_mode, tts_stop_sig,
-             status_title, learning_panel],
+             status_title, learning_panel, status_panel],
             queue=False)
         def _tick_learning():
+            # package：主动清空/隐藏学习区子控件。仅 gr.skip 会留下
+            # 「场景中没有已确认的可学习对象」文案，父列 hidden 不稳时会闪现。
+            if getattr(getattr(app, "spec", None), "key", None) == "package":
+                hide = gr.update(visible=False)
+                return (
+                    gr.update(value="", visible=False),
+                    hide,
+                    hide,
+                    gr.update(value="", visible=False),
+                    hide,
+                    hide,
+                    hide,
+                    hide,
+                    gr.update(value="", visible=False),
+                )
             state = app.learning_panel_ui()
             capturing = state["phase"] == "capturing"
             show_training = state["phase"] in ("training", "passed", "failed")

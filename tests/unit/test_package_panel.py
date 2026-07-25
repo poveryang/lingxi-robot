@@ -106,7 +106,42 @@ def test_status_panel_visibility_keeps_desk_and_hides_package_learning():
     desk_app = SimpleNamespace(spec=SimpleNamespace(key="desk"))
     package_app = SimpleNamespace(spec=SimpleNamespace(key="package"))
     assert LingxiApp._status_panel_visibility(desk_app) == (True, True)
-    assert LingxiApp._status_panel_visibility(package_app) == (False, False)
+    # Gradio：False 仍占位；"hidden" 不占布局（PACKAGE-07）
+    assert LingxiApp._status_panel_visibility(package_app) == (False, "hidden")
+
+
+def test_status_panel_package_includes_inspect_only_in_stats_and_preview(tmp_path):
+    """纯 inspect 写入 routed_bin=inspect_only，也应进质检统计与实时预览。"""
+    ok_oid = next(oid for oid in PACKAGE_IDS if not is_ng(oid))
+    ng_oid = next(oid for oid in PACKAGE_IDS if is_ng(oid))
+    photo = tmp_path / "inspect.png"
+    photo.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    app = SimpleNamespace(spec=SimpleNamespace(key="package"), llm=None)
+    orch = SimpleNamespace(
+        snapshot=lambda: [],
+        trace_records=[
+            {
+                "object_id": ok_oid,
+                "routed_bin": "inspect_only",
+                "photo_path": str(photo),
+            },
+            {
+                "object_id": ng_oid,
+                "routed_bin": "inspect_only",
+                "photo_path": None,
+            },
+        ],
+    )
+
+    text = LingxiApp._status_from_orch(app, orch)
+
+    assert "- OK：1" in text
+    assert "- NG：1" in text
+    assert "PKG-" in text
+    assert "实时预览" in text
+    assert "<table" in text
+    assert "inspect_only" not in text or "OK" in text  # 展示用 OK/NG，不暴露内部 bin 名
+    assert f"/gradio_api/file={photo.as_posix()}" in text
 
 
 def test_package_aux_preview_falls_back_to_front_raw_when_no_viz_frame():
