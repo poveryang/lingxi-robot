@@ -242,7 +242,7 @@ def place_on(session, object_id: str, target_id: str,
              gentle: bool = False) -> SkillResult:
     """把夹持中的物体叠放到另一个可叠放物体上。"""
     from lingxi.scene.world_model import half_height
-    from lingxi.simulation.desk_scene import OBJECT_META
+    from lingxi.scene.catalog import OBJECT_META
 
     if target_id not in session.base_env.objects or \
             "stackable" not in OBJECT_META.get(target_id, {}).get("affordances", []):

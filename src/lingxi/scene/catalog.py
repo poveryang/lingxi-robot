@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import random
+
 # ---------------- 桌面 desk_v4：果冻盒/香蕉/苹果/真实罐头/真实易碎盘 ----------------
 DESK_OBJECTS = {
     # UI-SEM-01-R4：果冻/香蕉=breakable（易破）；盘子=fragile（易碎）；文案严格区分
@@ -55,7 +57,44 @@ CONVEYOR_OBJECTS = {
                         affordances=["container"], position_hint="right"),
 }
 
-OBJECT_META = {**DESK_OBJECTS, **CONVEYOR_OBJECTS}
+PILLBOX_IDS = tuple(f"pillbox_{i:02d}" for i in range(1, 6))
+PILLBOX_NG_SEED = 20260725
+PILLBOX_NG_COUNT = 1
+_PILLBOX_NG_IDS = frozenset(
+    random.Random(PILLBOX_NG_SEED).sample(list(PILLBOX_IDS), k=PILLBOX_NG_COUNT)
+)
+
+PILLBOX_OBJECTS = {
+    **{
+        oid: dict(
+            category="box",
+            color=None,
+            shape="box",
+            affordances=["pickable", "stackable"],
+            weight="light",
+            ng=oid in _PILLBOX_NG_IDS,
+        )
+        for oid in PILLBOX_IDS
+    },
+    "ok_bin_01": dict(
+        category="bin",
+        color="green",
+        shape="box",
+        affordances=["container"],
+        position_hint="left",
+        role="ok_bin",
+    ),
+    "ng_bin_01": dict(
+        category="bin",
+        color="gray",
+        shape="box",
+        affordances=["container"],
+        position_hint="right",
+        role="ng_bin",
+    ),
+}
+
+OBJECT_META = {**DESK_OBJECTS, **CONVEYOR_OBJECTS, **PILLBOX_OBJECTS}
 
 CN_NAMES = {
     "gelatin_box_01": "果冻盒", "banana_01": "香蕉", "apple_01": "苹果",
@@ -66,6 +105,9 @@ CN_NAMES = {
     "part_foam_brick_01": "泡棉块1号", "part_foam_brick_02": "泡棉块2号",
     "part_foam_brick_03": "泡棉块3号",
     "defect_bin_01": "左边的废料盒", "good_bin_01": "右边的成品盒",
+    **{f"pillbox_{i:02d}": f"药盒{i}" for i in range(1, 6)},
+    "ok_bin_01": "OK盒",
+    "ng_bin_01": "NG盒",
 }
 
 # 检测类别名（模型输出的英文 shape）→ 中文，用于面向用户的文案；未知类别原样返回
@@ -86,10 +128,14 @@ UI_BASE_CN = {
     **{f"part_clamp_{i:02d}": "夹钳" for i in range(1, 6)},
     **{f"part_foam_brick_{i:02d}": "泡棉块" for i in range(1, 4)},
     "defect_bin_01": "左侧盒", "good_bin_01": "右侧盒",
+    **{f"pillbox_{i:02d}": "药盒" for i in range(1, 6)},
+    "ok_bin_01": "OK盒",
+    "ng_bin_01": "NG盒",
 }
 # 场景对象列表面板不展示料盒（内部规划/inside 文案仍可用 display_base_name）
 UI_STATUS_HIDDEN_IDS = frozenset({
     "left_bin_01", "right_bin_01", "defect_bin_01", "good_bin_01",
+    "ok_bin_01", "ng_bin_01",
 })
 UI_BASE_EN = {
     "gelatin_box_01": "gelatin-box", "banana_01": "banana", "apple_01": "apple",
@@ -99,6 +145,9 @@ UI_BASE_EN = {
     **{f"part_clamp_{i:02d}": "clamp" for i in range(1, 6)},
     **{f"part_foam_brick_{i:02d}": "foam-brick" for i in range(1, 4)},
     "defect_bin_01": "left-bin", "good_bin_01": "right-bin",
+    **{f"pillbox_{i:02d}": "pillbox" for i in range(1, 6)},
+    "ok_bin_01": "ok-bin",
+    "ng_bin_01": "ng-bin",
 }
 EN_SHAPES = {
     "box": "box", "gelatin_box": "gelatin-box", "banana": "banana", "apple": "apple",
@@ -197,6 +246,11 @@ def object_display_tags(object_id: str, attributes: dict | None = None) -> list[
     if attrs.get("ui_label") == "OVD/未学会" or attrs.get("ovd"):
         tags.append("OVD/未学会")
     return tags
+
+
+def is_ng(object_id: str) -> bool:
+    """查询对象是否为隐藏 NG 标签（仅供策略分流，不进入 UI 文案）。"""
+    return bool(OBJECT_META.get(object_id, {}).get("ng", False))
 
 
 # ---------------- 运行时属性覆盖层（对话教属性） ----------------

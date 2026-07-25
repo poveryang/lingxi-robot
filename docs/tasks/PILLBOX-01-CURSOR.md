@@ -81,8 +81,39 @@
 ## 交付段（Cursor 回写）
 
 - 选盒 spike 结果（各候选 5/N + 选定 + 理由）：
+  - 证据文件：`artifacts/logs/pillbox/pillbox_spike_20260725_100928.json`（latest 同步到 `pillbox_spike_latest.json`）。
+  - 本轮动作口径已改为 `pick_then_place_in_ok_bin`（不再用 `place_on`）。
+  - 候选 `004_sugar_box`：pick=1/5，pick+place_in=1/5。
+  - 候选 `008_pudding_box`：pick=5/5，pick+place_in=5/5。
+  - 候选 `009_gelatin_box`：pick=5/5，pick+place_in=4/5（第 5 次 `place_in` 下降段规划失败）。
+  - 最终选定 `008_pudding_box`：成功率最高（5/5），且药盒形态分最高（0.99097），继续冻结为默认药盒资产。
 - 场景装配摘要（两盘/5盒位置、相机构图）+ 预览图路径：
+  - 新静态场景 `pillbox` / `PillboxSort-v1`，`perception="groundtruth"`，`env_kwargs={"wrist_camera": True}`。
+  - 两目标容器改为料盒：`ok_bin_01`（绿色）at `(0.12, -0.34)`，`ng_bin_01`（灰色）at `(0.12, 0.34)`。
+  - 料盒几何复用现有 `DeskCollaborationEnv._build_bin`，容器判据复用 `world_model` 既有 `container` 路径（`CONTAINER_IDS` + `containment_of`）。
+  - 中央 5 盒：`pillbox_01..05` 固定簇状布局（`(-0.02,0.0)`, `(0.08,-0.1)`, `(0.08,0.1)`, `(-0.1,-0.1)`, `(-0.1,0.1)`）。
+  - 相机新构图（未复用 desk 冻结视角）：front `eye=(0.62,-0.05,0.70) target=(0.02,0.0,0.05)`；render `eye=(1.02,-0.66,0.84) target=(0.02,0.0,0.06)`；腕相机沿用手眼挂载参数。
+  - 预览图：`artifacts/images/pillbox/pillbox_scene_preview_20260725_100928.png`。
 - `ng` 实现（几个、seed、is_ng、视觉记号做没做）：
+  - 在 `catalog` 增加 `pillbox_01..05`，用 seed=`20260725` 确定性抽样 `PILLBOX_NG_COUNT=1`。
+  - 当前 `ng=True`：`pillbox_03`；其余为 `False`。
+  - 新增只读查询：`is_ng(object_id)`。
+  - 隐藏性：`ng` 不进入 `physical_attributes` 输出，`snapshot` 的 `attributes` 不含 `ng`（单测已覆盖）。
+  - 视觉记号：本卡未做。原因是避免加跟随 visual actor 干扰抓取/稳定性判据，先以隐藏标签满足 REQ-01 第一阶段。
+- 真实循环动图证据（pick→place_in）：
+  - 脚本：`scripts/pillbox_pick_place_demo.py`（真实仿真执行，未伪造/加速）。
+  - 动图（短 mp4）：`artifacts/videos/pillbox/pick_place_in_ok_bin_20260725_102038.mp4`。
+  - 本次循环结果：`pick(pillbox_01)` 成功，`place_in(ok_bin_01)` 成功（证据：`artifacts/logs/pillbox/pick_place_demo_20260725_102038.json`，latest 同步到 `pick_place_demo_latest.json`）。
 - 实际修改/新增文件：
+  - 新增：`src/lingxi/simulation/pillbox_scene.py`
+  - 新增：`scripts/spike_pillbox_grasp.py`
+  - 新增：`scripts/pillbox_pick_place_demo.py`
+  - 新增：`tests/unit/test_pillbox_scene.py`
+  - 修改：`src/lingxi/scene/registry.py`（注册 `pillbox` SceneSpec + build_scene 导入）
+  - 修改：`src/lingxi/scene/catalog.py`（`PILLBOX_OBJECTS`、`ng`、`is_ng`、中英文名称、`ok/ng` 目标改为 container）
+  - 修改：`src/lingxi/skills/core.py`（沿用前序修复：`place_on` 预检查改读全局 `catalog.OBJECT_META`）
 - 纯单测结果 + `uv run pytest -q`：
+  - `uv run pytest -q tests/unit/test_pillbox_scene.py`：4 passed（本轮 ng=1 断言已同步）。
+  - `uv run pytest -q`：377 passed, 58 deselected, 5 warnings（全绿，未回退既有场景测试）。
 - 遗留/待 Fable5 决策：
+  - 本卡此前“凹盘 + `place_on` 后验误报”遗留已消除（目标改为 container，路由改为 `place_in`，不再依赖 `concave_plate_stability` 兜底）。

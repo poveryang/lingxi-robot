@@ -55,6 +55,20 @@ SCENES: dict[str, SceneSpec] = {
         pickup_zone={"x_min": -0.12, "x_max": 0.28, "y_min": -0.08, "y_max": 0.08},
         env_kwargs={"layout": "v2"},
     ),
+    "pillbox": SceneSpec(
+        key="pillbox",
+        env_id="PillboxSort-v1",
+        cn_name="药盒质检分拣",
+        description=(
+            "药盒分拣场景：左右两个料盒（OK 盒、NG 盒），中间摆放 5 个药盒替身。"
+            "分拣演示仅使用隐藏 ng 标签，不声称视觉直接识别 NG。"
+        ),
+        ui_hint="试试：把中间的药盒放到 OK 盒或 NG 盒。",
+        continuous=False,
+        narration="concise",
+        perception="groundtruth",
+        env_kwargs={"wrist_camera": True},
+    ),
 }
 
 
@@ -64,6 +78,7 @@ def build_scene(key: str, seed: int = 42, **extra_env_kwargs):
 
     import lingxi.simulation.conveyor_scene  # noqa: F401 - 注册环境
     import lingxi.simulation.desk_scene  # noqa: F401
+    import lingxi.simulation.pillbox_scene  # noqa: F401
     from lingxi.execution.session import RobotSession
 
     spec = SCENES[key]

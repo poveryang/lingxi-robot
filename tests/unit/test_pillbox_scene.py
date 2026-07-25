@@ -1,0 +1,100 @@
+"""PILLBOX-01：药盒场景注册、隐藏 ng 属性与可达性断言。"""
+
+from __future__ import annotations
+
+import numpy as np
+import sapien
+
+from lingxi.scene.catalog import OBJECT_META, PILLBOX_IDS, PILLBOX_NG_COUNT, is_ng
+from lingxi.scene.registry import SCENES, build_scene
+from lingxi.scene.world_model import CONTAINER_IDS
+from lingxi.simulation.pillbox_scene import BIN_DROP_POINTS, NG_BIN_ID, OK_BIN_ID
+from lingxi.skills.core import CARRY_Z, RELEASE_Z, _compute_grasp_pose
+
+
+def _ik_ok(session, pose: sapien.Pose) -> bool:
+    result = session.planner.move_to_pose_with_screw(pose, dry_run=True)
+    if result != -1:
+        return True
+    result = session.planner.move_to_pose_with_RRTConnect(pose, dry_run=True)
+    return result != -1
+
+
+def test_scene_registry_and_build_scene():
+    spec = SCENES["pillbox"]
+    assert spec.env_id == "PillboxSort-v1"
+    assert spec.continuous is False
+    assert spec.perception == "groundtruth"
+    assert spec.env_kwargs["wrist_camera"] is True
+
+    built_spec, env, session = build_scene("pillbox", seed=42)
+    try:
+        assert built_spec.key == "pillbox"
+        assert set(env.unwrapped.objects) == {
+            OK_BIN_ID,
+            NG_BIN_ID,
+            *PILLBOX_IDS,
+        }
+        snapshot = session.world.snapshot()
+        ids = {row["id"] for row in snapshot}
+        assert ids == {OK_BIN_ID, NG_BIN_ID, *PILLBOX_IDS}
+        assert OK_BIN_ID in CONTAINER_IDS
+        assert NG_BIN_ID in CONTAINER_IDS
+    finally:
+        env.close()
+
+
+def test_catalog_ng_property_and_query():
+    ng_ids = [oid for oid in PILLBOX_IDS if is_ng(oid)]
+    assert len(ng_ids) == PILLBOX_NG_COUNT
+    assert len(ng_ids) == 1
+    for oid in PILLBOX_IDS:
+        assert OBJECT_META[oid]["category"] == "box"
+        assert "pickable" in OBJECT_META[oid]["affordances"]
+        assert OBJECT_META[oid]["ng"] is is_ng(oid)
+    assert OBJECT_META[OK_BIN_ID]["category"] == "bin"
+    assert OBJECT_META[NG_BIN_ID]["category"] == "bin"
+    assert "container" in OBJECT_META[OK_BIN_ID]["affordances"]
+    assert "container" in OBJECT_META[NG_BIN_ID]["affordances"]
+
+
+def test_ng_hidden_from_snapshot_attributes():
+    _, env, session = build_scene("pillbox", seed=42)
+    try:
+        snapshot = session.world.snapshot()
+        rows = {row["id"]: row for row in snapshot}
+        for oid in PILLBOX_IDS:
+            assert "ng" not in rows[oid]["attributes"]
+    finally:
+        env.close()
+
+
+def test_pillbox_and_bin_drop_points_reachable():
+    _, env, session = build_scene("pillbox", seed=42)
+    try:
+        base = env.unwrapped
+        tcp_q = base.agent.tcp.pose.sp.q
+
+        for oid in PILLBOX_IDS:
+            grasp = _compute_grasp_pose(session, base.objects[oid])
+            reach = sapien.Pose(
+                [float(grasp.p[0]), float(grasp.p[1]), float(grasp.p[2] + 0.08)],
+                grasp.q,
+            )
+            assert _ik_ok(session, reach), oid
+            assert _ik_ok(session, grasp), oid
+
+        for bin_id, points in BIN_DROP_POINTS.items():
+            for x, y in points:
+                over = sapien.Pose([x, y, CARRY_Z], tcp_q)
+                rel = sapien.Pose([x, y, RELEASE_Z], tcp_q)
+                assert _ik_ok(session, over), (bin_id, "over", x, y)
+                assert _ik_ok(session, rel), (bin_id, "release", x, y)
+
+        # 保底几何约束：各点到机械臂基座半径在 pick 预检阈值内
+        base_xy = np.asarray(base.agent.robot.pose.sp.p[:2], dtype=float)
+        for oid in PILLBOX_IDS:
+            xy = np.asarray(base.objects[oid].pose.sp.p[:2], dtype=float)
+            assert np.linalg.norm(xy - base_xy) <= 0.82
+    finally:
+        env.close()
