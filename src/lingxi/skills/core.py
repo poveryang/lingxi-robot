@@ -190,29 +190,30 @@ def _free_spot_in_bin(session, object_id: str, target_id: str, bin_pos) -> tuple
         if is_point_in_bin(p, bin_pos, top_z=top_z, extents=extents):
             occupied.append(p)
 
-    # 优先挑“空位且 IK 可达”的释放点，避免挑到几何上可放但规划不可达的位置。
+    # 优先挑“离基座近 + screw 可达”的释放点：远角点会逼出超长 screw 轨迹。
     tcp_q = session.base_env.agent.tcp.pose.sp.q
-
-    def _ik_ok(pose: sapien.Pose) -> bool:
-        r = session.planner.move_to_pose_with_screw(pose, dry_run=True)
-        if r != -1:
-            return True
-        r = session.planner.move_to_pose_with_RRTConnect(pose, dry_run=True)
-        return r != -1
+    base_xy = np.asarray(session.base_env.agent.robot.pose.sp.p[:2], dtype=float)
 
     def _spot_reachable(x: float, y: float) -> bool:
-        return _ik_ok(sapien.Pose([x, y, CARRY_Z], tcp_q)) and _ik_ok(
-            sapien.Pose([x, y, RELEASE_Z], tcp_q)
+        return (
+            session.pose_reachable(sapien.Pose([x, y, CARRY_Z], tcp_q), allow_rrt=False)
+            and session.pose_reachable(
+                sapien.Pose([x, y, RELEASE_Z], tcp_q), allow_rrt=False
+            )
         )
 
     xn, xp, yn, yp = extents
+    candidates: list[tuple[float, float, float]] = []
     for dx, dy in spots:
         if not (-xn <= dx <= xp and -yn <= dy <= yp):
             continue
-        x, y = bin_pos[0] + dx, bin_pos[1] + dy
-        if all(np.hypot(x - p[0], y - p[1]) > 0.045 for p in occupied) and _spot_reachable(
-            float(x), float(y)
-        ):
+        x, y = float(bin_pos[0] + dx), float(bin_pos[1] + dy)
+        if all(np.hypot(x - p[0], y - p[1]) > 0.045 for p in occupied):
+            dist = float(np.hypot(x - base_xy[0], y - base_xy[1]))
+            candidates.append((dist, x, y))
+    candidates.sort(key=lambda t: t[0])
+    for _, x, y in candidates:
+        if _spot_reachable(x, y):
             return x, y
     # 所有候选都不可用时退回中心，由上层 place_in 如实记录失败。
     return float(bin_pos[0]), float(bin_pos[1])

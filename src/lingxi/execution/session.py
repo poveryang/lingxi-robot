@@ -8,12 +8,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import threading
 import time
 from collections import deque
 from pathlib import Path
 from queue import Empty, Full, Queue
-from typing import Optional
+from typing import Any, Optional
 from uuid import uuid4
 
 import cv2
@@ -23,6 +25,7 @@ import sapien
 from mani_skill.examples.motionplanning.panda.motionplanner import (
     PandaArmMotionPlanningSolver,
 )
+from mani_skill.utils.structs.pose import to_sapien_pose
 
 from lingxi.scene.world_model import WorldModel
 from lingxi.skills.base import ControlHandle
@@ -35,6 +38,12 @@ from lingxi.video import (
 )
 
 OPEN, CLOSED = 1, -1
+
+# mplib plan_screw 默认 qpos_step=0.1：近工作空间边缘会走出数百～上千航点，
+# 观感极慢（package 场景 OK/NG 盒角实测 screw n≈340–800）。先粗后细。
+_SCREW_QPOS_STEPS = (0.25, 0.15, 0.10)
+# 单段轨迹航点软上限；超出则优先换策略 / 降采样，避免单次 place_in 三千步。
+_MAX_TRAJ_WAYPOINTS = 220
 
 
 class JpegFrameBuffer:
@@ -163,6 +172,8 @@ class RobotSession:
         self.total_steps = 0
         # 步间监听器（编排器挂载快照刷新等；在机器人线程内调用，可安全读 env）
         self.step_listeners: list = []
+        # 运动规划监听器：每次 plan 结束回调 dict（method/n_waypoints/ms/ok…）
+        self.motion_listeners: list = []
         # 故障注入队列（失败恢复演示用，如 "grasp_miss"）
         self.fault_queue: list[str] = []
         # UI 只读 latest-frame：短锁交换引用，永不在 UI 线程 render。
@@ -291,6 +302,129 @@ class RobotSession:
         n_arm = len(self.planner.planner.joint_vel_limits)
         return self.base_env.agent.robot.get_qpos()[0, :n_arm].cpu().numpy()
 
+    def _emit_motion(self, record: dict[str, Any]) -> None:
+        for fn in self.motion_listeners:
+            try:
+                fn(record)
+            except Exception:  # noqa: BLE001 - 监听器不得打断运动主路径
+                pass
+
+    @staticmethod
+    def _downsample_traj(result: dict, max_n: int) -> dict:
+        pos = result["position"]
+        n = int(pos.shape[0])
+        if n <= max_n:
+            return result
+        idx = np.unique(np.linspace(0, n - 1, num=max_n, dtype=int))
+        if idx[-1] != n - 1:
+            idx = np.append(idx, n - 1)
+        out = dict(result)
+        out["position"] = pos[idx]
+        for key in ("velocity", "acceleration", "time"):
+            if key in result and hasattr(result[key], "__getitem__"):
+                try:
+                    out[key] = result[key][idx]
+                except Exception:  # noqa: BLE001
+                    pass
+        return out
+
+    def plan_to_pose(
+        self,
+        pose: sapien.Pose,
+        *,
+        allow_rrt: bool = True,
+        max_waypoints: int = _MAX_TRAJ_WAYPOINTS,
+    ) -> tuple[Optional[dict], dict[str, Any]]:
+        """dry-run 规划到目标 TCP。返回 (result|None, meta)。
+
+        优先粗步长 screw（短轨迹），再细步长，最后 RRT；屏蔽 mplib/ManiSkill
+        的 stdout（"screw plan failed" / "IK Failed!…"），改由 meta/监听器上报。
+        """
+        pose = to_sapien_pose(pose)
+        t_pose = self.planner._transform_pose_for_planning(pose)
+        goal = np.concatenate([np.asarray(t_pose.p, dtype=float),
+                               np.asarray(t_pose.q, dtype=float)])
+        qpos = self.planner.robot.get_qpos().cpu().numpy()[0]
+        time_step = float(self.planner.base_env.control_timestep)
+        use_pc = bool(self.planner.use_point_cloud)
+        t0 = time.perf_counter()
+        meta: dict[str, Any] = {
+            "ok": False,
+            "method": None,
+            "n_waypoints": 0,
+            "qpos_step": None,
+            "ms": 0.0,
+            "status": "init",
+            "downsampled": False,
+        }
+
+        best_long: Optional[tuple[dict, str, float]] = None
+        with contextlib.redirect_stdout(io.StringIO()):
+            for step in _SCREW_QPOS_STEPS:
+                result = self.planner.planner.plan_screw(
+                    goal,
+                    qpos,
+                    qpos_step=float(step),
+                    time_step=time_step,
+                    use_point_cloud=use_pc,
+                )
+                status = result.get("status", "unknown")
+                if status != "Success":
+                    meta["status"] = str(status)
+                    continue
+                n = int(result["position"].shape[0])
+                method = f"screw@{step:g}"
+                if n <= max_waypoints:
+                    meta.update(
+                        ok=True, method=method, n_waypoints=n,
+                        qpos_step=float(step), status="Success",
+                        ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    self._emit_motion(dict(meta))
+                    return result, meta
+                if best_long is None or n < best_long[0]["position"].shape[0]:
+                    best_long = (result, method, float(step))
+
+            if allow_rrt:
+                result = self.planner.move_to_pose_with_RRTConnect(
+                    pose, dry_run=True)
+                if result != -1:
+                    n = int(result["position"].shape[0])
+                    method = "rrt"
+                    if n > max_waypoints:
+                        result = self._downsample_traj(result, max_waypoints)
+                        meta["downsampled"] = True
+                        n = int(result["position"].shape[0])
+                    meta.update(
+                        ok=True, method=method, n_waypoints=n,
+                        status="Success",
+                        ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    self._emit_motion(dict(meta))
+                    return result, meta
+                meta["status"] = "rrt_failed"
+
+        if best_long is not None:
+            result, method, step = best_long
+            result = self._downsample_traj(result, max_waypoints)
+            n = int(result["position"].shape[0])
+            meta.update(
+                ok=True, method=method, n_waypoints=n, qpos_step=step,
+                status="Success", downsampled=True,
+                ms=(time.perf_counter() - t0) * 1000.0,
+            )
+            self._emit_motion(dict(meta))
+            return result, meta
+
+        meta["ms"] = (time.perf_counter() - t0) * 1000.0
+        self._emit_motion(dict(meta))
+        return None, meta
+
+    def pose_reachable(self, pose: sapien.Pose, *, allow_rrt: bool = False) -> bool:
+        """盒内选点等预检：默认只用 screw，避免对每个候选跑 RRT。"""
+        result, _ = self.plan_to_pose(pose, allow_rrt=allow_rrt)
+        return result is not None
+
     # ---------------- 运动原语（全部可步进） ----------------
     def move_to_pose(self, pose: sapien.Pose, refine_steps: int = 0,
                      slow: int = 1) -> bool:
@@ -298,11 +432,9 @@ class RobotSession:
 
         slow>1：每个轨迹点保持 slow 个仿真步——轻放模式（易碎品）用它把
         下放段真实减速，观感与物理都更稳。"""
-        result = self.planner.move_to_pose_with_screw(pose, dry_run=True)
-        if result == -1:
-            result = self.planner.move_to_pose_with_RRTConnect(pose, dry_run=True)
-            if result == -1:
-                return False
+        result, _meta = self.plan_to_pose(pose, allow_rrt=True)
+        if result is None:
+            return False
         n = result["position"].shape[0]
         for i in range(n + refine_steps):
             qpos = result["position"][min(i, n - 1)]

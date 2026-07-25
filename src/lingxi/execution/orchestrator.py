@@ -138,8 +138,22 @@ class Orchestrator:
         self._enroll_thread: Optional[threading.Thread] = None
         self._enroll_cancel = threading.Event()
         session.step_listeners.append(self._refresh_snapshot)
+        session.motion_listeners.append(self._on_motion_plan)
         if auto_start:
             self.start()
+
+    def _on_motion_plan(self, meta: dict) -> None:
+        """把 mplib/screw/RRT 规划结果写入 session JSONL（替代刷屏的 stdout）。"""
+        self._log({
+            "type": "motion_plan",
+            "ok": bool(meta.get("ok")),
+            "method": meta.get("method"),
+            "n_waypoints": meta.get("n_waypoints"),
+            "qpos_step": meta.get("qpos_step"),
+            "ms": meta.get("ms"),
+            "status": meta.get("status"),
+            "downsampled": bool(meta.get("downsampled")),
+        })
 
     # ---------------- 快照（跨线程安全读） ----------------
     def _filter_snapshot(self, snap: list[dict]) -> list[dict]:
@@ -1089,5 +1103,7 @@ class Orchestrator:
             self._monitor_thread.join(30)
         if self._refresh_snapshot in self.session.step_listeners:
             self.session.step_listeners.remove(self._refresh_snapshot)  # 防重建后泄漏
+        if self._on_motion_plan in self.session.motion_listeners:
+            self.session.motion_listeners.remove(self._on_motion_plan)
         if self.logger and self._owns_logger:
             self.logger.close()
