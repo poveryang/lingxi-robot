@@ -35,6 +35,7 @@ from lingxi.obs import new_session_logger
 from lingxi.video import UI_IMAGE_FORMAT, UI_TIMER_INTERVAL_S
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+PACKAGE_IMAGE_DIR = (REPO_ROOT / "artifacts" / "images" / "package").resolve()
 
 STATE_CN = {"idle": "空闲", "executing": "执行中", "monitoring": "监控中",
             "paused": "已暂停", "cancelling": "取消中"}
@@ -709,6 +710,12 @@ class LingxiApp:
             self._chat_tick_version = version
             return newest_turns_first(list(self.chat_log))
 
+    def _status_panel_visibility(self) -> tuple[bool, bool]:
+        """右栏标题/在线学习可见性：package 隐藏，其余场景保持原样。"""
+        scene_key = getattr(getattr(self, "spec", None), "key", "desk")
+        package_mode = scene_key == "package"
+        return (not package_mode, not package_mode)
+
     # ---------------- 画面与状态（纯只读，同代原子） ----------------
     def _status_from_orch(self, orch) -> str:
         """右栏只返回场景对象；机器人状态、持续任务、OVD 技术态不在 UI 展示。"""
@@ -843,7 +850,7 @@ class LingxiApp:
                 gallery_rows.append("</table>")
                 gallery = "\n".join(gallery_rows)
             else:
-                gallery = "暂无腕拍照片（处理完成且生成照片后显示）。"
+                gallery = "暂无实时预览（处理完成且生成照片后显示）。"
 
             body = (
                 "**质检统计**\n"
@@ -851,7 +858,7 @@ class LingxiApp:
                 f"- NG：{summary['ng_count']}\n\n"
                 "**逐件追溯（系统分配编号）**\n"
                 f"{chr(10).join(row_lines)}\n\n"
-                "**腕拍照片（2列×3行）**\n"
+                "**实时预览**\n"
                 f"{gallery}"
             )
         else:
@@ -886,7 +893,15 @@ class LingxiApp:
         status = self._status_from_orch(orch)
         viz = getattr(session.world, "viz_frame", None)
         # viz_frame 已在锁内 copy；此处仅做展示层横→纵重组，不触发感知/渲染
-        percep = compose_rgbd_vertical(viz() if viz else None)
+        viz_frame = viz() if callable(viz) else None
+        percep = compose_rgbd_vertical(viz_frame)
+        # package 场景默认 groundtruth，无 viz_frame；回退到所有者线程缓存的前置原始 RGB-D。
+        if percep is None and getattr(getattr(self, "spec", None), "key", "") == "package":
+            front_getter = getattr(session, "get_front_rgbd_preview_view", None)
+            if callable(front_getter):
+                front_preview, pgen = front_getter()
+                if pgen == gen:
+                    percep = front_preview
         if not self._read_still_current(gen, session, orch):
             return None, "场景切换中……", None
         return frame, status, percep
@@ -2514,6 +2529,18 @@ def build_app(seed: int = 42) -> gr.Blocks:
     # Blocks 创建前显式安装；import 本模块不会改 gradio.route_utils
     install_gradio_delete_cache_patch()
     app = LingxiApp(seed=seed)
+
+    def _panel_visibility() -> tuple[bool, bool]:
+        fn = getattr(app, "_status_panel_visibility", None)
+        if callable(fn):
+            try:
+                value = fn()
+            except Exception:  # noqa: BLE001 - UI 构建与定时器刷新都需要稳健兜底
+                value = None
+            if isinstance(value, (tuple, list)) and len(value) == 2:
+                return bool(value[0]), bool(value[1])
+        return True, True
+
     with gr.Blocks(
         title=APP_TITLE,
         delete_cache=DELETE_CACHE,
@@ -2559,12 +2586,18 @@ def build_app(seed: int = 42) -> gr.Blocks:
                     elem_id="aux-preview",
                     buttons=[],
                 )
+            show_status_title, show_learning_panel = _panel_visibility()
             with gr.Column(scale=2, elem_id="status-panel",
                            elem_classes=["lingxi-info-card"]):
-                gr.Markdown("### 场景对象", elem_id="status-card-title")
+                status_title = gr.Markdown(
+                    "### 场景对象",
+                    elem_id="status-card-title",
+                    visible=show_status_title,
+                )
                 status = gr.Markdown(app.status_text(), elem_id="status-md")
                 initial_learning = app.learning_panel_ui()
-                with gr.Column(elem_id="learning-panel"):
+                with gr.Column(elem_id="learning-panel",
+                               visible=show_learning_panel) as learning_panel:
                     with gr.Row(elem_id="learning-head", elem_classes=["learning-head"]):
                         gr.Markdown("### 在线学习", elem_id="learning-title")
                     with gr.Row(elem_id="learning-object-row"):
@@ -2654,7 +2687,23 @@ def build_app(seed: int = 42) -> gr.Blocks:
         b_recollect.click(app.btn_enroll_recollect, None, chat)
         learning_targets.input(
             app.select_learning_target, learning_targets, None, queue=False)
-        scene_dd.change(app.switch_scene, scene_dd, [chat, camera, status])
+
+        def _on_scene_switch(scene_cn: str):
+            hist, frame, status_txt = app.switch_scene(scene_cn)
+            title_visible, learning_visible = _panel_visibility()
+            return (
+                hist,
+                frame,
+                status_txt,
+                gr.update(visible=title_visible),
+                gr.update(visible=learning_visible),
+            )
+
+        scene_dd.change(
+            _on_scene_switch,
+            scene_dd,
+            [chat, camera, status, status_title, learning_panel],
+        )
 
         def _on_aux_mode(choice: str):
             img, label, choice_out = app.set_aux_mode(choice)
@@ -2664,16 +2713,20 @@ def build_app(seed: int = 42) -> gr.Blocks:
 
         def _tick_ui():
             hist, frame, status_txt, aux, tts, label, choice, stop_sig = app.tick()
+            title_visible, learning_visible = _panel_visibility()
             return (
                 hist, frame, status_txt,
                 gr.update(value=aux, label=label),
                 tts, choice, stop_sig,
+                gr.update(visible=title_visible),
+                gr.update(visible=learning_visible),
             )
 
         timer = gr.Timer(TIMER_INTERVAL_S)  # 只读 latest-frame，不排队补旧帧
         timer.tick(
             _tick_ui, None,
-            [chat, camera, status, aux_img, reply_audio, aux_mode, tts_stop_sig],
+            [chat, camera, status, aux_img, reply_audio, aux_mode, tts_stop_sig,
+             status_title, learning_panel],
             queue=False)
         def _tick_learning():
             state = app.learning_panel_ui()
@@ -2714,7 +2767,12 @@ def build_app(seed: int = 42) -> gr.Blocks:
 
 def launch_kwargs() -> dict:
     """供 run_ui / __main__ 显式传入 Gradio 6 launch 的 css/head（优先于 Blocks 弃用参数）。"""
-    return {"css": UI_CSS, "head": UI_HEAD}
+    return {
+        "css": UI_CSS,
+        "head": UI_HEAD,
+        # 仅放行质检图片目录，支持 /gradio_api/file=... 读取腕拍图，不放大到仓库根。
+        "allowed_paths": [str(PACKAGE_IMAGE_DIR)],
+    }
 
 
 if __name__ == "__main__":

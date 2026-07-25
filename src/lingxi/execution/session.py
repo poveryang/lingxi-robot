@@ -170,8 +170,10 @@ class RobotSession:
         self._frame_lock = threading.Lock()
         self.last_frame: Optional[np.ndarray] = None
         self.last_wrist_frame: Optional[np.ndarray] = None
+        self.last_front_rgbd_preview: Optional[np.ndarray] = None
         # 腕部帧与 scene_generation 绑定；generation 被外部直接改写时仍可防串场。
         self._wrist_frame_generation: int = -1
+        self._front_preview_generation: int = -1
         self.scene_generation: int = 0
 
     def inject_fault(self, name: str):
@@ -199,7 +201,9 @@ class RobotSession:
             self.scene_generation += 1
             self.last_frame = None
             self.last_wrist_frame = None
+            self.last_front_rgbd_preview = None
             self._wrist_frame_generation = -1
+            self._front_preview_generation = -1
             return self.scene_generation
 
     def capture_frame(self):
@@ -211,12 +215,18 @@ class RobotSession:
         # 腕部 RGB-D 预览：与主画面同代发布；无检测/分割叠加。
         from lingxi.perception.enrollment import capture_hand_rgbd_preview
         wrist = capture_hand_rgbd_preview(self.env)
+        try:
+            front_preview = capture_hand_rgbd_preview(self.env, camera_name="front_camera")
+        except Exception:  # noqa: BLE001 - 缺失/桩相机能力时降级为空，不影响主链路
+            front_preview = None
         if self._recording_due(time.monotonic()):
             self.frames.append(frame)
         with self._frame_lock:
             self.last_frame = frame
             self.last_wrist_frame = wrist
+            self.last_front_rgbd_preview = front_preview
             self._wrist_frame_generation = self.scene_generation
+            self._front_preview_generation = self.scene_generation
             # generation 与 frame 同锁发布，避免 TOCTOU
 
     def _recording_due(self, now: float) -> bool:
@@ -257,6 +267,16 @@ class RobotSession:
             ):
                 return None, self.scene_generation
             return self.last_wrist_frame, self.scene_generation
+
+    def get_front_rgbd_preview_view(self) -> tuple[Optional[np.ndarray], int]:
+        """任意线程只读：原子返回 (前置 RGB-D 竖图, generation)，不触发 env。"""
+        with self._frame_lock:
+            if (
+                self.last_front_rgbd_preview is None
+                or self._front_preview_generation != self.scene_generation
+            ):
+                return None, self.scene_generation
+            return self.last_front_rgbd_preview, self.scene_generation
 
     def get_last_frame(self) -> Optional[np.ndarray]:
         """任意线程只读：短锁取最新帧引用（不触发 render）。"""

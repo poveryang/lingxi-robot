@@ -21,6 +21,7 @@ from lingxi.ui.app import (
     GLOBAL_VIEW_MAX_H,
     GLOBAL_VIEW_MAX_W,
     MAIN_GRID_BREAKPOINT_PX,
+    PACKAGE_IMAGE_DIR,
     PTT_CAPABLE,
     PTT_MODE,
     STATUS_COL_MAX_W,
@@ -468,6 +469,7 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
         "recollect": False,
     }
     fake_app.switch_scene = MagicMock()
+    fake_app._status_panel_visibility.return_value = (True, True)
     fake_app.tick.return_value = (
         [], None, "s", aux_empty_frame(), ui_app.gr.skip(),
         AUX_LABELS[AUX_MODE_RGBD], "前置相机",
@@ -504,6 +506,7 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
     lk = launch_kwargs()
     assert lk["css"] is UI_CSS
     assert lk["head"] is UI_HEAD
+    assert lk["allowed_paths"] == [str(PACKAGE_IMAGE_DIR)]
 
     # 相机仍只有一个实际预览组件；点云只在在线学习卡出现
     assert recorded["image_ids"] == ["global-view", "aux-preview", "learning-cloud"]

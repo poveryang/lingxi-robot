@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections import deque
 from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
 
 from lingxi.scene.catalog import PACKAGE_IDS, is_ng
 from lingxi.ui.app import LingxiApp
@@ -60,7 +63,9 @@ def test_status_panel_package_includes_counts_trace_id_and_ng():
     assert f"{ok_trace_id}：OK" in text
     assert f"{ng_trace_id}：NG" in text
     assert "逐件追溯（系统分配编号）" in text
-    assert "腕拍照片（2列×3行）" in text
+    assert "实时预览" in text
+    assert "场景对象" not in text
+    assert "在线学习" not in text
     assert "<table" in text
 
 
@@ -73,7 +78,7 @@ def test_status_panel_package_without_trace_data_shows_placeholder():
     assert "- OK：0" in text
     assert "- NG：0" in text
     assert "暂无已处理成品盒" in text
-    assert "暂无腕拍照片" in text
+    assert "暂无实时预览" in text
 
 
 def test_status_panel_package_reads_bounded_deque_records():
@@ -95,3 +100,34 @@ def test_status_panel_package_reads_bounded_deque_records():
     text = LingxiApp._status_from_orch(app, orch)
     assert "- NG：1" in text
     assert "PKG-" in text
+
+
+def test_status_panel_visibility_keeps_desk_and_hides_package_learning():
+    desk_app = SimpleNamespace(spec=SimpleNamespace(key="desk"))
+    package_app = SimpleNamespace(spec=SimpleNamespace(key="package"))
+    assert LingxiApp._status_panel_visibility(desk_app) == (True, True)
+    assert LingxiApp._status_panel_visibility(package_app) == (False, False)
+
+
+def test_package_aux_preview_falls_back_to_front_raw_when_no_viz_frame():
+    app = LingxiApp.__new__(LingxiApp)
+    app.spec = SimpleNamespace(key="package")
+    app._status_from_orch = MagicMock(return_value="ok")  # type: ignore[method-assign]
+    app._read_still_current = MagicMock(return_value=True)  # type: ignore[method-assign]
+
+    frame = np.zeros((24, 32, 3), dtype=np.uint8)
+    front_preview = np.full((48, 32, 3), 9, dtype=np.uint8)
+    session = SimpleNamespace(
+        get_frame_view=lambda: (frame, 5),
+        get_front_rgbd_preview_view=lambda: (front_preview, 5),
+        world=SimpleNamespace(),
+    )
+    orch = SimpleNamespace()
+    app._capture_read_refs = MagicMock(  # type: ignore[method-assign]
+        return_value=("ok", 5, session, orch, None)
+    )
+
+    out_frame, out_status, out_percep = app._read_view_bundle()
+    assert out_status == "ok"
+    assert out_frame is frame
+    assert out_percep is front_preview
