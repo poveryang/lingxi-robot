@@ -29,6 +29,12 @@ BIN_TOP_Z = 2 * BIN_FLOOR_HALF_H + 2 * BIN_WALL_HALF_H  # 壁沿高度（桌面�
 CONVEYOR_BIN_INNER_HALF = 0.12
 CONVEYOR_BIN_TOP_Z = 2 * BIN_FLOOR_HALF_H + 2 * 0.045
 CONVEYOR_BIN_IDS = frozenset({"defect_bin_01", "good_bin_01"})
+PILLBOX_BIN_EXTENTS = {
+    "ok_bin_01": (0.115, 0.115, 0.095, 0.095),
+    "ng_bin_01": (0.115, 0.115, 0.095, 0.095),
+}
+# 仅用于 place_in 的释放网格上界（保守取值提升 IK 可达稳定性，不影响真实内腔判定）。
+PILLBOX_RELEASE_GRID_HALF = 0.095
 
 
 def bin_geom(bin_id: str, inner_half: float | None = None) -> tuple[float, float]:
@@ -37,6 +43,8 @@ def bin_geom(bin_id: str, inner_half: float | None = None) -> tuple[float, float
     if bin_id in CONVEYOR_BIN_IDS:
         half = CONVEYOR_BIN_INNER_HALF if inner_half is None else float(inner_half)
         return half, CONVEYOR_BIN_TOP_Z
+    if bin_id in PILLBOX_BIN_EXTENTS:
+        return PILLBOX_RELEASE_GRID_HALF, BIN_TOP_Z
     if bin_id in BIN_INNER_EXTENTS:
         return max(BIN_INNER_EXTENTS[bin_id]), BIN_TOP_Z
     return BIN_INNER_HALF, BIN_TOP_Z
@@ -46,6 +54,8 @@ def bin_inner_extents(
     bin_id: str, inner_half: float | None = None,
 ) -> tuple[float, float, float, float]:
     """相对盒锚点的内侧开口 (x_neg, x_pos, y_neg, y_pos)。"""
+    if bin_id in PILLBOX_BIN_EXTENTS:
+        return PILLBOX_BIN_EXTENTS[bin_id]
     if bin_id in BIN_INNER_EXTENTS:
         return BIN_INNER_EXTENTS[bin_id]
     half, _ = bin_geom(bin_id, inner_half=inner_half)

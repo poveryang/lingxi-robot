@@ -180,14 +180,33 @@ def _free_spot_in_bin(session, object_id: str, target_id: str, bin_pos) -> tuple
             continue
         if is_point_in_bin(p, bin_pos, top_z=top_z, extents=extents):
             occupied.append(p)
+
+    # 优先挑“空位且 IK 可达”的释放点，避免挑到几何上可放但规划不可达的位置。
+    tcp_q = session.base_env.agent.tcp.pose.sp.q
+
+    def _ik_ok(pose: sapien.Pose) -> bool:
+        r = session.planner.move_to_pose_with_screw(pose, dry_run=True)
+        if r != -1:
+            return True
+        r = session.planner.move_to_pose_with_RRTConnect(pose, dry_run=True)
+        return r != -1
+
+    def _spot_reachable(x: float, y: float) -> bool:
+        return _ik_ok(sapien.Pose([x, y, CARRY_Z], tcp_q)) and _ik_ok(
+            sapien.Pose([x, y, RELEASE_Z], tcp_q)
+        )
+
     xn, xp, yn, yp = extents
     for dx, dy in spots:
         if not (-xn <= dx <= xp and -yn <= dy <= yp):
             continue
         x, y = bin_pos[0] + dx, bin_pos[1] + dy
-        if all(np.hypot(x - p[0], y - p[1]) > 0.045 for p in occupied):
+        if all(np.hypot(x - p[0], y - p[1]) > 0.045 for p in occupied) and _spot_reachable(
+            float(x), float(y)
+        ):
             return x, y
-    return bin_pos[0], bin_pos[1]
+    # 所有候选都不可用时退回中心，由上层 place_in 如实记录失败。
+    return float(bin_pos[0]), float(bin_pos[1])
 
 
 @_guard

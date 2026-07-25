@@ -90,7 +90,8 @@
 - 场景装配摘要（两盘/5盒位置、相机构图）+ 预览图路径：
   - 新静态场景 `pillbox` / `PillboxSort-v1`，`perception="groundtruth"`，`env_kwargs={"wrist_camera": True}`。
   - 两目标容器改为料盒：`ok_bin_01`（绿色）at `(0.12, -0.34)`，`ng_bin_01`（灰色）at `(0.12, 0.34)`。
-  - 料盒几何复用现有 `DeskCollaborationEnv._build_bin`，容器判据复用 `world_model` 既有 `container` 路径（`CONTAINER_IDS` + `containment_of`）。
+  - 料盒几何复用现有 `DeskCollaborationEnv._build_bin`，当前内腔 extents 为 `(0.115,0.115,0.095,0.095)`，即约 `0.23m x 0.19m`（两盒等大、视觉对称）。
+  - 容器判据复用 `world_model` 既有 `container` 路径（`CONTAINER_IDS` + `containment_of`），并为 pillbox 盒同步了同尺寸 extents。
   - 中央 5 盒：`pillbox_01..05` 固定簇状布局（`(-0.02,0.0)`, `(0.08,-0.1)`, `(0.08,0.1)`, `(-0.1,-0.1)`, `(-0.1,0.1)`）。
   - 相机新构图（未复用 desk 冻结视角）：front `eye=(0.62,-0.05,0.70) target=(0.02,0.0,0.05)`；render `eye=(1.02,-0.66,0.84) target=(0.02,0.0,0.06)`；腕相机沿用手眼挂载参数。
   - 预览图：`artifacts/images/pillbox/pillbox_scene_preview_20260725_100928.png`。
@@ -108,12 +109,38 @@
   - 新增：`src/lingxi/simulation/pillbox_scene.py`
   - 新增：`scripts/spike_pillbox_grasp.py`
   - 新增：`scripts/pillbox_pick_place_demo.py`
+  - 新增：`scripts/pillbox_full_sort_demo.py`
   - 新增：`tests/unit/test_pillbox_scene.py`
   - 修改：`src/lingxi/scene/registry.py`（注册 `pillbox` SceneSpec + build_scene 导入）
   - 修改：`src/lingxi/scene/catalog.py`（`PILLBOX_OBJECTS`、`ng`、`is_ng`、中英文名称、`ok/ng` 目标改为 container）
-  - 修改：`src/lingxi/skills/core.py`（沿用前序修复：`place_on` 预检查改读全局 `catalog.OBJECT_META`）
+  - 修改：`src/lingxi/scene/world_model.py`（增加 pillbox 料盒 extents，容器归属与释放网格上界同步）
+  - 修改：`src/lingxi/skills/core.py`（沿用前序修复 + `place_in` 释放点增加 IK 可达筛选）
 - 纯单测结果 + `uv run pytest -q`：
   - `uv run pytest -q tests/unit/test_pillbox_scene.py`：4 passed（本轮 ng=1 断言已同步）。
   - `uv run pytest -q`：377 passed, 58 deselected, 5 warnings（全绿，未回退既有场景测试）。
 - 遗留/待 Fable5 决策：
   - 本卡此前“凹盘 + `place_on` 后验误报”遗留已消除（目标改为 container，路由改为 `place_in`，不再依赖 `concave_plate_stability` 兜底）。
+
+### 全 5 盒路由演示（2026-07-25，放大盒复验）
+
+- 证据脚本与产物：
+  - 脚本：`scripts/pillbox_full_sort_demo.py`
+  - 结果 JSON：`artifacts/logs/pillbox/full_sort_20260725_103932.json`（latest: `artifacts/logs/pillbox/full_sort_latest.json`）
+  - 连续视频：`artifacts/videos/pillbox/full_sort_20260725_103932.mp4`
+- 盒子放大与可达性复验：
+  - 新内腔尺寸：`(x_neg,x_pos,y_neg,y_pos)=(0.115,0.115,0.095,0.095)`，即约 `0.23m x 0.19m`，`ok_bin_01/ng_bin_01` 等大。
+  - 可达性检查：`uv run pytest -q tests/unit/test_pillbox_scene.py::test_pillbox_and_bin_drop_points_reachable` 通过（两盒投放点 + 5 药盒抓取位均可达）。
+- 路由规则与 ng：
+  - 确定性 `is_ng`：`pillbox_03` 为 `ng=True`（其余 4 个 `False`）。
+  - 路由：`ng=True -> ng_bin_01`；`ng=False -> ok_bin_01`。
+- 5 盒逐个结果（真实执行，未伪造/未加速造假）：
+  - `pillbox_01`（OK 路由）：pick 成功，place_in(`ok_bin_01`) 成功。
+  - `pillbox_02`（OK 路由）：pick 成功，place_in(`ok_bin_01`) 成功。
+  - `pillbox_03`（NG 路由）：pick 成功，place_in(`ng_bin_01`) 成功。
+  - `pillbox_04`（OK 路由）：pick 成功，place_in(`ok_bin_01`) 成功。
+  - `pillbox_05`（OK 路由）：pick 成功，place_in(`ok_bin_01`) 成功。
+- 关键结论（如实）：
+  - OK 盒目标共 4 个，最终成功 `4/4`；NG 盒 `1/1`。
+  - 整体 5 盒均成功（`all_success=true`）。
+- 本轮回归测试：
+  - `uv run pytest -q`：`377 passed, 58 deselected, 5 warnings`（全绿，未回退既有场景测试）。

@@ -8,7 +8,12 @@ import sapien
 from lingxi.scene.catalog import OBJECT_META, PILLBOX_IDS, PILLBOX_NG_COUNT, is_ng
 from lingxi.scene.registry import SCENES, build_scene
 from lingxi.scene.world_model import CONTAINER_IDS
-from lingxi.simulation.pillbox_scene import BIN_DROP_POINTS, NG_BIN_ID, OK_BIN_ID
+from lingxi.simulation.pillbox_scene import (
+    BIN_DROP_POINTS,
+    BIN_INNER_EXTENTS,
+    NG_BIN_ID,
+    OK_BIN_ID,
+)
 from lingxi.skills.core import CARRY_Z, RELEASE_Z, _compute_grasp_pose
 
 
@@ -40,6 +45,14 @@ def test_scene_registry_and_build_scene():
         assert ids == {OK_BIN_ID, NG_BIN_ID, *PILLBOX_IDS}
         assert OK_BIN_ID in CONTAINER_IDS
         assert NG_BIN_ID in CONTAINER_IDS
+        ok_ext = BIN_INNER_EXTENTS[OK_BIN_ID]
+        ng_ext = BIN_INNER_EXTENTS[NG_BIN_ID]
+        # 两盒保持等大，且满足 2x2 药盒放置余量目标（长边>=0.22m，短边>=0.18m）
+        assert ok_ext == ng_ext
+        inner_x = ok_ext[0] + ok_ext[1]
+        inner_y = ok_ext[2] + ok_ext[3]
+        assert max(inner_x, inner_y) >= 0.22
+        assert min(inner_x, inner_y) >= 0.18
     finally:
         env.close()
 

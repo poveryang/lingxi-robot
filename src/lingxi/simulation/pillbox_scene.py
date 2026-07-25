@@ -47,6 +47,11 @@ BIN_LAYOUT = {
     OK_BIN_ID: (0.12, -0.34),
     NG_BIN_ID: (0.12, 0.34),
 }
+# 内腔尺寸（x 向 0.23m，y 向 0.19m）：满足 008_pudding_box 的 2x2 摆放并留规划余量。
+BIN_INNER_EXTENTS = {
+    OK_BIN_ID: (0.115, 0.115, 0.095, 0.095),
+    NG_BIN_ID: (0.115, 0.115, 0.095, 0.095),
+}
 PILLBOX_LAYOUT = {
     "pillbox_01": (-0.02, 0.00),
     "pillbox_02": (0.08, -0.10),
@@ -56,8 +61,18 @@ PILLBOX_LAYOUT = {
 }
 # 盒内可放置点（用于 reachability 断言）
 BIN_DROP_POINTS = {
-    OK_BIN_ID: [(0.12, -0.34), (0.09, -0.31)],
-    NG_BIN_ID: [(0.12, 0.34), (0.09, 0.31)],
+    OK_BIN_ID: [
+        (0.095, -0.390),
+        (0.145, -0.390),
+        (0.095, -0.290),
+        (0.145, -0.290),
+    ],
+    NG_BIN_ID: [
+        (0.095, 0.290),
+        (0.145, 0.290),
+        (0.095, 0.390),
+        (0.145, 0.390),
+    ],
 }
 
 
@@ -190,6 +205,7 @@ class PillboxSortEnv(BaseEnv):
                 oid,
                 color,
                 BIN_LAYOUT[oid],
+                extents=BIN_INNER_EXTENTS[oid],
             )
 
         for oid in PILLBOX_IDS:
