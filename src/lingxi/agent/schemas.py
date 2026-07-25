@@ -92,6 +92,10 @@ class StandingRule(BaseModel):
     description: str = ""            # 播报用（"红色零件 → 废料盒"）
     # 拾取区矩形（键：x_min/x_max/y_min/y_max，均可省略）；None = 不限区域
     zone: Optional[dict] = None
+    # PACKAGE-04：运行时工序模式（默认 None 走普通常驻匹配）。
+    mode: Optional[str] = None
+    # mode 对应的结构化参数（如 package_qc 的 staging/inspect/route）。
+    process: Optional[dict] = None
 
 
 class UserIntent(BaseModel):

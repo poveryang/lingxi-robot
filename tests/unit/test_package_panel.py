@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from types import SimpleNamespace
 
 from lingxi.scene.catalog import PACKAGE_IDS, is_ng
@@ -73,3 +74,24 @@ def test_status_panel_package_without_trace_data_shows_placeholder():
     assert "- NG：0" in text
     assert "暂无已处理成品盒" in text
     assert "暂无腕拍照片" in text
+
+
+def test_status_panel_package_reads_bounded_deque_records():
+    ng_oid = next(oid for oid in PACKAGE_IDS if is_ng(oid))
+    app = SimpleNamespace(spec=SimpleNamespace(key="package"), llm=None)
+    orch = SimpleNamespace(
+        snapshot=lambda: [],
+        package_trace_records=deque(
+            [
+                {
+                    "object_id": ng_oid,
+                    "routed_bin": "ng_bin_01",
+                    "photo_path": None,
+                }
+            ],
+            maxlen=64,
+        ),
+    )
+    text = LingxiApp._status_from_orch(app, orch)
+    assert "- NG：1" in text
+    assert "PKG-" in text

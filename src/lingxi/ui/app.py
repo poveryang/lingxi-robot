@@ -736,7 +736,7 @@ class LingxiApp:
                         payload = payload()
                     except Exception:  # noqa: BLE001 - 状态栏必须容错
                         return []
-                if isinstance(payload, list):
+                if isinstance(payload, (list, tuple, deque)):
                     return payload
                 return []
 

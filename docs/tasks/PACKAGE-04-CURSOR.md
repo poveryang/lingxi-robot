@@ -79,11 +79,43 @@ UI 只读带锁快照。**录制/记录必须有界**（守两次 128GB OOM 教�
 ## 交付段（Cursor 回写）
 
 - 触发链路（用户说什么 → 哪个确定性判据 → 编排器哪个入口 → 机器人线程怎么跑）：
+  - `DialogueManager._handle_package_process_intent` 新增了“口述工序”确定性解析：句子命中质检语义词（如 `逐个/一个个/挨个/质检/检查/拍照记录/直接分`）后，解析为结构化工序：
+    - `{"staging": <None|inspect_platform_01>, "each": true, "inspect": <photo|none>, "route": {"ng": <container_id>, "default": <container_id>}}`
+  - 解析结果封装到 `StandingRule(mode="package_qc", process=...)`，沿用既有 `standing_rules` 提交链路（无需新增 UI 按钮/入口）。
+  - `Orchestrator.start_standing` 识别 `mode=="package_qc"` 后走 `_start_package_qc`，并在 `_run_package_qc` 线程里调用运行时循环；该线程设置 `self._owner_tid`，所有动作都在机器人所有者线程执行，UI 线程不碰 `env` / RGBD。
+  - 场景守卫：非 `package` 场景触发同样话术会确定性拒绝（明确回复“当前不是成品包装质检场景”）。
+  - 停止守卫：`停/停止质检` 复用既有 `control.cancel` → `checkpoint` 取消链路。
 - 逐件记录写入点与有界策略（属性名、maxlen）：
+  - 运行时模块新增 `src/lingxi/execution/package_runtime.py`，`run_package_qc_cycle(...)` 抽出了脚本逐件流程，支持编排器复用。
+  - 每件完成后立即执行 `trace_append(dict(row["trace_row"]))`（实时，不批量）。
+  - 编排器侧 `_append_package_trace_record` 把记录写入 `package_trace_records: deque(maxlen=64)`，并同步镜像到 `trace_records` / `package_trace_rows`（对齐面板读取字段）。
+  - `_status_from_orch` 扩展为接受 `deque`，确保面板可直接读有界缓存。
 - 与流水线常驻范式的复用点/差异：
+  - 复用点：入口仍是“对话产出 standing 规则 → orchestrator 入口 → 机器人线程执行”；取消/状态机沿用既有控制面。
+  - 差异点：`package_qc` 不是“监控+匹配触发”的持续分拣规则，而是“单次启动后逐件批处理”的固定循环；因此 `start_standing` 在该模式下直接启动专用执行线程 `_run_package_qc`，不进入 `_standing_loop` 规则匹配。
 - 单测结果（含"记录递增"那条）+ `uv run pytest -q`：
+  - 新增 `tests/unit/test_package_qc_trigger.py`：
+    - 同一工序 3 种说法解析为等价结构（平台中转 + 拍照 + NG 路由）。
+    - `"逐个质检"` 解析为 `staging=None`。
+    - `"NG 放左边那个盒"` 能把 `route.ng` 解析为 `ok_bin_01`（经 resolver）。
+    - `"NG 放桌子上"` 触发确定性澄清/拒绝，不静默默认。
+    - 非 package 场景确定性拒绝。
+  - 新增 `tests/unit/test_package_runtime_records.py`：
+    - 模拟 3 件处理时回调计数递增 `1→2→3`（证明逐件实时写入）。
+    - `staging=None` 路径断言不调用平台中转逻辑（执行路径不经平台）。
+    - 编排器有界缓存断言：超过 64 后长度保持 64，并同步到 `trace_records/package_trace_rows`。
+  - 更新 `tests/unit/test_package_panel.py`：新增从 `package_trace_records`（deque）读取展示断言。
+  - 全量回归：`uv run pytest -q` 结果 `396 passed, 58 deselected`。
 - UI 可复现说明（启动/停止各说哪句）：
+  - 说法 1：`把包装盒放到中间平台，逐个质检，NG 放 NG 盒`  
+    效果：`staging=inspect_platform_01, inspect=photo, route.ng=ng_bin_01`。
+  - 说法 2：`逐个质检`  
+    效果：`staging=None`（无平台中转，抓起后手持拍照再直接路由）。
+  - 说法 3：`逐个质检，不用拍照直接分，NG 放左边那个盒`  
+    效果：`inspect=none, route.ng=ok_bin_01`。
+  - 停止：`停` / `停止质检`。
 - 遗留/待 Fable5 决策：
+  - 当前“口述工序”解析为保证确定性，采用规则解析 + resolver 目标消解；若后续要扩大语言覆盖（更复杂从句/跨句省略），建议决定是否引入“LLM 仅翻译结构化工序 JSON + 确定性校验器”的双层机制。
 
 ---
 

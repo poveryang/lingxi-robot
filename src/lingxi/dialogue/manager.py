@@ -25,6 +25,7 @@ from lingxi.agent.schemas import (
     ControlType,
     IntentType,
     ObjectQuery,
+    StandingRule,
     TargetQuery,
     UserIntent,
 )
@@ -59,6 +60,13 @@ def _looks_like_select_all(text: str) -> bool:
 
 _SINGLE_PRONOUNS = ("它", "这个", "那个")
 _PLURAL_PRONOUNS = ("它们", "这些", "那些", "这两个", "那两个")
+_PACKAGE_QC_TRIGGER_MARKERS = (
+    "质检", "检查", "检一遍", "拍照记录", "逐个", "一个个", "挨个", "直接分",
+    "包装检", "包装盒检",
+)
+_PACKAGE_QC_EACH_MARKERS = ("逐个", "一个个", "挨个")
+_PACKAGE_QC_STAGING_MARKERS = ("中间平台", "检视平台", "中转平台", "放到平台", "放平台")
+_PACKAGE_QC_NO_PHOTO_MARKERS = ("不用拍照", "不拍照", "直接分", "直接分拣", "不留档", "不用留档")
 
 
 def _looks_like_standing_replace(text: str) -> bool:
@@ -406,6 +414,10 @@ class DialogueManager:
                 snapshot,
             )
 
+        package_turn = self._handle_package_process_intent(user_text, snapshot)
+        if package_turn is not None:
+            return package_turn
+
         # OVD yes/no：优先确定性关键词，避免 LLM 覆盖确认门
         if self.state in (DialogueState.WAITING_OVD_CONFIRM,
                          DialogueState.WAITING_LEARN_CONFIRM):
@@ -522,6 +534,139 @@ class DialogueManager:
             return self._resolve_queue(snapshot)
         return DialogueTurn(reply="我没太理解，你可以说：把苹果放进左边盒子。",
                             state=self.state, ovd_ui=self.ovd_ui_status())
+
+    @staticmethod
+    def _looks_like_package_qc_phrase(user_text: str) -> bool:
+        text = (user_text or "").strip().replace(" ", "").replace("　", "").lower()
+        if not text:
+            return False
+        return any(m in text for m in _PACKAGE_QC_TRIGGER_MARKERS)
+
+    @staticmethod
+    def _extract_clause_target(text: str, heads: tuple[str, ...]) -> str | None:
+        normalized = (text or "").replace("，", ",").replace("。", ",").replace("；", ",")
+        clauses = [c.strip() for c in normalized.split(",") if c.strip()]
+        for clause in clauses:
+            low = clause.lower()
+            if any(h in low for h in heads) and "放" in clause:
+                for kw in ("放到", "放进", "放入", "放", "去", "进"):
+                    if kw in clause:
+                        rhs = clause.split(kw, 1)[1].strip()
+                        if rhs:
+                            return rhs
+        return None
+
+    def _target_query_from_phrase(self, phrase: str) -> TargetQuery | None:
+        t = (phrase or "").strip().replace(" ", "").replace("　", "")
+        if not t:
+            return None
+        q = TargetQuery()
+        low = t.lower()
+        if "左" in t:
+            q.position_hint = "left"
+        elif "右" in t:
+            q.position_hint = "right"
+        if "灰" in t or "ng" in low or "次品" in t or "不良" in t:
+            q.color = "gray"
+        elif "黄" in t:
+            q.color = "yellow"
+        elif "绿" in t or "ok" in low or "成品" in t:
+            # package 场景 OK 盒为左侧绿色；TargetQuery 不含 green，回落到方位约束。
+            if q.position_hint is None:
+                q.position_hint = "left"
+        if q.position_hint is None and q.color is None:
+            return None
+        return q
+
+    def _resolve_route_target(
+        self,
+        phrase: str | None,
+        snapshot: list[dict],
+        *,
+        role_name: str,
+    ) -> tuple[str | None, str | None]:
+        if not phrase:
+            return None, f"我没听清{role_name}要放到哪个容器，请说左边/右边或灰色/黄色盒子。"
+        query = self._target_query_from_phrase(phrase)
+        if query is None:
+            return None, f"{role_name}目标不清楚：请说放到左边还是右边的容器。"
+        res = resolve_target(query, snapshot)
+        if res.status == ResolutionStatus.RESOLVED and res.matched_id is not None:
+            return res.matched_id, None
+        if res.status == ResolutionStatus.AMBIGUOUS:
+            names = "、".join(describe(c) for c in res.candidates[:3])
+            return None, f"{role_name}目标有歧义：你是指{names}中的哪一个容器？"
+        return None, f"{role_name}目标不是有效容器，请说左边/右边或灰色/黄色盒子。"
+
+    def _handle_package_process_intent(
+        self, user_text: str, snapshot: list[dict]
+    ) -> DialogueTurn | None:
+        if not self._looks_like_package_qc_phrase(user_text):
+            return None
+        if self.scene is None or self.scene.key != "package":
+            return DialogueTurn(
+                reply="当前不是成品包装质检场景，不能启动质检流程。请先切到成品包装质检场景。",
+                state=self.state,
+            )
+        text = (user_text or "").strip().replace(" ", "").replace("　", "")
+        # 本工序默认逐件执行；"逐个/一个个/挨个"属于等价显式说法。
+        each = True
+        staging = ("inspect_platform_01"
+                   if any(m in text for m in _PACKAGE_QC_STAGING_MARKERS)
+                   else None)
+        inspect = ("none"
+                   if any(m in text for m in _PACKAGE_QC_NO_PHOTO_MARKERS)
+                   else "photo")
+        route_ng = "ng_bin_01"
+        route_default = "ok_bin_01"
+        ng_phrase = self._extract_clause_target(
+            text, ("ng", "次品", "不良", "坏品", "坏的")
+        )
+        if ng_phrase is not None:
+            rid, err = self._resolve_route_target(
+                ng_phrase, snapshot, role_name="NG件"
+            )
+            if err:
+                return DialogueTurn(reply=err, state=self.state)
+            route_ng = str(rid)
+        default_phrase = self._extract_clause_target(
+            text, ("其余", "其他", "剩下", "ok", "良品", "合格")
+        )
+        if default_phrase is not None:
+            rid, err = self._resolve_route_target(
+                default_phrase, snapshot, role_name="默认分流"
+            )
+            if err:
+                return DialogueTurn(reply=err, state=self.state)
+            route_default = str(rid)
+        process = {
+            "staging": staging,
+            "each": bool(each),
+            "inspect": inspect,
+            "route": {"ng": route_ng, "default": route_default},
+        }
+        rule = StandingRule(
+            action=ActionType.PLACE_IN,
+            object_query=ObjectQuery(category="box"),
+            target_id=route_default,
+            description="package_qc_process",
+            mode="package_qc",
+            process=process,
+            zone=None,
+        )
+        phrase = "不经平台" if staging is None else "经中间平台"
+        inspect_text = "不拍照" if inspect == "none" else "拍照留档"
+        reply = (
+            "收到，我会按这套工序执行："
+            f"{phrase}、逐件处理、{inspect_text}，"
+            f"NG放入{describe(route_ng)}，其余放入{describe(route_default)}。"
+        )
+        return DialogueTurn(
+            reply=reply,
+            state=DialogueState.READY_TO_EXECUTE,
+            standing_rules=[rule],
+            standing_replace=False,
+        )
 
     def ask_low_conf(self, position, snapshot: list[dict],
                      guessed_label: str | None = None) -> DialogueTurn:

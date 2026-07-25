@@ -36,7 +36,7 @@ from lingxi.agent.planner import (
 )
 from lingxi.dialogue.manager import TaskGoal
 from lingxi.dialogue.resolver import describe
-from lingxi.skills.base import SkillErrorCode
+from lingxi.skills.base import SkillCancelled, SkillErrorCode
 from lingxi.skills.core import CARRY_Z, LIFT_Z, SKILL_REGISTRY
 
 
@@ -105,6 +105,10 @@ class Orchestrator:
         self._narration = narration   # detailed=逐步骤播报；concise=每件一句结果
         self._monitor_thread: Optional[threading.Thread] = None
         self._queue: deque[Plan] = deque()
+        # PACKAGE-04：逐件实时追溯（面板读 trace_records / package_trace_records）。
+        self.package_trace_records: deque[dict] = deque(maxlen=64)
+        self.trace_records: list[dict] = []
+        self.package_trace_rows: list[dict] = []
         self._patch_target: Optional[str] = None
         self._standing_rules: list[StandingRule] = []   # 常驻规则集（可动态增删）
         self._standing_done: set = set()
@@ -445,9 +449,86 @@ class Orchestrator:
         self._monitor_thread = threading.Thread(target=self._standing_loop, daemon=True)
         self._monitor_thread.start()
 
+    def _reset_package_trace_locked(self):
+        self.package_trace_records.clear()
+        self.trace_records = []
+        self.package_trace_rows = []
+
+    def _append_package_trace_record(self, row: dict):
+        with self._lock:
+            self.package_trace_records.append(dict(row))
+            rows = list(self.package_trace_records)
+            self.trace_records = rows
+            self.package_trace_rows = rows
+
+    def _in_package_scene(self) -> bool:
+        objects = getattr(getattr(self.session, "base_env", None), "objects", {}) or {}
+        return all(oid in objects for oid in ("package_01", "ok_bin_01", "ng_bin_01"))
+
+    def _start_package_qc(self, process: Optional[dict]) -> bool:
+        with self._lock:
+            if self.state != RobotState.IDLE or self._monitor_alive:
+                return False
+            if not self._in_package_scene():
+                return False
+            self._reset_package_trace_locked()
+            self.state = RobotState.EXECUTING
+        self.control.reset()
+        self._patch_target = None
+        self._thread = threading.Thread(
+            target=self._run_package_qc, args=(process,), daemon=True
+        )
+        self._thread.start()
+        return True
+
+    def _run_package_qc(self, process: Optional[dict]):
+        from lingxi.execution.package_runtime import run_package_qc_cycle
+
+        self._owner_tid = threading.get_ident()
+        repo_root = Path(__file__).resolve().parents[3]
+        stamp = __import__("time").strftime("%Y%m%d_%H%M%S")
+        photo_dir = (
+            repo_root / "artifacts" / "images" / "package" / f"runtime_{stamp}" / "wrist_photos"
+        )
+        photo_dir.mkdir(parents=True, exist_ok=True)
+        self._emit("plan_started", "开始执行成品包装质检流程。")
+        try:
+            result = run_package_qc_cycle(
+                self.session,
+                photo_dir=photo_dir,
+                process=process,
+                trace_append=self._append_package_trace_record,
+                stop_check=self.control.checkpoint,
+            )
+            if result.get("cancelled"):
+                self._emit("plan_cancelled", "质检流程已停止。")
+            else:
+                summary = result.get("trace_summary", {})
+                self._emit(
+                    "plan_done",
+                    f"质检完成：OK {summary.get('ok_count', 0)}，NG {summary.get('ng_count', 0)}。",
+                )
+        except SkillCancelled:
+            self._emit("plan_cancelled", "质检流程已停止。")
+        except Exception as e:  # noqa: BLE001
+            self._emit("plan_failed", f"质检流程异常中断：{e}")
+            self._log({"type": "package_qc_crash", "error": repr(e)})
+        finally:
+            try:
+                if self.session.world.grasped_id() is not None:
+                    self.session.open_gripper()
+                    self.session.settle(8)
+            except Exception:  # noqa: BLE001
+                pass
+            self.control.reset()
+            with self._lock:
+                self.state = RobotState.IDLE
+
     def start_standing(self, rule: StandingRule) -> bool:
         """新增一条常驻规则。监控线程在跑（常开或已有规则）→ 热追加/替换
         （查询条件相同时替换，如"红色改放另一个盒子"）；否则启动监控线程。"""
+        if getattr(rule, "mode", None) == "package_qc":
+            return self._start_package_qc(getattr(rule, "process", None))
         with self._lock:
             if self._monitor_alive:
                 self._standing_rules = (
