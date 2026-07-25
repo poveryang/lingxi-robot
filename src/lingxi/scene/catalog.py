@@ -57,7 +57,7 @@ CONVEYOR_OBJECTS = {
                         affordances=["container"], position_hint="right"),
 }
 
-PILLBOX_IDS = tuple(f"pillbox_{i:02d}" for i in range(1, 6))
+PILLBOX_IDS = tuple(f"pillbox_{i:02d}" for i in range(1, 7))
 PILLBOX_NG_SEED = 20260725
 PILLBOX_NG_COUNT = 1
 _PILLBOX_NG_IDS = frozenset(
@@ -92,6 +92,13 @@ PILLBOX_OBJECTS = {
         position_hint="right",
         role="ng_bin",
     ),
+    "inspect_platform_01": dict(
+        category="platform",
+        color="blue",
+        shape="platform",
+        affordances=["stackable"],
+        role="inspect_platform",
+    ),
 }
 
 OBJECT_META = {**DESK_OBJECTS, **CONVEYOR_OBJECTS, **PILLBOX_OBJECTS}
@@ -105,9 +112,10 @@ CN_NAMES = {
     "part_foam_brick_01": "泡棉块1号", "part_foam_brick_02": "泡棉块2号",
     "part_foam_brick_03": "泡棉块3号",
     "defect_bin_01": "左边的废料盒", "good_bin_01": "右边的成品盒",
-    **{f"pillbox_{i:02d}": f"药盒{i}" for i in range(1, 6)},
+    **{f"pillbox_{i:02d}": f"药盒{i}" for i in range(1, 7)},
     "ok_bin_01": "OK盒",
     "ng_bin_01": "NG盒",
+    "inspect_platform_01": "检视平台",
 }
 
 # 检测类别名（模型输出的英文 shape）→ 中文，用于面向用户的文案；未知类别原样返回
@@ -128,14 +136,15 @@ UI_BASE_CN = {
     **{f"part_clamp_{i:02d}": "夹钳" for i in range(1, 6)},
     **{f"part_foam_brick_{i:02d}": "泡棉块" for i in range(1, 4)},
     "defect_bin_01": "左侧盒", "good_bin_01": "右侧盒",
-    **{f"pillbox_{i:02d}": "药盒" for i in range(1, 6)},
+    **{f"pillbox_{i:02d}": "药盒" for i in range(1, 7)},
     "ok_bin_01": "OK盒",
     "ng_bin_01": "NG盒",
+    "inspect_platform_01": "检视平台",
 }
 # 场景对象列表面板不展示料盒（内部规划/inside 文案仍可用 display_base_name）
 UI_STATUS_HIDDEN_IDS = frozenset({
     "left_bin_01", "right_bin_01", "defect_bin_01", "good_bin_01",
-    "ok_bin_01", "ng_bin_01",
+    "ok_bin_01", "ng_bin_01", "inspect_platform_01",
 })
 UI_BASE_EN = {
     "gelatin_box_01": "gelatin-box", "banana_01": "banana", "apple_01": "apple",
@@ -145,9 +154,10 @@ UI_BASE_EN = {
     **{f"part_clamp_{i:02d}": "clamp" for i in range(1, 6)},
     **{f"part_foam_brick_{i:02d}": "foam-brick" for i in range(1, 4)},
     "defect_bin_01": "left-bin", "good_bin_01": "right-bin",
-    **{f"pillbox_{i:02d}": "pillbox" for i in range(1, 6)},
+    **{f"pillbox_{i:02d}": "pillbox" for i in range(1, 7)},
     "ok_bin_01": "ok-bin",
     "ng_bin_01": "ng-bin",
+    "inspect_platform_01": "inspect-platform",
 }
 EN_SHAPES = {
     "box": "box", "gelatin_box": "gelatin-box", "banana": "banana", "apple": "apple",

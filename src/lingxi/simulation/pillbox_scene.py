@@ -1,4 +1,4 @@
-"""PillboxSort-v1：药盒质检分拣静态场景（两盒 + 五盒）。"""
+"""PillboxSort-v1：药盒质检分拣静态场景（两盒 + 六盒）。"""
 
 from __future__ import annotations
 
@@ -23,7 +23,8 @@ from lingxi.video import RENDER_SIZE
 
 OK_BIN_ID = "ok_bin_01"
 NG_BIN_ID = "ng_bin_01"
-PILLBOX_IDS = tuple(f"pillbox_{i:02d}" for i in range(1, 6))
+INSPECT_PLATFORM_ID = "inspect_platform_01"
+PILLBOX_IDS = tuple(f"pillbox_{i:02d}" for i in range(1, 7))
 
 PILLBOX_CANDIDATES = (
     "004_sugar_box",
@@ -47,17 +48,24 @@ BIN_LAYOUT = {
     OK_BIN_ID: (0.12, -0.34),
     NG_BIN_ID: (0.12, 0.34),
 }
+INSPECT_PLATFORM_XY = (0.12, 0.0)
+# 无边薄平台：全尺寸 0.14m x 0.12m，厚 8mm（半厚 4mm）
+INSPECT_PLATFORM_HALF_SIZE = (0.07, 0.06, 0.004)
+INSPECT_PLATFORM_TOP_Z = float(2 * INSPECT_PLATFORM_HALF_SIZE[2])
+INSPECT_PLATFORM_COLOR_RGBA = (0.20, 0.44, 0.86, 1.0)
 # 内腔尺寸（x 向 0.23m，y 向 0.19m）：满足 008_pudding_box 的 2x2 摆放并留规划余量。
 BIN_INNER_EXTENTS = {
     OK_BIN_ID: (0.115, 0.115, 0.095, 0.095),
     NG_BIN_ID: (0.115, 0.115, 0.095, 0.095),
 }
 PILLBOX_LAYOUT = {
-    "pillbox_01": (-0.02, 0.00),
-    "pillbox_02": (0.08, -0.10),
-    "pillbox_03": (0.08, 0.10),
-    "pillbox_04": (-0.10, -0.10),
-    "pillbox_05": (-0.10, 0.10),
+    # 6 盒平行整齐摆放：一条近基座直线，减小抓取前干扰并提高“当前目标唯一性”。
+    "pillbox_01": (-0.18, -0.20),
+    "pillbox_02": (-0.18, -0.12),
+    "pillbox_03": (-0.18, -0.04),
+    "pillbox_04": (-0.18, 0.04),
+    "pillbox_05": (-0.18, 0.12),
+    "pillbox_06": (-0.18, 0.20),
 }
 # 盒内可放置点（用于 reachability 断言）
 BIN_DROP_POINTS = {
@@ -208,6 +216,12 @@ class PillboxSortEnv(BaseEnv):
                 extents=BIN_INNER_EXTENTS[oid],
             )
 
+        self._ycb_z[INSPECT_PLATFORM_ID] = 0.0
+        self.objects[INSPECT_PLATFORM_ID] = self._build_inspect_platform(
+            INSPECT_PLATFORM_ID,
+            INSPECT_PLATFORM_XY,
+        )
+
         for oid in PILLBOX_IDS:
             builder = get_ycb_builder(self.scene, id=self.pillbox_ycb_id)
             z0 = ycb_z_from_info(self._ycb_db, self.pillbox_ycb_id)
@@ -215,11 +229,25 @@ class PillboxSortEnv(BaseEnv):
             builder.set_initial_pose(sapien.Pose(p=[*PILLBOX_LAYOUT[oid], z0]))
             self.objects[oid] = builder.build(name=oid)
 
+    def _build_inspect_platform(self, name: str, xy: tuple[float, float]):
+        builder = self.scene.create_actor_builder()
+        hx, hy, hz = INSPECT_PLATFORM_HALF_SIZE
+        local_pose = sapien.Pose(p=[0.0, 0.0, hz])
+        mat = sapien.render.RenderMaterial(base_color=INSPECT_PLATFORM_COLOR_RGBA)
+        builder.add_box_collision(local_pose, half_size=[hx, hy, hz])
+        builder.add_box_visual(local_pose, half_size=[hx, hy, hz], material=mat)
+        builder.set_initial_pose(sapien.Pose(p=[xy[0], xy[1], 0.0]))
+        return builder.build_static(name=name)
+
     def _initialize_episode(self, env_idx: torch.Tensor, options: dict):
         with torch.device(self.device):
             b = len(env_idx)
             self.table_scene.initialize(env_idx)
-            layout = {**BIN_LAYOUT, **PILLBOX_LAYOUT}
+            layout = {
+                **BIN_LAYOUT,
+                INSPECT_PLATFORM_ID: INSPECT_PLATFORM_XY,
+                **PILLBOX_LAYOUT,
+            }
             for oid, (x, y) in layout.items():
                 xyz = torch.zeros((b, 3))
                 xyz[:, 0], xyz[:, 1], xyz[:, 2] = x, y, self._ycb_z.get(oid, 0.0)

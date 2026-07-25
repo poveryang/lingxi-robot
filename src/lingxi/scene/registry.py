@@ -60,7 +60,7 @@ SCENES: dict[str, SceneSpec] = {
         env_id="PillboxSort-v1",
         cn_name="药盒质检分拣",
         description=(
-            "药盒分拣场景：左右两个料盒（OK 盒、NG 盒），中间摆放 5 个药盒替身。"
+            "药盒分拣场景：左右两个料盒（OK 盒、NG 盒），中间摆放 6 个药盒替身。"
             "分拣演示仅使用隐藏 ng 标签，不声称视觉直接识别 NG。"
         ),
         ui_hint="试试：把中间的药盒放到 OK 盒或 NG 盒。",

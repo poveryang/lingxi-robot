@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import imageio.v2 as iio
 import numpy as np
 
 from lingxi.perception.enrollment import capture_hand_rgb
-from lingxi.perception.pillbox_photo import overlay_ng_text, save_pillbox_photo
+from lingxi.perception.pillbox_photo import overlay_ng_text, overlay_roi_box, save_pillbox_photo
 from lingxi.scene.registry import build_scene
 
 
@@ -31,6 +32,27 @@ def test_save_pillbox_photo_writes_expected_path(tmp_path):
     assert path.exists()
     assert "pillbox_03" in path.name
     assert path.name.endswith("_ng.png")
+
+
+def test_overlay_roi_box_changes_image():
+    img = np.full((120, 180, 3), 160, dtype=np.uint8)
+    out = overlay_roi_box(img, roi_xyxy=(50, 30, 130, 90))
+    assert out.shape == img.shape
+    assert not np.array_equal(out, img)
+
+
+def test_save_pillbox_photo_keeps_ng_red_text_with_roi(tmp_path):
+    img = np.full((120, 180, 3), 240, dtype=np.uint8)
+    path = save_pillbox_photo(
+        img,
+        tmp_path,
+        "pillbox_06",
+        is_ng=True,
+        roi_xyxy=(40, 30, 140, 90),
+    )
+    saved = iio.imread(path)
+    red_mask = (saved[:, :, 0] > 200) & (saved[:, :, 1] < 80) & (saved[:, :, 2] < 80)
+    assert int(red_mask.sum()) > 0
 
 
 def test_capture_hand_rgb_returns_frame_in_pillbox_scene():

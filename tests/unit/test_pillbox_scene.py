@@ -11,8 +11,13 @@ from lingxi.scene.world_model import CONTAINER_IDS
 from lingxi.simulation.pillbox_scene import (
     BIN_DROP_POINTS,
     BIN_INNER_EXTENTS,
+    INSPECT_PLATFORM_HALF_SIZE,
+    INSPECT_PLATFORM_ID,
+    INSPECT_PLATFORM_TOP_Z,
+    INSPECT_PLATFORM_XY,
     NG_BIN_ID,
     OK_BIN_ID,
+    PILLBOX_LAYOUT,
 )
 from lingxi.skills.core import CARRY_Z, RELEASE_Z, _compute_grasp_pose
 
@@ -38,11 +43,12 @@ def test_scene_registry_and_build_scene():
         assert set(env.unwrapped.objects) == {
             OK_BIN_ID,
             NG_BIN_ID,
+            INSPECT_PLATFORM_ID,
             *PILLBOX_IDS,
         }
         snapshot = session.world.snapshot()
         ids = {row["id"] for row in snapshot}
-        assert ids == {OK_BIN_ID, NG_BIN_ID, *PILLBOX_IDS}
+        assert ids == {OK_BIN_ID, NG_BIN_ID, INSPECT_PLATFORM_ID, *PILLBOX_IDS}
         assert OK_BIN_ID in CONTAINER_IDS
         assert NG_BIN_ID in CONTAINER_IDS
         ok_ext = BIN_INNER_EXTENTS[OK_BIN_ID]
@@ -53,6 +59,11 @@ def test_scene_registry_and_build_scene():
         inner_y = ok_ext[2] + ok_ext[3]
         assert max(inner_x, inner_y) >= 0.22
         assert min(inner_x, inner_y) >= 0.18
+        # 6 盒应保持平行整齐布局：同一 x，y 递增。
+        ys = [float(PILLBOX_LAYOUT[oid][1]) for oid in PILLBOX_IDS]
+        xs = [float(PILLBOX_LAYOUT[oid][0]) for oid in PILLBOX_IDS]
+        assert max(xs) - min(xs) <= 1e-9
+        assert ys == sorted(ys)
     finally:
         env.close()
 
@@ -67,8 +78,10 @@ def test_catalog_ng_property_and_query():
         assert OBJECT_META[oid]["ng"] is is_ng(oid)
     assert OBJECT_META[OK_BIN_ID]["category"] == "bin"
     assert OBJECT_META[NG_BIN_ID]["category"] == "bin"
+    assert OBJECT_META[INSPECT_PLATFORM_ID]["category"] == "platform"
     assert "container" in OBJECT_META[OK_BIN_ID]["affordances"]
     assert "container" in OBJECT_META[NG_BIN_ID]["affordances"]
+    assert "stackable" in OBJECT_META[INSPECT_PLATFORM_ID]["affordances"]
 
 
 def test_ng_hidden_from_snapshot_attributes():
@@ -104,10 +117,18 @@ def test_pillbox_and_bin_drop_points_reachable():
                 assert _ik_ok(session, over), (bin_id, "over", x, y)
                 assert _ik_ok(session, rel), (bin_id, "release", x, y)
 
+        px, py = INSPECT_PLATFORM_XY
+        over = sapien.Pose([px, py, CARRY_Z], tcp_q)
+        rel = sapien.Pose([px, py, INSPECT_PLATFORM_TOP_Z + 0.072], tcp_q)
+        assert _ik_ok(session, over), (INSPECT_PLATFORM_ID, "over", px, py)
+        assert _ik_ok(session, rel), (INSPECT_PLATFORM_ID, "release", px, py)
+
         # 保底几何约束：各点到机械臂基座半径在 pick 预检阈值内
         base_xy = np.asarray(base.agent.robot.pose.sp.p[:2], dtype=float)
         for oid in PILLBOX_IDS:
             xy = np.asarray(base.objects[oid].pose.sp.p[:2], dtype=float)
             assert np.linalg.norm(xy - base_xy) <= 0.82
+        assert INSPECT_PLATFORM_HALF_SIZE[0] >= 0.06
+        assert INSPECT_PLATFORM_HALF_SIZE[1] >= 0.05
     finally:
         env.close()

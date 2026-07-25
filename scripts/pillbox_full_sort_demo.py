@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""PILLBOX-02 全流程演示：中转位腕拍 + NG 叠标 + 路由落盒。"""
+"""PILLBOX-02B 全流程演示：平台中转腕拍 + NG 叠标 + 路由落盒。"""
 
 from __future__ import annotations
 
@@ -14,10 +14,24 @@ import sapien
 os.environ.setdefault("LINGXI_PERCEPTION", "groundtruth")
 
 from lingxi.perception.enrollment import _hand_to_tcp, _ik_to_lookat, capture_hand_rgb
-from lingxi.perception.pillbox_photo import build_photo_wall, save_pillbox_photo
+from lingxi.perception.pillbox_photo import (
+    build_photo_wall,
+    default_roi_rect,
+    save_pillbox_photo,
+)
 from lingxi.scene.catalog import PILLBOX_IDS, is_ng
+from lingxi.scene.pillbox_trace import build_trace_row, summarize_trace_rows, trace_id_for_object
 from lingxi.scene.registry import build_scene
-from lingxi.simulation.pillbox_scene import DEFAULT_PILLBOX_YCB_ID, NG_BIN_ID, OK_BIN_ID
+from lingxi.simulation.pillbox_scene import (
+    DEFAULT_PILLBOX_YCB_ID,
+    INSPECT_PLATFORM_COLOR_RGBA,
+    INSPECT_PLATFORM_HALF_SIZE,
+    INSPECT_PLATFORM_ID,
+    INSPECT_PLATFORM_TOP_Z,
+    INSPECT_PLATFORM_XY,
+    NG_BIN_ID,
+    OK_BIN_ID,
+)
 from lingxi.skills.core import CARRY_Z, pick, place_in
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,10 +39,10 @@ OUT_VIDEO_DIR = ROOT / "artifacts/videos/pillbox"
 OUT_LOG_DIR = ROOT / "artifacts/logs/pillbox"
 OUT_IMAGE_DIR = ROOT / "artifacts/images/pillbox"
 
-INSPECT_XY = (0.02, 0.0)
-INSPECT_RELEASE_Z = 0.08
-INSPECT_CAMERA_EYE_Z = 0.30
-INSPECT_CAMERA_TARGET_Z = 0.03
+INSPECT_XY = INSPECT_PLATFORM_XY
+INSPECT_RELEASE_Z = INSPECT_PLATFORM_TOP_Z + 0.072
+INSPECT_CAMERA_EYE_Z = INSPECT_PLATFORM_TOP_Z + 0.165
+INSPECT_CAMERA_TARGET_Z = INSPECT_PLATFORM_TOP_Z + 0.022
 
 
 def _result_dict(res) -> dict:
@@ -55,7 +69,7 @@ def _ok(phase: str, message: str, **extra) -> dict:
     return out
 
 
-def _place_on_table_at(session, object_id: str, xy: tuple[float, float]) -> dict:
+def _place_on_platform_at(session, object_id: str, xy: tuple[float, float]) -> dict:
     if not session.world.is_grasped(object_id):
         return _fail("pre_check", f"夹爪当前未持有 {object_id}")
     tcp_q = session.base_env.agent.tcp.pose.sp.q
@@ -72,10 +86,20 @@ def _place_on_table_at(session, object_id: str, xy: tuple[float, float]) -> dict
     session.settle(15)
     pos = np.asarray(session.world.positions()[object_id], dtype=float)
     if session.world.containment(object_id) is not None or session.world.is_grasped(object_id):
-        return _fail("post_check", "药盒未稳定放在检视位桌面", "SkillErrorCode.VERIFY_FAILED")
-    if float(np.linalg.norm(pos[:2] - np.asarray(xy, dtype=float))) > 0.08:
-        return _fail("post_check", "药盒偏离检视位过大", "SkillErrorCode.VERIFY_FAILED")
-    return _ok("done", "已放到检视位", final_xy=[float(pos[0]), float(pos[1])])
+        return _fail("post_check", "药盒未稳定放在检视平台", "SkillErrorCode.VERIFY_FAILED")
+    dx = float(pos[0] - xy[0])
+    dy = float(pos[1] - xy[1])
+    hx, hy, _ = INSPECT_PLATFORM_HALF_SIZE
+    if abs(dx) > (hx - 0.01) or abs(dy) > (hy - 0.01):
+        return _fail("post_check", "药盒未落在检视平台有效区域", "SkillErrorCode.VERIFY_FAILED")
+    if float(pos[2]) < (INSPECT_PLATFORM_TOP_Z + 0.015):
+        return _fail("post_check", "药盒高度异常，疑似未稳放到平台", "SkillErrorCode.VERIFY_FAILED")
+    return _ok(
+        "done",
+        "已放到检视平台",
+        final_xy=[float(pos[0]), float(pos[1])],
+        final_z=float(pos[2]),
+    )
 
 
 def _move_hand_camera_to_inspect(session, t_hand_tcp, xy: tuple[float, float]) -> dict:
@@ -111,21 +135,30 @@ def main() -> int:
     session._recording_interval_s = 1 / 25
 
     report = {
-        "task": "PILLBOX-02",
+        "task": "PILLBOX-02B",
         "stamp": stamp,
         "scene": "pillbox",
         "pillbox_ycb_id": DEFAULT_PILLBOX_YCB_ID,
         "action": "pick_to_inspect_capture_mark_pick_back_place_in",
         "routing_rule": {"ng_true_to": NG_BIN_ID, "ng_false_to": OK_BIN_ID},
         "inspect_xy": [INSPECT_XY[0], INSPECT_XY[1]],
+        "inspect_platform_id": INSPECT_PLATFORM_ID,
+        "inspect_platform_half_size": [float(v) for v in INSPECT_PLATFORM_HALF_SIZE],
+        "inspect_platform_top_z": float(INSPECT_PLATFORM_TOP_Z),
+        "inspect_platform_color_rgba": [float(v) for v in INSPECT_PLATFORM_COLOR_RGBA],
         "hand_camera_expected": "hand_camera",
         "video_path": str(video_path),
         "photo_wall_path": str(photo_wall_path),
+        "trace_id_source": "system_assigned_mapping_non_ocr",
+        "roi_mode": "fixed_center_fallback",
+        "roi_xyxy": None,
+        "trace_records": [],
         "boxes": [],
         "summary": {},
     }
 
     saved_photo_paths: list[Path] = []
+    roi_xyxy: tuple[int, int, int, int] | None = None
     try:
         env.reset(seed=42)
         session.sync_after_reset()
@@ -151,6 +184,7 @@ def main() -> int:
             target_id = NG_BIN_ID if ng_flag else OK_BIN_ID
             row = {
                 "object_id": oid,
+                "id": trace_id_for_object(oid),
                 "is_ng": ng_flag,
                 "target_bin": target_id,
                 "cleanup_release_before_pick": released_before,
@@ -163,9 +197,9 @@ def main() -> int:
             row["steps"]["pick_from_cluster"] = _result_dict(pick_res)
 
             if pick_res.success:
-                row["steps"]["place_to_inspect"] = _place_on_table_at(session, oid, INSPECT_XY)
+                row["steps"]["place_to_inspect"] = _place_on_platform_at(session, oid, INSPECT_XY)
             else:
-                row["steps"]["place_to_inspect"] = _fail("skipped", "pick 失败，未执行中转放置")
+                row["steps"]["place_to_inspect"] = _fail("skipped", "pick 失败，未执行平台中转放置")
 
             if row["steps"]["place_to_inspect"]["success"]:
                 row["steps"]["move_hand_camera"] = _move_hand_camera_to_inspect(
@@ -173,7 +207,7 @@ def main() -> int:
                 )
             else:
                 row["steps"]["move_hand_camera"] = _fail(
-                    "skipped", "中转放置失败，未执行腕相机俯视移动"
+                    "skipped", "平台中转放置失败，未执行腕相机俯视移动"
                 )
 
             image_rgb = None
@@ -195,13 +229,23 @@ def main() -> int:
                 )
 
             if image_rgb is not None:
-                path = save_pillbox_photo(image_rgb, photo_dir, oid, is_ng=ng_flag)
+                if roi_xyxy is None:
+                    roi_xyxy = default_roi_rect(image_rgb.shape)
+                    report["roi_xyxy"] = [int(v) for v in roi_xyxy]
+                path = save_pillbox_photo(
+                    image_rgb,
+                    photo_dir,
+                    oid,
+                    is_ng=ng_flag,
+                    roi_xyxy=roi_xyxy,
+                )
                 row["photo_path"] = str(path)
                 row["steps"]["save_photo"] = _ok(
                     "done",
                     "照片已保存",
                     path=str(path),
                     ng_overlay=bool(ng_flag),
+                    roi_xyxy=[int(v) for v in roi_xyxy],
                 )
                 saved_photo_paths.append(path)
             else:
@@ -214,7 +258,7 @@ def main() -> int:
                 row["steps"]["place_in_route"] = _result_dict(place_res)
             else:
                 row["steps"]["place_in_route"] = _fail(
-                    "skipped", "检视位回抓失败，未执行路由放盒"
+                    "skipped", "平台位回抓失败，未执行路由放盒"
                 )
 
             if session.world.grasped_id() is not None:
@@ -233,12 +277,21 @@ def main() -> int:
                     "place_in_route",
                 )
             )
+            row["trace_row"] = build_trace_row(
+                object_id=oid,
+                is_ng=ng_flag,
+                routed_bin=target_id,
+                photo_path=row["photo_path"],
+            )
             report["boxes"].append(row)
+            report["trace_records"].append(dict(row["trace_row"]))
 
         if len(saved_photo_paths) > 0:
-            wall = build_photo_wall(saved_photo_paths, photo_wall_path, n_cols=5)
+            n_cols = 3 if len(saved_photo_paths) == 6 else 5
+            wall = build_photo_wall(saved_photo_paths, photo_wall_path, n_cols=n_cols)
             report["photo_wall_path"] = str(wall)
             report["photo_count"] = len(saved_photo_paths)
+            report["photo_wall_n_cols"] = int(n_cols)
         else:
             report["photo_wall_path"] = None
             report["photo_count"] = 0
@@ -253,6 +306,7 @@ def main() -> int:
 
     ng_rows = [r for r in report["boxes"] if r["is_ng"]]
     ok_rows = [r for r in report["boxes"] if not r["is_ng"]]
+    report["trace_summary"] = summarize_trace_rows(report["trace_records"])
     report["summary"] = {
         "n_total": len(report["boxes"]),
         "n_ok_route_objects": len(ok_rows),
@@ -261,6 +315,8 @@ def main() -> int:
         "ng_bin_success": f"{sum(1 for r in ng_rows if r['steps']['place_in_route']['success'])}/{len(ng_rows)}",
         "all_steps_success": all(r["success"] for r in report["boxes"]),
         "ng_object_ids": [r["object_id"] for r in ng_rows],
+        "ok_count": int(report["trace_summary"]["ok_count"]),
+        "ng_count": int(report["trace_summary"]["ng_count"]),
     }
 
     text = json.dumps(report, ensure_ascii=False, indent=2)
