@@ -61,8 +61,35 @@
 ## 交付段（Cursor 回写）
 
 - hand_camera 挂载确认 + 中转位坐标：
+  - 已在 `pillbox` 场景实测确认 `hand_camera` 挂载成功（`scene.sensors` 含 `front_camera` 与 `hand_camera`），并且 `capture_hand_rgb(env, "hand_camera")` 可稳定返回 `480x640x3` RGB。
+  - 中转检视位固定坐标：`(x=0.02, y=0.00)`，释放高度 `z=0.08`，俯视拍摄 look-at 目标 `z=0.03`（眼点 `z=0.30`）。
 - 处理循环逐盒结果（取/中转/腕拍/叠标/路由 各步成败）：
+  - 执行脚本：`uv run python scripts/pillbox_full_sort_demo.py`（本次产出 stamp=`20260725_105421`）。
+  - `pillbox_01`（OK 路由）: pick=成功 / 放中转=成功 / 腕拍=成功 / 叠标=原图(OK) / 回抓=成功 / place_in ok_bin_01=成功。
+  - `pillbox_02`（OK 路由）: pick=成功 / 放中转=成功 / 腕拍=成功 / 叠标=原图(OK) / 回抓=成功 / place_in ok_bin_01=成功。
+  - `pillbox_03`（NG 路由）: pick=成功 / 放中转=成功 / 腕拍=成功 / 叠标=红色 NG / 回抓=成功 / place_in ng_bin_01=成功。
+  - `pillbox_04`（OK 路由）: pick=成功 / 放中转=成功 / 腕拍=成功 / 叠标=原图(OK) / 回抓=成功 / place_in ok_bin_01=成功。
+  - `pillbox_05`（OK 路由）: pick=成功 / 放中转=成功 / 腕拍=成功 / 叠标=原图(OK) / 回抓=成功 / place_in ok_bin_01=成功。
+  - 汇总：全 5 盒全步骤成功；NG=`pillbox_03`→`ng_bin_01`，OK 盒路由成功 `4/4`，NG 盒路由成功 `1/1`。
 - NG 叠标实现（怎么画的、单测怎么断言）：
+  - 新增 `src/lingxi/perception/pillbox_photo.py`：
+    - `overlay_ng_text(image_rgb, is_ng=...)`：仅在 `is_ng=True` 时使用 OpenCV 叠加红色 `"NG"`（含黑色描边），`is_ng=False` 返回原图副本。
+    - `save_pillbox_photo(...)`：按 `pillbox_xx_{ok|ng}.png` 命名保存到 per-run 目录。
+    - `build_photo_wall(...)`：将 5 张腕拍拼接成照片墙。
+  - 单测断言（`tests/unit/test_pillbox_photo.py`）：
+    - `ng=True`：输出图与输入图不相等，且检测到红色文字像素（`R>200,G<80,B<80`）。
+    - `ng=False`：输出与输入逐像素相等（原图不变）。
+    - 存图：文件存在、文件名含对象 id 且后缀符合 `*_ng.png`/`*_ok.png` 规则。
+    - 场景腕拍：`capture_hand_rgb` 在 `pillbox` 场景返回非 `None`。
 - 视频路径 + 照片墙路径：
+  - 录制策略：`session.start_recording(external=False)` + `capture_every=1` + `_recording_interval_s=1/25`，依赖 `RobotSession` 有界录制缓冲，未使用无界帧列表累积。
+  - 全流程视频：`artifacts/videos/pillbox/full_process_20260725_105421.mp4`
+  - 单次运行 JSON：`artifacts/logs/pillbox/full_process_20260725_105421.json`
+  - latest JSON：`artifacts/logs/pillbox/full_process_latest.json`
+  - 5 张腕拍目录：`artifacts/images/pillbox/run_20260725_105421/wrist_photos/`
+  - 照片墙：`artifacts/images/pillbox/run_20260725_105421/wrist_photo_wall.png`
 - 纯单测结果 + `uv run pytest -q`：
+  - `uv run pytest -q tests/unit/test_pillbox_photo.py`：`4 passed`。
+  - `uv run pytest -q`：`381 passed, 58 deselected`（全绿，通过回归）。
 - 遗留/待 Fable5 决策：
+  - 当前脚本已完整覆盖“中转腕拍+NG叠标+路由落盒”主链路；后续若要在实时 UI 中展示 5 张腕拍及 NG 标，按任务边界应在 PILLBOX-03 落地（本卡未改 `ui/app.py`）。
