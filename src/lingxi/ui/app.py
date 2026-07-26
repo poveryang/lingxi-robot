@@ -1903,21 +1903,12 @@ AUX_MODE_CTRL_H = "2.25rem"  # 模式选择固定小高度
 
 
 def newest_turns_first(messages: list[dict]) -> list[dict]:
-    """对话按“最新一轮置顶”展示；每轮内部仍保持用户→机器人顺序。"""
-    groups: list[list[dict]] = []
-    current: list[dict] = []
-    for message in messages:
-        if message.get("role") == "user":
-            if current:
-                groups.append(current)
-            current = [message]
-        elif current:
-            current.append(message)
-        else:
-            groups.append([message])
-    if current:
-        groups.append(current)
-    return [message for group in reversed(groups) for message in group]
+    """对话严格按时间倒序：最新一条在最上面。
+
+    机器人答复晚于用户问题到达，因此也会压在对应问题上方。
+    （保留函数名以免牵动测试/调用点。）
+    """
+    return list(reversed(messages))
 
 
 def compose_rgbd_vertical(panel):
@@ -2569,13 +2560,21 @@ body.lingxi-voice-mode #voice-waveform,
   position: absolute !important; pointer-events: none !important;
 }
 #chat-accordion { margin: 2px 0 !important; }
+/* 对话区：只留一层纵向滚动，避免嵌套 overflow + 滚动条显隐导致左右跳动 */
 #chat-log {
   height: 320px !important; max-height: 320px !important;
   overflow: hidden !important;
 }
-#chat-log [role="log"], #chat-log .bubble-wrap, #chat-log .chatbot {
-  overflow-y: auto !important; overscroll-behavior: contain;
+#chat-log .bubble-wrap,
+#chat-log [role="log"] {
+  height: 100% !important; max-height: 100% !important;
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
   scrollbar-gutter: stable;
+}
+#chat-log .chatbot {
+  height: 100% !important; overflow: hidden !important;
 }
 #ptt-hint-wrap, #ptt-hint { display: none !important; }
 """
@@ -2631,31 +2630,41 @@ UI_HEAD = """
     var capturing = !!(cancel && cancel.offsetParent !== null);
     if (panel) panel.classList.toggle("lingxi-capturing", capturing);
   }
+  function chatScrollNode(root) {
+    return root.querySelector('[role="log"]')
+      || root.querySelector('.bubble-wrap')
+      || root;
+  }
   function scrollChatTop(root) {
-    var nodes = [root].concat(Array.from(root.querySelectorAll("*")));
-    var scrollable = nodes.filter(function (el) {
-      var style = getComputedStyle(el);
-      return el.scrollHeight > el.clientHeight + 4 &&
-        (style.overflowY === "auto" || style.overflowY === "scroll");
-    }).sort(function (a, b) {
-      return (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight);
-    });
-    if (scrollable[0]) scrollable[0].scrollTop = 0;
+    var el = chatScrollNode(root);
+    if (el) el.scrollTop = 0;
   }
   function ensureChatObserver() {
+    // 最新消息置顶：仅在对话正文变化时滚回顶部。
+    // 勿对任意 DOM 抖动强制 scrollTop，否则与 Gradio 重绘互抢导致滚动条狂跳。
     var root = document.getElementById("chat-log");
-    if (!root || window.__lingxiChatRoot === root) return;
+    if (!root) return;
+    if (window.__lingxiChatRoot === root && window.__lingxiChatObs) return;
+    if (window.__lingxiChatObs) {
+      try { window.__lingxiChatObs.disconnect(); } catch (e) {}
+    }
     window.__lingxiChatRoot = root;
+    window.__lingxiChatSig = "";
     var pending = false;
     var observer = new MutationObserver(function () {
       if (pending) return;
       pending = true;
       requestAnimationFrame(function () {
         pending = false;
+        var sig = root.innerText || "";
+        if (sig === window.__lingxiChatSig) return;
+        window.__lingxiChatSig = sig;
         scrollChatTop(root);
       });
     });
+    window.__lingxiChatObs = observer;
     observer.observe(root, {childList: true, subtree: true});
+    window.__lingxiChatSig = root.innerText || "";
     scrollChatTop(root);
   }
   function bind() {
@@ -2835,7 +2844,11 @@ def build_app(seed: int = 42) -> gr.Blocks:
             elem_id="ptt-hint-wrap",
         )
         with gr.Accordion("对话记录", open=False, elem_id="chat-accordion"):
-            chat = gr.Chatbot(label="对话", elem_id="chat-log")
+            # autoscroll=False：最新消息置顶；默认滚到底会与顶部定位互抢导致跳动
+            chat = gr.Chatbot(
+                label="对话", elem_id="chat-log",
+                height=320, autoscroll=False,
+            )
 
         box.submit(
             app.user_message, box, [box, chat, reply_audio, tts_stop_sig])

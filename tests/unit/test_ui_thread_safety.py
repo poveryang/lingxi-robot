@@ -81,6 +81,7 @@ class SpySession:
         self.frames = []
         self.total_steps = 0
         self.step_listeners = []
+        self.motion_listeners = []
         self.fault_queue = []
         self._frame_lock = threading.Lock()
         self.last_frame = None

@@ -50,7 +50,8 @@ def test_app_title_no_subtitle_constants():
     assert PTT_CAPABLE is False
 
 
-def test_chat_history_newest_turn_first_but_turn_order_preserved():
+def test_chat_history_newest_message_on_top_including_assistant_reply():
+    """时间倒序：最新消息置顶；机器人答复压在对应用户问题上方。"""
     messages = [
         {"role": "assistant", "content": "启动"},
         {"role": "user", "content": "第一条"},
@@ -59,7 +60,7 @@ def test_chat_history_newest_turn_first_but_turn_order_preserved():
         {"role": "assistant", "content": "第二答"},
     ]
     assert [m["content"] for m in newest_turns_first(messages)] == [
-        "第二条", "第二答", "第一条", "第一答", "启动",
+        "第二答", "第二条", "第一答", "第一条", "启动",
     ]
 
 
@@ -213,9 +214,18 @@ def test_layout_css_single_aux_equal_height_aspect_ratio():
 
     for needle in (
         "lingxi-voice-mode", "updateVoiceState", ".stop-button",
-        "updateLearningLayout", "ensureChatObserver",
+        "updateLearningLayout", "ensureChatObserver", "__lingxiChatSig",
     ):
         assert needle in UI_HEAD, needle
+    assert "autoscroll=False" in ui_app.Path(ui_app.__file__).read_text(
+        encoding="utf-8")
+    assert "scrollbar-gutter: stable" in UI_CSS
+    assert re.search(
+        r"#chat-log\s+\.bubble-wrap,\s*#chat-log\s+\[role=\"log\"\]\s*\{[^}]*"
+        r"overflow-x:\s*hidden",
+        UI_CSS,
+        re.S,
+    ), "chat must use a single scroll layer without horizontal jitter"
     assert "ensureTextInputEnabled" not in UI_HEAD
     assert "语音模式已开" not in UI_HEAD
     assert "已降级" not in UI_HEAD
