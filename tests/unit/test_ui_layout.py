@@ -470,6 +470,7 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
     }
     fake_app.switch_scene = MagicMock()
     fake_app._status_panel_visibility.return_value = (True, True)
+    fake_app._status_panel_title.return_value = "### 场景对象"
     fake_app.tick.return_value = (
         [], None, "s", aux_empty_frame(), ui_app.gr.skip(),
         AUX_LABELS[AUX_MODE_RGBD], "前置相机",

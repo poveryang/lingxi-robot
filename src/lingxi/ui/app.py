@@ -711,18 +711,68 @@ class LingxiApp:
             return newest_turns_first(list(self.chat_log))
 
     def _status_panel_visibility(self) -> tuple[bool, bool | str]:
-        """右栏标题/在线学习可见性：package 用不占布局的 hidden，其余场景保持原样。
+        """右栏标题/在线学习可见性。
 
-        Gradio 语义：visible=False 仍占 flex 空间；visible=\"hidden\" 不占布局。
+        desk：标题 + 在线学习；conveyor/package：标题 + 状态占满（学习区 hidden 不占布局）。
+        Gradio 语义：visible=False 仍占 flex；visible=\"hidden\" 不占布局。
         """
         scene_key = getattr(getattr(self, "spec", None), "key", "desk")
-        if scene_key == "package":
-            return (False, "hidden")
+        if scene_key in ("package", "conveyor"):
+            return (True, "hidden")
         return (True, True)
+
+    def _status_panel_title(self) -> str:
+        """三场景右栏标题：desk 对象列表 / conveyor 料盒 / package 质检。"""
+        scene_key = getattr(getattr(self, "spec", None), "key", "desk")
+        if scene_key == "package":
+            return "### 质检追溯"
+        if scene_key == "conveyor":
+            return "### 分拣料盒"
+        return "### 场景对象"
+
+    @staticmethod
+    def _format_bin_type_counts(object_ids: list[str]) -> list[str]:
+        """按展示短名聚合：挂锁 ×2 / 夹钳。"""
+        from collections import Counter
+
+        from lingxi.scene.catalog import display_base_name
+
+        if not object_ids:
+            return ["- （空）"]
+        counts = Counter(display_base_name(oid) for oid in object_ids)
+        lines = []
+        for name, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            lines.append(f"- {name} ×{n}" if n > 1 else f"- {name}")
+        return lines
+
+    @staticmethod
+    def _status_conveyor_bins(snap: list) -> str:
+        """流水线右栏：废料盒 / 成品盒 各有什么、各几个。"""
+        defect_id, good_id = "defect_bin_01", "good_bin_01"
+        by_bin: dict[str, list[str]] = {defect_id: [], good_id: []}
+        for e in snap:
+            oid = e.get("id")
+            if not isinstance(oid, str) or oid in by_bin:
+                continue
+            inside = (e.get("state") or {}).get("inside")
+            if inside in by_bin:
+                by_bin[inside].append(oid)
+
+        sections = []
+        for bin_id, label in (
+            (defect_id, "废料盒（左）"),
+            (good_id, "成品盒（右）"),
+        ):
+            oids = by_bin[bin_id]
+            sections.append(
+                f"**{label}** · {len(oids)} 件\n"
+                + "\n".join(LingxiApp._format_bin_type_counts(oids))
+            )
+        return "\n\n".join(sections)
 
     # ---------------- 画面与状态（纯只读，同代原子） ----------------
     def _status_from_orch(self, orch) -> str:
-        """右栏只返回场景对象；机器人状态、持续任务、OVD 技术态不在 UI 展示。"""
+        """右栏按场景分化；机器人状态、持续任务、OVD 技术态不在 UI 展示。"""
         from lingxi.scene.catalog import (
             UI_STATUS_HIDDEN_IDS,
             display_names_for_ids,
@@ -736,6 +786,13 @@ class LingxiApp:
         )
         snap = orch.snapshot()
         scene_key = getattr(getattr(self, "spec", None), "key", "desk")
+        if scene_key == "conveyor":
+            body = LingxiApp._status_conveyor_bins(snap)
+            llm = getattr(self, "llm", None)
+            llm_line = llm.local_ui_status() if llm is not None else ""
+            if llm_line:
+                return f"{body}\n\n{llm_line}"
+            return body
         if scene_key == "package":
             trace_ids = set(PACKAGE_TRACE_ID_BY_OBJECT)
             package_rows_by_oid: dict[str, dict] = {}
@@ -2659,7 +2716,7 @@ def build_app(seed: int = 42) -> gr.Blocks:
             with gr.Column(scale=2, elem_id="status-panel",
                            elem_classes=_status_classes) as status_panel:
                 status_title = gr.Markdown(
-                    "### 场景对象",
+                    app._status_panel_title(),
                     elem_id="status-card-title",
                     visible=show_status_title,
                 )
@@ -2766,7 +2823,7 @@ def build_app(seed: int = 42) -> gr.Blocks:
         def _on_scene_switch(scene_cn: str):
             hist, frame, status_txt = app.switch_scene(scene_cn)
             title_visible, learning_visible = _panel_visibility()
-            # 切到 package 立刻清掉学习区文案，避免切换瞬间闪一下。
+            # 切到无学习区场景立刻清掉学习区文案，避免切换瞬间闪一下。
             if learning_visible == "hidden":
                 learning_md_upd = gr.update(value="", visible=False)
             else:
@@ -2775,7 +2832,8 @@ def build_app(seed: int = 42) -> gr.Blocks:
                 hist,
                 frame,
                 status_txt,
-                gr.update(visible=title_visible),
+                gr.update(
+                    value=app._status_panel_title(), visible=title_visible),
                 gr.update(visible=learning_visible),
                 learning_md_upd,
                 gr.update(elem_classes=_status_panel_classes(learning_visible)),
@@ -2801,7 +2859,8 @@ def build_app(seed: int = 42) -> gr.Blocks:
                 hist, frame, status_txt,
                 gr.update(value=aux, label=label),
                 tts, choice, stop_sig,
-                gr.update(visible=title_visible),
+                gr.update(
+                    value=app._status_panel_title(), visible=title_visible),
                 gr.update(visible=learning_visible),
                 gr.update(elem_classes=_status_panel_classes(learning_visible)),
             )
@@ -2813,9 +2872,10 @@ def build_app(seed: int = 42) -> gr.Blocks:
              status_title, learning_panel, status_panel],
             queue=False)
         def _tick_learning():
-            # package：主动清空/隐藏学习区子控件。仅 gr.skip 会留下
-            # 「场景中没有已确认的可学习对象」文案，父列 hidden 不稳时会闪现。
-            if getattr(getattr(app, "spec", None), "key", None) == "package":
+            # conveyor/package：主动清空/隐藏学习区子控件，避免父列 hidden 不稳时闪现。
+            if getattr(getattr(app, "spec", None), "key", None) in (
+                "package", "conveyor",
+            ):
                 hide = gr.update(visible=False)
                 return (
                     gr.update(value="", visible=False),

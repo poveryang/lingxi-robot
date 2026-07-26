@@ -102,12 +102,47 @@ def test_status_panel_package_reads_bounded_deque_records():
     assert "PKG-" in text
 
 
-def test_status_panel_visibility_keeps_desk_and_hides_package_learning():
+def test_status_panel_visibility_and_titles_per_scene():
     desk_app = SimpleNamespace(spec=SimpleNamespace(key="desk"))
     package_app = SimpleNamespace(spec=SimpleNamespace(key="package"))
+    conveyor_app = SimpleNamespace(spec=SimpleNamespace(key="conveyor"))
     assert LingxiApp._status_panel_visibility(desk_app) == (True, True)
-    # Gradio：False 仍占位；"hidden" 不占布局（PACKAGE-07）
-    assert LingxiApp._status_panel_visibility(package_app) == (False, "hidden")
+    # Gradio："hidden" 不占布局；conveyor/package 均隐藏在线学习
+    assert LingxiApp._status_panel_visibility(package_app) == (True, "hidden")
+    assert LingxiApp._status_panel_visibility(conveyor_app) == (True, "hidden")
+    assert LingxiApp._status_panel_title(desk_app) == "### 场景对象"
+    assert LingxiApp._status_panel_title(package_app) == "### 质检追溯"
+    assert LingxiApp._status_panel_title(conveyor_app) == "### 分拣料盒"
+
+
+def test_status_panel_conveyor_shows_bin_counts_by_type():
+    app = SimpleNamespace(spec=SimpleNamespace(key="conveyor"), llm=None)
+    orch = SimpleNamespace(
+        snapshot=lambda: [
+            {"id": "part_padlock_01", "state": {"inside": "defect_bin_01"}},
+            {"id": "part_padlock_02", "state": {"inside": "defect_bin_01"}},
+            {"id": "part_clamp_01", "state": {"inside": "good_bin_01"}},
+            {"id": "part_clamp_02", "state": {"inside": None}},
+            {"id": "defect_bin_01", "state": {}},
+            {"id": "good_bin_01", "state": {}},
+        ]
+    )
+    text = LingxiApp._status_from_orch(app, orch)
+    assert "**废料盒（左）** · 2 件" in text
+    assert "- 挂锁 ×2" in text
+    assert "**成品盒（右）** · 1 件" in text
+    assert "- 夹钳" in text
+    assert "场景对象" not in text
+    assert "质检统计" not in text
+
+
+def test_status_panel_conveyor_empty_bins_placeholder():
+    app = SimpleNamespace(spec=SimpleNamespace(key="conveyor"), llm=None)
+    orch = SimpleNamespace(snapshot=lambda: [])
+    text = LingxiApp._status_from_orch(app, orch)
+    assert "**废料盒（左）** · 0 件" in text
+    assert "**成品盒（右）** · 0 件" in text
+    assert "（空）" in text
 
 
 def test_status_panel_package_includes_inspect_only_in_stats_and_preview(tmp_path):
