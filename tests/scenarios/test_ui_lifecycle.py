@@ -28,9 +28,12 @@ def _patch_voice(monkeypatch):
     monkeypatch.setattr("lingxi.voice.asr.WhisperASR", lambda **k: type("A", (), {
         "transcribe": staticmethod(lambda *a, **kw: ""),
     })())
-    monkeypatch.setattr("lingxi.voice.tts.EdgeTTS", lambda **k: type("T", (), {
+    fake_tts = lambda **k: type("T", (), {  # noqa: E731
         "synthesize": staticmethod(lambda *a, **kw: None),
-    })())
+    })()
+    monkeypatch.setattr("lingxi.voice.tts.EdgeTTS", fake_tts)
+    monkeypatch.setattr("lingxi.voice.tts.PiperTTS", fake_tts)
+    monkeypatch.setattr("lingxi.voice.tts.create_tts", fake_tts)
     monkeypatch.setattr("lingxi.memguard.MemoryGuard", lambda **k: type("M", (), {
         "start": lambda self: self,
     })())

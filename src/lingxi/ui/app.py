@@ -290,9 +290,9 @@ class LingxiApp:
         self._owner_thread: threading.Thread | None = None
         self._last_reply = ""     # 最近一句机器人回复（供语音播报）
         from lingxi.voice.asr import WhisperASR
-        from lingxi.voice.tts import EdgeTTS
+        from lingxi.voice.tts import create_tts
         self.asr = WhisperASR(logger=self.logger)   # 模型懒加载，启动不阻塞
-        self.tts = EdgeTTS(logger=self.logger)
+        self.tts = create_tts(logger=self.logger)   # 默认 Piper 本地；edge 可回退
         # 流式麦克风 VAD 状态（点一次开启，停顿自动截句发送）
         self._vad_lock = threading.Lock()
         self._vad_reset()
