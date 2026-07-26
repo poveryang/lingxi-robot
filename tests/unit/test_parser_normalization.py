@@ -115,3 +115,22 @@ def test_platform_qc_phrase_injects_place_on_when_model_omits_it():
     assert data["tasks"][0]["reference_query"]["category"] == "platform"
     assert any(t["action"] == "inspect" for t in data["tasks"])
     assert sum(1 for t in data["tasks"] if t["action"] == "place_in") == 2
+
+
+def test_rubiks_mislabel_coerced_to_guest_cube_pick():
+    """LLM 常把「魔方提起来」标成 inspect+padlock+rubiks_01，须纠成 guest pick。"""
+    raw = json.dumps({
+        "intent": "task",
+        "tasks": [{
+            "action": "inspect",
+            "object_query": {"category": "padlock", "object_id": "rubiks_01"},
+            "contains_pronoun": True,
+        }],
+        "reply_text": "好的，我来提一提这个魔方。",
+    })
+    data = json.loads(normalize_intent_json(raw, "魔方提起来。"))
+    task = data["tasks"][0]
+    assert task["action"] == "pick"
+    assert task["object_query"]["category"] == "cube"
+    assert task["object_query"]["shape"] == "rubiks"
+    assert "object_id" not in task["object_query"]

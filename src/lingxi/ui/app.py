@@ -389,8 +389,12 @@ class LingxiApp:
             f'data-ack="1"></span>'
         ), True
 
-    def _request_plan_cancel(self, *, source: str) -> dict:
-        """只经 orchestrator 控制接口取消；UI 不触碰 env。"""
+    def _request_plan_cancel(self, *, source: str, clear_ovd: bool = True) -> dict:
+        """只经 orchestrator 控制接口取消；UI 不触碰 env。
+
+        clear_ovd=False：语音插话仅为下一句让路时用——勿清 OVD 确认态，
+        否则「是的」会被当成新任务再问一遍。
+        """
         import time as _time
         out = {
             "interrupt_source": source,
@@ -400,7 +404,7 @@ class LingxiApp:
         ok, gen, orch, dm, _snap = self._try_begin_control()
         if not ok:
             return {"source": source, "plan_cancel_requested": None, "accepted": False}
-        if dm is not None and hasattr(dm, "clear_ovd"):
+        if clear_ovd and dm is not None and hasattr(dm, "clear_ovd"):
             try:
                 dm.clear_ovd()
             except Exception:  # noqa: BLE001
@@ -420,8 +424,14 @@ class LingxiApp:
             "accepted": out["accepted"],
         }
 
-    def request_interrupt(self, *, source: str, publish_ack: bool = True) -> dict:
-        """统一打断入口：度量时间戳 + 停 TTS + 取消计划。幂等可重入。"""
+    def request_interrupt(self, *, source: str, publish_ack: bool = True,
+                          cancel_plan: bool = True, clear_ovd: bool = True) -> dict:
+        """统一打断入口：度量时间戳 + 停 TTS +（可选）取消计划。幂等可重入。
+
+        cancel_plan=False：仅停播（VAD 起说时用），等 ASR 确认有文本再取消计划，
+        避免噪声误触发把正在执行的抓取「安全放回原处」。
+        clear_ovd=False：保留对话 OVD/学习确认态（语音插话非取消口令时）。
+        """
         import time as _time
         metrics = {
             "interrupt_source": source,
@@ -430,13 +440,19 @@ class LingxiApp:
             "plan_cancel_requested": None,
             "plan_cancelled": None,
             "ui_ack_published": None,
+            "cancel_plan": bool(cancel_plan),
+            "clear_ovd": bool(clear_ovd),
         }
         tts_info = self._stop_tts_playback(source=source)
         metrics["tts_stop_dispatched"] = tts_info["tts_stop_dispatched"]
         metrics["tts_stop_token"] = tts_info["tts_stop_token"]
-        plan_info = self._request_plan_cancel(source=source)
-        metrics["plan_cancel_requested"] = plan_info.get("plan_cancel_requested")
-        metrics["plan_cancel_accepted"] = plan_info.get("accepted", False)
+        if cancel_plan:
+            plan_info = self._request_plan_cancel(
+                source=source, clear_ovd=clear_ovd)
+            metrics["plan_cancel_requested"] = plan_info.get("plan_cancel_requested")
+            metrics["plan_cancel_accepted"] = plan_info.get("accepted", False)
+        else:
+            metrics["plan_cancel_accepted"] = False
         if publish_ack:
             self._append("assistant", CANCEL_ACK)
             metrics["ui_ack_published"] = _time.monotonic()
@@ -455,6 +471,19 @@ class LingxiApp:
         if logger is not None:
             logger.log("ui", "interrupt", **metrics)
         return metrics
+
+    def _wait_plan_idle(self, timeout_s: float = 8.0) -> None:
+        """语音新指令提交前，等到取消收尾（避免 CANCELLING 时入队又被清空）。"""
+        import time as _time
+        deadline = _time.monotonic() + timeout_s
+        while _time.monotonic() < deadline:
+            orch = getattr(self, "orch", None)
+            if orch is None:
+                return
+            st = getattr(getattr(orch, "state", None), "value", None)
+            if st in (None, "idle", "monitoring"):
+                return
+            _time.sleep(0.05)
 
     def _note_plan_cancelled_metric(self):
         """tick 看到 plan_cancelled 事件时回填最近一次打断度量。"""
@@ -1310,9 +1339,9 @@ class LingxiApp:
                 audio = np.concatenate(self._vbuf)
                 self._vad_reset()
         if speech_started:
-            # 服务端立刻停播+取消计划。Gradio 流式 mic 回调无法同步改 reply_audio；
-            # 浏览器侧停播依赖 stop token（tick 转发）——真正无 Timer 的推送标为后续项。
-            self.request_interrupt(source="vad_speech_start", publish_ack=False)
+            # 起说只停 TTS；不立刻 cancel 计划——空 ASR/噪声曾误取消并把持物「放回原处」。
+            self.request_interrupt(
+                source="vad_speech_start", publish_ack=False, cancel_plan=False)
         if audio is not None:
             self._utt_queue.put((audio, sr))
 
@@ -1333,8 +1362,8 @@ class LingxiApp:
                 if not text:
                     continue
                 # 回声防御：播报后短窗口内，识别结果若是最近播报的子串
-                # （外放被麦克风收回，如"继续"⊂"收到，继续执行"）→ 丢弃。
-                # 用户实测踩过：回声"继续"触发了多余的控制指令
+                # （外放被麦克风收回，如「继续」⊂「收到，继续执行」）→ 丢弃。
+                # 用户实测踩过：回声「继续」触发了多余的控制指令
                 import re as _re
                 import time as _t
                 def clean(x):
@@ -1346,7 +1375,13 @@ class LingxiApp:
                         and clean(text) in spoken):
                     self.logger.log("ui", "echo_dropped", text=text)
                     continue
+                # 有有效文本后再取消在途计划，并等到 idle 再提交，避免排队被 cancel 清空。
+                # 非取消口令勿 clear_ovd：否则 OVD「是的」前会把确认态清成 idle，再问一遍。
                 was_cancel = _looks_like_cancel(text)
+                self.request_interrupt(
+                    source="vad_utterance", publish_ack=False, cancel_plan=True,
+                    clear_ovd=was_cancel)
+                self._wait_plan_idle(8.0)
                 self._user_message(text)
                 # 取消口令不播报 ack，避免停播后立刻又出声
                 if was_cancel or self._last_reply == CANCEL_ACK:

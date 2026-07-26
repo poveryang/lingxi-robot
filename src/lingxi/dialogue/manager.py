@@ -1323,6 +1323,7 @@ class DialogueManager:
         """所有者线程跑完 YOLOE 后由 UI 喂入；最多展示 top-3。"""
         from lingxi.dialogue.spatial import relative_phrase
 
+        # 保持 YOLOE conf 序；贴容器的候选由 relative_phrase 说「本身」，不改排序
         self._ovd_candidates = list(candidates[:3])
         self._ovd_index = 0
         if not self._ovd_candidates:

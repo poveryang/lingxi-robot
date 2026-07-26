@@ -51,19 +51,29 @@ def _project_to_front_camera(position: np.ndarray) -> np.ndarray:
     return np.array([float(delta @ right) / depth, float(delta @ up) / depth])
 
 
+# 世界系 XY：候选落在容器锚点附近 → 话术「XX本身」（YOLOE 常误检黄盒本体）
+CONTAINER_SELF_XY_M = 0.12
+
+
 def relative_phrase(position: np.ndarray, snapshot: list[dict],
                     exclude_ids: Optional[set[str]] = None,
                     *, prefer_containers: bool = False) -> str:
-    """生成主相机画面中的「XX左/右/上/下方」短语。"""
+    """生成主相机画面中的「XX左/右/上/下方」短语；贴容器则「XX本身」。"""
     anchor = nearest_anchor(
         position, snapshot, exclude_ids=exclude_ids,
         prefer_containers=prefer_containers)
     if anchor is None:
         return "桌上某个位置"
+    name = describe(anchor["id"])
+    # 优先识别「就是容器本体」：避免「黄盒右边」指的其实是黄盒自己
+    if "container" in (anchor.get("affordances") or ()):
+        p_xy = np.asarray(position, dtype=np.float64)[:2]
+        a_xy = np.asarray(anchor["state"]["position"], dtype=np.float64)[:2]
+        if float(np.linalg.norm(p_xy - a_xy)) < CONTAINER_SELF_XY_M:
+            return f"{name}本身"
     p = _project_to_front_camera(position)
     a = _project_to_front_camera(anchor["state"]["position"])
     du, dv = float(p[0] - a[0]), float(p[1] - a[1])
-    name = describe(anchor["id"])
     if abs(du) < 0.04 and abs(dv) < 0.04:
         return f"{name}旁边"
     if abs(du) >= abs(dv):

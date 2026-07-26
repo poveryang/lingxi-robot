@@ -324,6 +324,21 @@ def normalize_intent_json(raw: str, user_text: str,
                 out.pop("is_ng", None)
         return out
 
+    def _coerce_guest_cube_query(query: dict, text: str) -> dict:
+        """原文含魔方/彩色方块时，强制 guest cube 查询（防 padlock+rubiks_01 误标）。"""
+        out = dict(query)
+        mentions_cube = any(m in text for m in ("魔方", "彩色方块", "彩色立方"))
+        oid = out.get("object_id")
+        cat = out.get("category")
+        shape = out.get("shape")
+        if mentions_cube or oid == "rubiks_01" or cat == "rubiks" or shape == "rubiks":
+            out["category"] = "cube"
+            out["shape"] = "rubiks"
+            # 确认前 guest 不在闭集快照；臆造/泄漏的 object_id 会导致 NOT_FOUND 且不进 OVD
+            if oid in (None, "rubiks_01") or mentions_cube:
+                out.pop("object_id", None)
+        return out
+
     text = user_text or ""
     # 盘子是可承载参照物而非 container。此时原始 JSON 中的 category 尚未被
     # TargetQuery schema 丢弃，可精确改写对应子任务。
@@ -344,7 +359,13 @@ def normalize_intent_json(raw: str, user_text: str,
                 task["reference_query"] = _fix_platform_reference(ref)
             objq = task.get("object_query")
             if isinstance(objq, dict):
-                task["object_query"] = _fix_object_query(objq)
+                task["object_query"] = _coerce_guest_cube_query(
+                    _fix_object_query(objq), text)
+            # 「提/拿/抓起来」被误标成 inspect → pick（魔方指认前常见）
+            if (task.get("action") == "inspect"
+                    and any(m in text for m in ("提起来", "拿起来", "抓起来", "捡起来"))
+                    and not any(m in text for m in ("质检", "检查", "拍照", "拍一张"))):
+                task["action"] = "pick"
             # 「逐个/一个个/挨个」质检 → all_matching（与 few-shot 对齐的确定性纠偏）
             if (task.get("action") == "inspect"
                     and not task.get("all_matching")

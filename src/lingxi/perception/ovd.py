@@ -170,14 +170,35 @@ def conflict_phrase(overlap: ClosedOverlap | None) -> str:
     return "" if view is None else str(view["phrase"])
 
 
+def _container_self_mention(relative_where: str) -> str | None:
+    """「右边的黄色盒子本身」→「右边有一个黄色盒子」；非容器本体则 None。"""
+    if not relative_where.endswith("本身"):
+        return None
+    base = relative_where[:-2]
+    for side in ("左边", "右边"):
+        prefix = f"{side}的"
+        if base.startswith(prefix) and base.endswith("盒子"):
+            return f"{side}有一个{base[len(prefix):]}"
+    return base or None
+
+
 def confirm_question(relative_where: str, overlap: ClosedOverlap | None,
                      index: int, total: int) -> str:
-    """逐个确认候选；问法口语化，不限制用户必须回答固定口令。"""
+    """逐个确认候选；固定模板（非 LLM），问法口语化。
+
+    贴容器中心的候选按 conf 序先问盒子本身，例如：
+    「我看到右边有一个黄色盒子。这是你说的魔方吗？」
+    """
     _ = total
     lead = "我看到" if index == 0 else "那再看"
-    prefix = f"{lead}{relative_where}有个彩色方块。"
+    mention = _container_self_mention(relative_where)
+    if mention is not None:
+        prefix = f"{lead}{mention}。"
+    else:
+        prefix = f"{lead}{relative_where}有个彩色方块。"
     view = conflict_display(overlap)
-    if view:
+    if view and mention is None:
+        # 容器本体不问「疑似苹果」类冲突；普通候选保留闭集附带
         pct = int(round(float(view["conf"]) * 100))
         label = str(view["label"])
         prefix += f"它目前{label}，置信度{pct}%。"
@@ -202,7 +223,13 @@ def is_guest_object_query(query) -> bool:
         return False
     shape = getattr(query, "shape", None)
     category = getattr(query, "category", None)
-    return shape in ("rubiks", "cube") or category == "cube"
+    object_id = getattr(query, "object_id", None)
+    # object_id=rubiks_01：本地 LLM 常从场景说明抄出 id，却把 category 标成 padlock
+    return (
+        shape in ("rubiks", "cube")
+        or category in ("cube", "rubiks")
+        or object_id == "rubiks_01"
+    )
 
 
 def filter_unconfirmed_guests(snapshot: list[dict],

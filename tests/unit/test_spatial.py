@@ -42,6 +42,19 @@ def test_ovd_uses_front_camera_direction_and_stable_yellow_bin_anchor():
     assert phrase == "右边的黄色盒子左边"
 
 
+def test_ovd_bin_false_positive_phrased_as_itself():
+    """贴黄盒中心的候选应说「黄盒本身」，不要说「黄盒右边」。"""
+    from lingxi.simulation.desk_scene import BIN_LAYOUT
+
+    right = BIN_LAYOUT["right_bin_01"]
+    phrase = relative_phrase(
+        np.array([right[0] + 0.05, right[1] + 0.03, 0.03]),
+        _snapshot(),
+        prefer_containers=True,
+    )
+    assert phrase == "右边的黄色盒子本身"
+
+
 def test_ask_low_conf_sets_waiting():
     dm = DialogueManager(parser=object())  # type: ignore[arg-type]
     # 跳过 parser：直接 ask

@@ -27,6 +27,7 @@ from lingxi.perception.ovd import (
     is_guest_object_query,
     learning_ack_requested,
     parse_yes_no,
+    confirm_question,
     select_raw_topk,
 )
 from lingxi.scene.world_model import build_snapshot
@@ -225,6 +226,8 @@ def test_parse_yes_no_and_guest_query():
     assert parse_yes_no("这个认错了") == "no"
     assert is_guest_object_query(ObjectQuery(shape="rubiks"))
     assert is_guest_object_query(ObjectQuery(category="cube"))
+    # LLM 泄漏预加载 id、却把类别标成闭集 padlock 时仍应进 OVD
+    assert is_guest_object_query(ObjectQuery(category="padlock", object_id="rubiks_01"))
     assert not is_guest_object_query(ObjectQuery(category="apple"))
 
 
@@ -232,3 +235,29 @@ def test_selected_guest_layout_and_seed():
     from lingxi.simulation.desk_scene import GUEST_DEMO_SEED, GUEST_LAYOUT
     assert GUEST_LAYOUT["rubiks_01"] == (-0.02, 0.18)
     assert GUEST_DEMO_SEED == 33
+
+
+def test_yellow_bin_false_positive_asked_as_itself_first():
+    """黄盒本体常占 conf top-1：保持序，先问「是不是黄盒本身」，不后置候选。"""
+    from lingxi.dialogue.spatial import relative_phrase
+
+    snap = _snap()
+    bin_pos = [0.038, 0.465, 0.03]
+    where = relative_phrase(np.array(bin_pos), snap, prefer_containers=True)
+    assert where == "右边的黄色盒子本身"
+    q = confirm_question(where, None, 0, 2)
+    assert q == "我看到右边有一个黄色盒子。这是你说的魔方吗？"
+
+    bin_fp = OVDCandidate(
+        0.50, _mask(2, 2, 30, 20), (2, 2, 29, 19),
+        position=bin_pos,
+    )
+    cube = OVDCandidate(
+        0.40, _mask(10, 10, 14, 14), (10, 10, 13, 13),
+        closed_overlap=ClosedOverlap("apple", 0.86, 0.86),
+        position=[-0.015, 0.178, 0.039],
+    )
+    dm = DialogueManager(parser=FakeParser([]))
+    turn = dm.ingest_ovd_candidates([bin_fp, cube], snap)
+    assert dm._ovd_candidates[0] is bin_fp  # conf 序不变
+    assert turn.reply == "我看到右边有一个黄色盒子。这是你说的魔方吗？"

@@ -96,12 +96,30 @@ def test_interrupt_tts_order_idempotent_no_revive():
     assert len(cancel_calls) == 1
     assert any(x["content"] == CANCEL_ACK for x in app.chat_log)
 
+    # VAD 起说：只停 TTS，不 cancel 计划（防空 ASR/噪声误把持物放回原处）
+    app._tts_out.append("speaking.mp3")
+    m_vad = app.request_interrupt(
+        source="vad_speech_start", publish_ack=False, cancel_plan=False)
+    assert m_vad["cancel_plan"] is False
+    assert m_vad["plan_cancel_requested"] is None
+    assert m_vad["plan_cancel_accepted"] is False
+    assert list(app._tts_out) == []
+    assert len(cancel_calls) == 1
+
+    # 语音插话非取消口令：可 cancel 在途计划，但不得 clear_ovd（保 OVD「是的」）
+    app.dm.clear_ovd.reset_mock()
+    app.request_interrupt(
+        source="vad_utterance", publish_ack=False, cancel_plan=True, clear_ovd=False)
+    app.dm.clear_ovd.assert_not_called()
+    assert len(cancel_calls) == 2
+
     # 幂等：再取消不应让旧音频复活
     app._tts_out.append("stale.mp3")
     app.request_interrupt(source="test", publish_ack=False)
     assert list(app._tts_out) == []
-    assert app._tts_gen == 2
-    assert len(cancel_calls) == 2
+    assert app._tts_gen == 4
+    assert len(cancel_calls) == 3
+    app.dm.clear_ovd.assert_called()
     audio, sig, did = app._tts_stop_payload()
     assert did is True
     assert audio is None
