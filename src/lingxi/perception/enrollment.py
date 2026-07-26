@@ -208,15 +208,187 @@ def depth_crop_mask(
 
 def fuse_point_clouds(clouds: list[np.ndarray],
                       *, max_points: int = 80_000) -> np.ndarray:
-    """多视角世界系点云拼接（FK 已知外参，零配准）。"""
-    parts = [c for c in clouds if c is not None and len(c) > 0]
-    if not parts:
+    """多视角世界系点云拼接（FK 已知外参，零配准）。
+
+    支持 ``(N,3)`` XYZ 或 ``(N,6)`` XYZRGB（RGB 0..255）；混合输入时缺色列填灰。
+    """
+    parts_raw = [c for c in clouds if c is not None and len(c) > 0]
+    if not parts_raw:
         return np.empty((0, 3), dtype=np.float64)
+    parts: list[np.ndarray] = []
+    want6 = any(np.asarray(c).ndim == 2 and np.asarray(c).shape[1] >= 6
+                for c in parts_raw)
+    for c in parts_raw:
+        arr = np.asarray(c, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] < 3:
+            continue
+        if want6:
+            if arr.shape[1] >= 6:
+                parts.append(arr[:, :6])
+            else:
+                pad = np.full((len(arr), 3), 120.0, dtype=np.float64)
+                parts.append(np.concatenate([arr[:, :3], pad], axis=1))
+        else:
+            parts.append(arr[:, :3])
+    if not parts:
+        return np.empty((0, 6 if want6 else 3), dtype=np.float64)
     fused = np.concatenate(parts, axis=0)
     if len(fused) > max_points:
         idx = np.linspace(0, len(fused) - 1, max_points).astype(np.int64)
         fused = fused[idx]
     return fused.astype(np.float64)
+
+
+# REQ-08 样式 F：密桌面「地毯」+ 青色目标；抬高非目标物用略深木色区分
+_LIVE_TARGET_RGB = (40, 220, 255)
+_LIVE_DESK_RGB = (180, 150, 110)
+_LIVE_PROP_RGB = (120, 95, 75)  # 桌面以上的邻物（非目标）
+
+
+def colored_world_points_from_masks(
+    depth_m: np.ndarray,
+    K: np.ndarray,
+    E: np.ndarray,
+    target_mask: np.ndarray,
+    *,
+    background_mask: np.ndarray | None = None,
+    min_depth: float = 0.05,
+    target_rgb: tuple[int, int, int] = _LIVE_TARGET_RGB,
+    background_rgb: tuple[int, int, int] = _LIVE_DESK_RGB,
+    prop_rgb: tuple[int, int, int] = _LIVE_PROP_RGB,
+    desk_z_max: float = 0.025,
+    max_target_points: int = 40_000,
+    max_background_points: int = 70_000,
+) -> np.ndarray:
+    """目标 + 背景反投影为 ``(N,6)`` XYZRGB（样式 F：密木色桌面 + 青目标）。"""
+    from lingxi.perception.rgbd import world_points_from_mask
+
+    tgt = world_points_from_mask(depth_m, K, E, target_mask, min_depth=min_depth)
+    if len(tgt) > max_target_points:
+        idx = np.linspace(0, len(tgt) - 1, max_target_points).astype(np.int64)
+        tgt = tgt[idx]
+    chunks: list[np.ndarray] = []
+    if len(tgt) > 0:
+        cols = np.tile(np.asarray(target_rgb, dtype=np.float64), (len(tgt), 1))
+        # 轻微噪声避免「塑料块」感
+        cols = np.clip(cols + np.random.default_rng(0).normal(0, 6, cols.shape), 0, 255)
+        chunks.append(np.concatenate([tgt, cols], axis=1))
+    if background_mask is not None:
+        bg = world_points_from_mask(
+            depth_m, K, E, background_mask, min_depth=min_depth)
+        if len(bg) > max_background_points:
+            idx = np.linspace(0, len(bg) - 1, max_background_points).astype(np.int64)
+            bg = bg[idx]
+        if len(bg) > 0:
+            desk = bg[:, 2] <= float(desk_z_max)
+            cols = np.empty((len(bg), 3), dtype=np.float64)
+            cols[desk] = np.asarray(background_rgb, dtype=np.float64)
+            cols[~desk] = np.asarray(prop_rgb, dtype=np.float64)
+            # 木纹噪声
+            rng = np.random.default_rng(1)
+            cols = np.clip(cols + rng.normal(0, 10, cols.shape), 0, 255)
+            chunks.append(np.concatenate([bg, cols], axis=1))
+    if not chunks:
+        return np.empty((0, 6), dtype=np.float64)
+    return np.concatenate(chunks, axis=0)
+
+
+def background_mask_excluding(
+    depth_m: np.ndarray,
+    target_mask: np.ndarray,
+    *,
+    robot_mask: np.ndarray | None = None,
+    min_depth: float = 0.05,
+) -> np.ndarray:
+    """有效深度且非目标、非机械臂的背景掩码。"""
+    out = ((depth_m > min_depth) & (target_mask == 0)).astype(np.uint8) * 255
+    if robot_mask is not None:
+        out[robot_mask > 0] = 0
+    return out
+
+
+def robot_mask_from_seg(seg: np.ndarray, robot_seg_ids: set[int] | None) -> np.ndarray:
+    if seg.ndim == 3:
+        seg = seg[..., 0]
+    out = np.zeros(seg.shape[:2], dtype=np.uint8)
+    if not robot_seg_ids:
+        return out
+    for rid in robot_seg_ids:
+        out[seg == int(rid)] = 255
+    return out
+
+
+def render_cloud_from_camera(
+    points: np.ndarray,
+    K: np.ndarray,
+    E: np.ndarray,
+    image_shape: tuple[int, int],
+    *,
+    colors: np.ndarray | None = None,
+    size: tuple[int, int] = (384, 384),
+    z_buffer_eps: float = 0.004,
+    max_render_points: int = 28_000,
+    bg_rgb: tuple[int, int, int] = (11, 15, 20),
+) -> np.ndarray:
+    """用腕相机 K/E 把世界系着色点云投成预览图（z-buffer 消隐）。
+
+    ``points`` 可为 ``(N,3)`` 或 ``(N,6)``；``image_shape`` 为产生该 K 的原图 (H,W)。
+    """
+    del z_buffer_eps  # 保留参数兼容；当前用远→近覆盖近似消隐
+    out_h, out_w = int(size[0]), int(size[1])
+    img = np.empty((out_h, out_w, 3), dtype=np.uint8)
+    img[:] = np.asarray(bg_rgb, dtype=np.uint8)
+    if points is None:
+        return img
+    pts = np.asarray(points, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] < 3 or len(pts) == 0:
+        return img
+    xyz = pts[:, :3]
+    if colors is not None:
+        cols = np.asarray(colors, dtype=np.float64)
+        if cols.shape[0] != len(xyz):
+            cols = np.full((len(xyz), 3), 40.0, dtype=np.float64)
+        else:
+            cols = cols[:, :3]
+    elif pts.shape[1] >= 6:
+        cols = pts[:, 3:6]
+    else:
+        cols = np.full((len(xyz), 3), 40.0, dtype=np.float64)
+
+    if len(xyz) > max_render_points:
+        idx = np.linspace(0, len(xyz) - 1, max_render_points).astype(np.int64)
+        xyz, cols = xyz[idx], cols[idx]
+
+    h, w = int(image_shape[0]), int(image_shape[1])
+    if h < 8 or w < 8:
+        return img
+    R, t = E[:3, :3], E[:3, 3]
+    pc = xyz @ R.T + t
+    z = pc[:, 2]
+    keep = z > 0.05
+    pc, z, cols = pc[keep], z[keep], cols[keep]
+    if len(pc) == 0:
+        return img
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+    u = (pc[:, 0] * fx / z + cx).astype(np.int32)
+    v = (pc[:, 1] * fy / z + cy).astype(np.int32)
+    inb = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+    u, v, z, cols = u[inb], v[inb], z[inb], cols[inb]
+    if len(u) == 0:
+        return img
+
+    # 远→近写入，近处覆盖；比逐像素 Python 比较更快
+    order = np.argsort(-z)
+    u, v, cols = u[order], v[order], cols[order]
+    canvas = np.empty((h, w, 3), dtype=np.uint8)
+    canvas[:] = np.asarray(bg_rgb, dtype=np.uint8)
+    # 近处后写覆盖远处
+    canvas[v, u] = np.clip(cols, 0, 255).astype(np.uint8)
+    # 轻微膨胀减轻稀疏孔洞
+    canvas = cv2.dilate(canvas, np.ones((2, 2), np.uint8), iterations=1)
+    if (h, w) != (out_h, out_w):
+        canvas = cv2.resize(canvas, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    return np.ascontiguousarray(canvas)
 
 
 def project_points_hidden_surface(
@@ -455,6 +627,70 @@ def plot_iou_histogram(ious: list[float], out_path: Path) -> Path:
 LIVE_CLOUD_PREVIEW_SIZE = (384, 384)
 LIVE_CLOUD_MAX_POINTS = 80_000
 LIVE_CLOUD_MIN_POINTS = 8
+LIVE_CLOUD_MAX_RENDER_POINTS = 48_000
+# 样式 D：非目标区域亮度/饱和度倍率（仍可见，但不抢戏）
+_STYLE_D_OUTSIDE_BRIGHTNESS = 0.38
+_STYLE_D_OUTSIDE_SATURATION = 0.22
+_STYLE_D_GLOW_RGB = (40, 220, 255)
+_STYLE_D_GLOW_ALPHA = 0.40
+
+
+def render_wrist_rgb_target_glow(
+    rgb: np.ndarray,
+    target_mask: np.ndarray,
+    *,
+    size: tuple[int, int] = LIVE_CLOUD_PREVIEW_SIZE,
+    outside_brightness: float = _STYLE_D_OUTSIDE_BRIGHTNESS,
+    outside_saturation: float = _STYLE_D_OUTSIDE_SATURATION,
+    glow_rgb: tuple[int, int, int] = _STYLE_D_GLOW_RGB,
+    glow_alpha: float = _STYLE_D_GLOW_ALPHA,
+    glow_dilate_px: int = 7,
+) -> np.ndarray:
+    """样式 D：腕部 RGB 为底；目标高亮描边；目标以外压暗去饱和（仍可见）。"""
+    img = np.asarray(rgb)
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+    else:
+        img = np.ascontiguousarray(img[..., :3])
+    if img.dtype != np.uint8:
+        img = np.clip(img, 0, 255).astype(np.uint8)
+    h, w = img.shape[:2]
+    m = np.asarray(target_mask)
+    if m.ndim == 3:
+        m = m[..., 0]
+    m = (m > 0).astype(np.uint8)
+    if m.shape[:2] != (h, w):
+        m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
+
+    hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV).astype(np.float32)
+    outside = m == 0
+    hsv[outside, 1] *= float(outside_saturation)
+    hsv[outside, 2] *= float(outside_brightness)
+    faded = cv2.cvtColor(np.clip(hsv, 0, 255).astype(np.uint8), cv2.COLOR_HSV2RGB)
+
+    out = faded.astype(np.float32)
+    tgt = m > 0
+    out[tgt] = img[tgt].astype(np.float32)
+
+    if glow_dilate_px > 0:
+        k = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (glow_dilate_px, glow_dilate_px))
+        soft = cv2.dilate(m, k, iterations=1)
+    else:
+        soft = m
+    glow = np.asarray(glow_rgb, dtype=np.float32)
+    ring = (soft > 0) & (~tgt)
+    if ring.any():
+        out[ring] = (1.0 - 0.55) * out[ring] + 0.55 * glow
+    if tgt.any():
+        a = float(glow_alpha)
+        out[tgt] = (1.0 - a) * img[tgt].astype(np.float32) + a * glow
+
+    out_u8 = np.clip(out, 0, 255).astype(np.uint8)
+    out_h, out_w = int(size[0]), int(size[1])
+    if out_h > 0 and out_w > 0 and (h, w) != (out_h, out_w):
+        out_u8 = cv2.resize(out_u8, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    return np.ascontiguousarray(out_u8)
 _LIVE_DONE_RGB = (46, 204, 113)      # 完成视点绿
 _LIVE_PENDING_RGB = (120, 120, 120)  # 未完成灰
 _LIVE_EMPTY_TEXT = "Waiting for a valid view"
@@ -590,20 +826,39 @@ def merge_and_publish_live_cloud(
     views_done: int,
     views_total: int,
     max_points: int = LIVE_CLOUD_MAX_POINTS,
+    camera_K: np.ndarray | None = None,
+    camera_E: np.ndarray | None = None,
+    camera_shape: tuple[int, int] | None = None,
+    preview_rgb: np.ndarray | None = None,
+    preview_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """合并本视点真实点 → 渲染预览 → 写回 store；返回封顶后的累计点云。"""
+    """合并本视点真实点 → 渲染预览 → 写回 store；返回封顶后的累计点云。
+
+    预览优先样式 D（腕 RGB + 目标高亮 + 非目标淡化）；否则回退点云/俯视。
+    """
+    del camera_K, camera_E, camera_shape  # 样式 D 不依赖投影；保留参数兼容旧调用
     parts: list[np.ndarray] = []
     if accum is not None and len(accum) > 0:
         parts.append(np.asarray(accum, dtype=np.float64))
     if new_points is not None and len(new_points) > 0:
         parts.append(np.asarray(new_points, dtype=np.float64))
     fused = fuse_point_clouds(parts, max_points=max_points)
-    preview = render_live_cloud_preview(
-        fused,
-        planned_views,
-        completed_view_indices=completed_view_indices,
-        target=target,
-    )
+    if preview_rgb is not None and preview_mask is not None:
+        preview = render_wrist_rgb_target_glow(
+            preview_rgb, preview_mask, size=LIVE_CLOUD_PREVIEW_SIZE)
+    elif len(fused) >= LIVE_CLOUD_MIN_POINTS:
+        xyz = fused[:, :3] if fused.ndim == 2 and fused.shape[1] >= 3 else fused
+        preview = render_live_cloud_preview(
+            xyz,
+            planned_views,
+            completed_view_indices=completed_view_indices,
+            target=target,
+        )
+    else:
+        preview = render_live_cloud_preview(
+            None, planned_views,
+            completed_view_indices=completed_view_indices, target=target,
+        )
     store.update(
         cloud_preview=preview,
         views_done=int(views_done),
@@ -1074,6 +1329,7 @@ def run_enrollment(
 ) -> dict:
     """所有者线程入口：环拍→翻面→再环拍→holdout；写出数据集与展品。
 
+    holdout 在同场景内加大视点扰动续拍，不再每帧 ``env.reset``（避免臂反复回位）。
     不开启 session.recording，避免录像缓冲 RSS 回归。
     """
     from lingxi.perception.dataset import (
@@ -1156,9 +1412,11 @@ def run_enrollment(
     use_recon_labels = False  # 最终由质量门决定；过程中先存双侧
     shadow_abandoned = False
     shadow_reason = ""
-    accum_cloud = np.empty((0, 3), dtype=np.float64)
+    accum_cloud = np.empty((0, 6), dtype=np.float64)
     views_done = 0
     views_total = (1 + cfg.n_flip_rounds) * min(cfg.n_views, len(SAFE_WRIST_VIEWS))
+    last_preview_rgb: np.ndarray | None = None
+    last_preview_mask: np.ndarray | None = None
 
     def save_sample(
         rgb, lines, camera_meta, overlay=None, *, holdout=False, prefix="wrist_"
@@ -1242,10 +1500,17 @@ def run_enrollment(
                         store.update(discarded_frames=discarded)
                         continue
 
-                    # UI 方案 B 使用真实腕部深度反投影；目标区域来源为仿真分割，
-                    # 与训练标签来源一致并在演示说明中如实披露，不伪造物体轮廓。
+                    # UI 样式 D：腕 RGB 跟手；目标青光高亮；非目标压暗去饱和仍可见。
+                    # 目标 mask 来自仿真分割，与训练标签一致，演示中如实披露。
                     try:
-                        live_pts = world_points_from_mask(depth_m, K, E, gt_mask)
+                        preview = render_wrist_rgb_target_glow(
+                            rgb, gt_mask, size=LIVE_CLOUD_PREVIEW_SIZE)
+                        store.update(cloud_preview=preview)
+                        last_preview_rgb = np.ascontiguousarray(rgb[..., :3].copy())
+                        last_preview_mask = (gt_mask > 0).astype(np.uint8) * 255
+                        # 仍累积目标点云供融合/落盘；预览不再依赖密背景点
+                        live_pts = colored_world_points_from_masks(
+                            depth_m, K, E, gt_mask, background_mask=None)
                         if len(live_pts) > 0:
                             view_live_clouds.append(live_pts)
                     except Exception:  # 预览失败不影响数据主线
@@ -1381,6 +1646,8 @@ def run_enrollment(
                         target=target,
                         views_done=views_done,
                         views_total=views_total,
+                        preview_rgb=last_preview_rgb,
+                        preview_mask=last_preview_mask,
                     )
 
             # 轮内融合 + 隐藏面消除反标（若影子仍可用）
@@ -1442,41 +1709,50 @@ def run_enrollment(
             if valid >= cfg.target_valid:
                 break
 
-        # Holdout：不同 seed 摆位
-        store.update(message="采集 holdout", wall_s=_wall())
+        # Holdout：同场景继续采独立评估帧（加大视点扰动）。
+        # 旧实现每帧 env.reset(seed) → 臂回默认位再 IK 对准，末段观感很差；
+        # 评估多样性改由视点扰动承担，不再整场复位。
+        store.update(message="采集 holdout（同场景续拍）", wall_s=_wall())
         holdout_n = 0
-        env = session.env
+        t_hand_tcp = _hand_to_tcp(base)
         for hi in range(cfg.holdout_frames * 3):  # 允许 IK 失败重试
             if holdout_n >= cfg.holdout_frames:
                 break
             if _cancelled() or _wall() > cfg.max_wall_s:
                 raise SkillCancelled()
-            seed = cfg.holdout_seeds_base + hi
-            env.reset(seed=seed)
-            session.sync_after_reset()
-            session.settle(12)
-            t_hand_tcp = _hand_to_tcp(base)
             actor = base.objects[cfg.object_id]
             target = np.asarray(actor.pose.sp.p, dtype=np.float64)
             target[2] = max(float(target[2]), 0.03)
             az, el, dist = SAFE_WRIST_VIEWS[hi % len(SAFE_WRIST_VIEWS)]
-            az, el, dist = perturb_view(az, el, dist, rng)
+            # 比训练环拍更大扰动，拉开 holdout 视角分布
+            az, el, dist = perturb_view(
+                az, el, dist, rng, daz=14.0, delv=10.0, dd=0.05)
             eye, tgt = viewpoint_eye_target(target, az, el, dist)
             if not _ik_to_lookat(session, eye, tgt, t_hand_tcp):
                 continue
             session.settle(4)
             rgb, depth_m, seg, K, E = _capture_hand_rgbd_seg(session.env)
-            store.update(wrist_rgb=rgb)
             tid = _target_seg_id(base, cfg.object_id)
             if tid is None:
+                store.update(wrist_rgb=rgb)
                 continue
             gt_mask = exclude_robot_from_mask(seg, tid, robot_ids)
+            try:
+                preview = render_wrist_rgb_target_glow(
+                    rgb, gt_mask, size=LIVE_CLOUD_PREVIEW_SIZE)
+                store.update(wrist_rgb=rgb, cloud_preview=preview)
+            except Exception:  # noqa: BLE001
+                store.update(wrist_rgb=rgb)
             lines = binary_mask_to_yolo_line(gt_mask, RUBIKS_CLASS_ID)
             if not lines:
                 continue
+            view_id = cfg.holdout_seeds_base + hi
             cam = {
                 "K": K.tolist(), "E": E.tolist(),
-                "split": "holdout", "seed": seed,
+                "split": "holdout",
+                "seed": view_id,  # 兼容旧字段；现为视点序号而非 env.reset seed
+                "holdout_placement": "continuous_no_reset",
+                "view": {"azim": az, "elev": el, "dist": dist, "holdout_idx": hi},
                 "object_pose": {
                     "p": [float(x) for x in actor.pose.sp.p],
                     "q": [float(x) for x in actor.pose.sp.q],
@@ -1484,7 +1760,8 @@ def run_enrollment(
             }
             stem = save_sample(rgb, lines, cam, holdout=True, prefix="wrist_")
             frames_meta.append({
-                "stem": stem, "split": "holdout", "seed": seed,
+                "stem": stem, "split": "holdout", "seed": view_id,
+                "holdout_placement": "continuous_no_reset",
                 "camera_domain": "desk_hand_camera_moving",
             })
 
@@ -1494,7 +1771,8 @@ def run_enrollment(
             if flines and fmask is not None:
                 fcam = {
                     "K": fK.tolist(), "E": fE.tolist(),
-                    "split": "holdout", "seed": seed,
+                    "split": "holdout", "seed": view_id,
+                    "holdout_placement": "continuous_no_reset",
                     "camera_domain": "desk_front_camera_fixed_calibration",
                     "camera_pose_changed": False,
                     "label_source": "simulation_gt",
@@ -1505,7 +1783,8 @@ def run_enrollment(
                     frgb, flines, fcam, holdout=True, prefix="front_"
                 )
                 frames_meta.append({
-                    "stem": fstem, "split": "holdout", "seed": seed,
+                    "stem": fstem, "split": "holdout", "seed": view_id,
+                    "holdout_placement": "continuous_no_reset",
                     "camera_domain": "desk_front_camera_fixed_calibration",
                     "label_source": "simulation_gt",
                 })

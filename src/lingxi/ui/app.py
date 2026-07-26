@@ -1283,27 +1283,33 @@ class LingxiApp:
         )
         return "", self.history(), audio, sig
 
-    # ---------------- 语音输入（流式麦克风 → VAD 截句 → ASR → 对话 → TTS） ----------------
-    # 能量 VAD：说过话（≥MIN_SPEECH）后连续静音 ≥SILENCE 即截句发送——
-    # 用户只需第一次点开麦克风，之后说完停顿即自动执行，无需任何按键
-    VAD_RMS_THRESHOLD = int(__import__("os").environ.get("LINGXI_VAD_RMS", 450))
-    # ↑ int16 均方根能量门限（用户实测 300 偏低：频繁截出空语音段）
-    VAD_SILENCE_SEC = 1.2
-    VAD_MIN_SPEECH_SEC = 0.35
+    # ---------------- 语音输入（点按开麦 → 累积 → 再点停麦整段 ASR → 对话 → TTS） ----------------
+    # 交互：点一次进语音模式并保持录音；再点一次才停录、识别并发送。不因静音自动截句/回灰。
+    VAD_RMS_THRESHOLD = int(__import__("os").environ.get("LINGXI_VAD_RMS", 280))
+    # ↑ int16 均方根；略降以适配笔记本麦/浏览器增益偏低（仍只用于起说停 TTS）
+    VAD_MIN_SPEECH_SEC = 0.25
+    VAD_MIN_COMMIT_SEC = 0.30  # 停麦时缓冲总时长下限（不依赖能量门限）
+    VAD_MAX_BUF_SEC = 90.0  # 单次语音模式最长缓冲，防无限增长
 
     def voice_stream(self, chunk):
-        """流式回调只做 VAD 截句入队（毫秒级返回）——绝不阻塞麦克风流。"""
+        """流式回调只累积音频（毫秒级返回）；输出 RMS 供声波条跟嘴型跳动。"""
+        rms = 0.0
         try:
-            self._voice_stream(chunk)
+            rms = float(self._voice_stream(chunk) or 0.0)
         except Exception as e:  # noqa: BLE001 - UI 事件绝不裸抛
             import traceback
             self.logger.log("ui", "voice_crash", error=repr(e),
                             traceback=traceback.format_exc())
+        import time as _t
+        return (
+            f'<span id="lingxi-voice-rms" data-rms="{rms:.0f}" '
+            f'data-ts="{int(_t.time() * 1000)}"></span>'
+        )
 
-    def _voice_stream(self, chunk):
+    def _voice_stream(self, chunk) -> float:
         import numpy as np
         if chunk is None or self._switching or self._scene_failed:
-            return
+            return 0.0
         sr, data = chunk
         if data.ndim > 1:
             data = data.mean(axis=1)
@@ -1314,7 +1320,6 @@ class LingxiApp:
         dur = len(data) / sr
         rms = float(np.sqrt(np.mean(data.astype(np.float64) ** 2)))
         speech_started = False
-        audio = None
         with self._vad_lock:
             self._v_sr = sr
             self._vbuf.append(data)
@@ -1322,7 +1327,7 @@ class LingxiApp:
                 prev = self._v_speech_sec
                 self._v_speech_sec += dur
                 self._v_silence_sec = 0.0
-                # 有效语音刚达到阈值：触发与文本「停」同一 cancel（非任意噪声）
+                # 有效语音刚达到阈值：只停 TTS，不截句发送
                 if (getattr(self, "_vad_speech_armed", True)
                         and prev < self.VAD_MIN_SPEECH_SEC
                         <= self._v_speech_sec):
@@ -1334,16 +1339,52 @@ class LingxiApp:
                     # 还没开口：只保留最近 1 秒的前导缓冲，防无限增长
                     while sum(len(b) for b in self._vbuf) > sr:
                         self._vbuf.pop(0)
-            if (self._v_speech_sec >= self.VAD_MIN_SPEECH_SEC
-                    and self._v_silence_sec >= self.VAD_SILENCE_SEC):
-                audio = np.concatenate(self._vbuf)
-                self._vad_reset()
+            # 已开口：整段留到 stop_recording → voice_commit；超长则丢最旧块
+            max_samples = int(sr * self.VAD_MAX_BUF_SEC)
+            total = sum(len(b) for b in self._vbuf)
+            while total > max_samples and self._vbuf:
+                dropped = self._vbuf.pop(0)
+                total -= len(dropped)
         if speech_started:
             # 起说只停 TTS；不立刻 cancel 计划——空 ASR/噪声曾误取消并把持物「放回原处」。
             self.request_interrupt(
                 source="vad_speech_start", publish_ack=False, cancel_plan=False)
-        if audio is not None:
-            self._utt_queue.put((audio, sr))
+        return rms
+
+    def voice_commit(self):
+        """停麦：整段缓冲入队 ASR。幂等——已清空的缓冲再次调用为 no-op。"""
+        import numpy as np
+        audio = None
+        sr = 16000
+        speech_sec = 0.0
+        total_sec = 0.0
+        try:
+            with self._vad_lock:
+                sr = int(self._v_sr or 16000)
+                speech_sec = float(self._v_speech_sec)
+                n_samples = int(sum(len(b) for b in self._vbuf))
+                total_sec = float(n_samples) / float(max(sr, 1))
+                # 用户已明确停麦：按总时长提交，不因能量门限把整段扔掉
+                if self._vbuf and total_sec >= self.VAD_MIN_COMMIT_SEC:
+                    audio = np.concatenate(self._vbuf)
+                self._vad_reset()
+            if audio is not None:
+                self._utt_queue.put((audio, sr))
+                self.logger.log(
+                    "ui", "voice_commit", samples=int(len(audio)),
+                    sr=sr, speech_sec=speech_sec, total_sec=total_sec)
+            else:
+                self.logger.log(
+                    "ui", "voice_commit_empty",
+                    speech_sec=speech_sec, total_sec=total_sec)
+                if total_sec > 0 or speech_sec > 0:
+                    self._append(
+                        "assistant", "没有录到足够语音，请按空格再说一次。")
+        except Exception as e:  # noqa: BLE001 - UI 事件绝不裸抛
+            import traceback
+            self.logger.log("ui", "voice_commit_crash", error=repr(e),
+                            traceback=traceback.format_exc())
+        return None
 
     def _voice_worker(self):
         """语音工作线程：顺序消费截句 → ASR → 对话 → TTS 入 deque（tick 送前端）。"""
@@ -1360,6 +1401,8 @@ class LingxiApp:
                     w.writeframes(audio.tobytes())
                 text = self.asr.transcribe(path)
                 if not text:
+                    self.logger.log("ui", "asr_empty", samples=int(len(audio)), sr=sr)
+                    self._append("assistant", "没听清，请靠近麦克风按空格再说一次。")
                     continue
                 # 回声防御：播报后短窗口内，识别结果若是最近播报的子串
                 # （外放被麦克风收回，如「继续」⊂「收到，继续执行」）→ 丢弃。
@@ -1374,6 +1417,7 @@ class LingxiApp:
                         and len(clean(text)) >= 2
                         and clean(text) in spoken):
                     self.logger.log("ui", "echo_dropped", text=text)
+                    self._append("assistant", "刚才像是扬声器回声，已忽略；请再说一次。")
                     continue
                 # 有有效文本后再取消在途计划，并等到 idle 再提交，避免排队被 cancel 清空。
                 # 非取消口令勿 clear_ovd：否则 OVD「是的」前会把确认态清成 idle，再问一遍。
@@ -1562,6 +1606,10 @@ class LingxiApp:
         if selected not in valid_slugs:
             selected = None
             self._selected_learning_slug = None
+        # 仅一个待学习对象时自动选中，采集结束后可直接点训练
+        if selected is None and len(objects) == 1 and phase != "capturing":
+            selected = objects[0]["slug"]
+            self._selected_learning_slug = selected
 
         if phase == "capturing":
             message = (
@@ -1884,9 +1932,8 @@ class LingxiApp:
 # UI-01 布局 / 通讯入口（纯展示层；不改感知数据、线程归属、业务功能）
 # ---------------------------------------------------------------------------
 APP_TITLE = "灵犀万象"
-# Gradio 6.20 流式 Audio 无可靠 Space-hold PTT API（DOM 点录/服务端 recording
-# 往返均竞态）；声波按钮直接启停既有的浏览器流式麦克风控件。
-PTT_MODE = "direct_mic_toggle"
+# 空格切换启停流式麦克风（非按住 PTT）；点按声波按钮同样生效。
+PTT_MODE = "space_toggle"
 PTT_CAPABLE = False
 
 # 主预览宽视口三列；≤1280 断点后全局独占一行，辅助列+状态同组并排（状态不单独换行）
@@ -2288,11 +2335,21 @@ UI_CSS = """
   margin: 0 !important; font-size: 0.95rem !important;
   font-weight: 600 !important; line-height: 1.3 !important;
 }
-#learning-actions button {
+/* Gradio 6 Button 用 class=hidden（display:none 无 !important）。
+   不得对 hidden 按钮再写 display:!important，否则取消键假显示、
+   JS 误判仍在采集、lingxi-capturing 卡死、列表/训练被藏。 */
+#learning-actions button:not(.hidden):not(.hide) {
   min-width: 76px !important; width: 100% !important; height: 30px !important;
   padding: 3px 10px !important; font-size: 12px !important; white-space: nowrap !important;
   display: inline-flex !important; align-items: center !important;
   justify-content: center !important; overflow: hidden !important;
+}
+#btn-enroll.hidden, #btn-enroll-cancel.hidden, #btn-train.hidden,
+#btn-recollect.hidden, #learning-actions button.hidden,
+#btn-enroll.hide, #btn-enroll-cancel.hide, #btn-train.hide,
+#btn-recollect.hide, #learning-actions button.hide,
+#learning-cloud.hidden, #learning-cloud.hide {
+  display: none !important;
 }
 #btn-enroll, #btn-enroll-cancel, #btn-train {
   flex: 0 0 76px !important; width: 76px !important; min-width: 76px !important;
@@ -2503,30 +2560,44 @@ body.lingxi-voice-mode #lingxi-mic-face::after,
   pointer-events: none !important;
 }
 #voice-waveform {
-  display: none !important; flex: 1 1 auto !important;
+  display: none !important; flex: 1 1 0 !important;
   height: var(--lingxi-compose-h) !important; min-width: 0 !important;
   border: 0; border-radius: 0; background: #f7f8fa;
-  align-items: center; justify-content: center; margin: 0 !important;
+  align-items: center; justify-content: flex-start; gap: 10px;
+  margin: 0 !important; padding: 0 12px !important;
+  box-sizing: border-box !important;
 }
-.voice-wave-bars { display: flex; align-items: center; gap: 4px; height: 28px; }
+.voice-wave-bars {
+  display: flex; align-items: center; gap: 3px; height: 28px; flex: 0 0 auto;
+}
 .voice-wave-bars i {
-  display: block; width: 3px; height: 8px; border-radius: 2px;
-  background: #07c160; animation: lingxi-wave 0.9s ease-in-out infinite alternate;
+  display: block; width: 3px; height: 5px; border-radius: 2px;
+  background: #07c160; transition: height 60ms linear;
 }
-.voice-wave-bars i:nth-child(2n) { animation-delay: .12s; }
-.voice-wave-bars i:nth-child(3n) { animation-delay: .24s; }
-.voice-wave-bars i:nth-child(4n) { animation-delay: .36s; }
-@keyframes lingxi-wave { from { height: 6px; opacity: .55; } to { height: 26px; opacity: 1; } }
-/* 录音与键盘输入可并行：按钮变绿已足够提示，不再用声波替换文本框。 */
+.voice-wave-hint {
+  font-size: 12px; color: #667085; white-space: nowrap; user-select: none;
+}
+#voice-rms {
+  display: none !important; width: 0 !important; height: 0 !important;
+  overflow: hidden !important; position: absolute !important;
+  pointer-events: none !important;
+}
+/* 录音中：输入框换成声波，条高跟麦克风能量，便于确认「有没有在说话」 */
 body.lingxi-voice-mode #compose-box,
-#compose-input-half.lingxi-voice-mode #compose-box { display: block !important; }
+#compose-input-half.lingxi-voice-mode #compose-box { display: none !important; }
 body.lingxi-voice-mode #voice-waveform,
-#compose-input-half.lingxi-voice-mode #voice-waveform { display: none !important; }
+#compose-input-half.lingxi-voice-mode #voice-waveform {
+  display: flex !important;
+}
 #reply-audio-half {
   flex: 1 1 50% !important; width: 50% !important; min-width: 0 !important;
   min-height: var(--lingxi-compose-h) !important;
   height: var(--lingxi-compose-h) !important;
   margin: 0 !important; padding: 0 !important; position: relative !important;
+  /* 圆角裁剪落在外层，避免内层圆角与外层直角白底错位露空白 */
+  overflow: hidden !important;
+  border: 1px solid #d0d5dd !important; border-radius: 9px !important;
+  background: #f7f8fa !important; box-sizing: border-box !important;
 }
 #reply-audio {
   width: 100% !important; min-width: 0 !important;
@@ -2539,12 +2610,18 @@ body.lingxi-voice-mode #voice-waveform,
 #reply-audio .control-wrapper,
 #reply-audio .settings-wrapper,
 #reply-audio .rewind,
-#reply-audio .skip { display: none !important; }
+#reply-audio .skip,
+#reply-audio .label-wrap,
+#reply-audio [data-testid="block-info"],
+/* 空闲占位文案/残影 */
+#reply-audio .empty,
+#reply-audio .empty * { display: none !important; }
 #reply-audio .component-wrapper {
   position: relative !important; width: 100% !important;
   height: var(--lingxi-compose-h) !important; min-height: var(--lingxi-compose-h) !important;
   padding: 4px 6px 4px 42px !important; margin: 0 !important; box-sizing: border-box !important;
-  border: 1px solid #d0d5dd !important; border-radius: 9px !important; background: #f7f8fa !important;
+  /* 边框/圆角改由 #reply-audio-half 承担，避免双重圆角四角露白 */
+  border: 0 !important; border-radius: 0 !important; background: #f7f8fa !important;
 }
 #reply-audio .waveform-container {
   width: 100% !important; height: 32px !important; min-height: 32px !important;
@@ -2567,11 +2644,6 @@ body.lingxi-voice-mode #voice-waveform,
   #compose-row.lingxi-compose, .lingxi-compose { flex-wrap: wrap !important; }
   #compose-input-half, #reply-audio-half { flex-basis: 100% !important; width: 100% !important; }
 }
-#reply-audio .label-wrap {
-  font-size: 11px !important; margin: 0 !important; padding: 0 !important;
-  line-height: 1.1 !important;
-}
-#reply-audio .empty { padding: 2px !important; }
 #tts-stop-sig {
   display: none !important; width: 0 !important; height: 0 !important;
   margin: 0 !important; padding: 0 !important; overflow: hidden !important;
@@ -2595,6 +2667,11 @@ body.lingxi-voice-mode #voice-waveform,
   height: 100% !important; overflow: hidden !important;
 }
 #ptt-hint-wrap, #ptt-hint { display: none !important; }
+#btn-voice-commit {
+  display: none !important; width: 0 !important; height: 0 !important;
+  margin: 0 !important; padding: 0 !important; overflow: hidden !important;
+  position: absolute !important; pointer-events: none !important;
+}
 """
 
 UI_HEAD = """
@@ -2646,48 +2723,139 @@ UI_HEAD = """
     }
     if (root.lastElementChild !== face) root.appendChild(face);
   }
+  function applyVoiceBars(rms) {
+    var bars = document.querySelectorAll("#voice-waveform .voice-wave-bars i");
+    if (!bars.length) return;
+    // int16 RMS：安静约 <200，正常说话常 400–3000+
+    var level = Math.max(0, Math.min(1, (rms - 80) / 2200));
+    for (var i = 0; i < bars.length; i++) {
+      var shape = 0.4 + 0.6 * Math.abs(Math.sin(i * 1.35 + level * 6.2));
+      var h = 4 + level * 24 * shape;
+      bars[i].style.height = h.toFixed(1) + "px";
+      bars[i].style.opacity = (0.45 + 0.55 * level).toFixed(2);
+    }
+  }
+  function syncVoiceBarsFromRms() {
+    if (!window.__lingxiVoiceOn) return;
+    var el = document.getElementById("lingxi-voice-rms");
+    var rms = el ? parseFloat(el.getAttribute("data-rms") || "0") : 0;
+    if (!isFinite(rms)) rms = 0;
+    applyVoiceBars(rms);
+  }
   function applyVoiceClass(on) {
+    on = !!on;
+    window.__lingxiVoiceOn = on;
     document.body.classList.toggle("lingxi-voice-mode", on);
     var compose = document.getElementById("compose-input-half");
     if (compose) compose.classList.toggle("lingxi-voice-mode", on);
     var root = document.getElementById("mic-audio");
-    if (root) root.title = on ? "正在听，再点停止" : "语音输入";
+    if (root) root.title = on ? "正在听，再按空格结束并发送" : "按空格开始语音";
     ensureMicFace();
+    if (on) syncVoiceBarsFromRms();
+    else applyVoiceBars(0);
+  }
+  function micHasStop(root) {
+    return !!(root && root.querySelector("button.stop-button, .stop-button"));
+  }
+  function gradioMicToggleButton() {
+    var root = document.getElementById("mic-audio");
+    if (!root) return null;
+    return root.querySelector("button.stop-button")
+      || root.querySelector("button.record-button")
+      || root.querySelector("button");
   }
   function updateVoiceState() {
-    // 流式 chunk 重绘会短暂拿掉 .stop-button；粘滞绿底，避免闪原生橙红。
+    // 图标只跟本地 __lingxiVoiceOn：开着一直绿，再按空格/再点才灰。
+    // 绝不根据 .stop-button 自动回灰（流式重绘会短暂弄丢 stop，跟了就闪）。
     ensureMicFace();
+    applyVoiceClass(!!window.__lingxiVoiceOn);
+  }
+  function isTypingTarget(el) {
+    if (!el || el === document.body) return false;
+    var tag = (el.tagName || "").toLowerCase();
+    if (tag === "textarea" || tag === "select") return true;
+    if (tag === "input") {
+      var type = (el.type || "text").toLowerCase();
+      return !type || type === "text" || type === "search" || type === "email"
+        || type === "password" || type === "url" || type === "tel"
+        || type === "number";
+    }
+    if (el.isContentEditable) return true;
+    return false;
+  }
+  function clickVoiceCommit() {
+    // 保底：stop_recording 事件偶发丢失时，仍提交服务端缓冲
+    var host = document.getElementById("btn-voice-commit");
+    if (!host) return;
+    var b = host.querySelector("button") || host;
+    try { b.click(); } catch (e) {}
+  }
+  function tryClickStop(root) {
+    var stop = root && root.querySelector("button.stop-button, .stop-button");
+    if (!stop) return false;
+    try { stop.click(); } catch (e) { return false; }
+    return true;
+  }
+  function tryClickRecord(root) {
+    if (micHasStop(root)) return false; // 已在录，勿再点 record
+    var rec = root && (root.querySelector("button.record-button, .record-button")
+      || root.querySelector("button"));
+    if (!rec) return false;
+    try { rec.click(); } catch (e) { return false; }
+    return true;
+  }
+  function toggleMicFromUser() {
     var root = document.getElementById("mic-audio");
-    var hasStop = !!(root && root.querySelector(".stop-button"));
-    var hasRecord = !!(root && root.querySelector(".record-button"));
-    if (hasStop) {
-      window.__lingxiVoiceSticky = true;
-      if (window.__lingxiVoiceClearTimer) {
-        clearTimeout(window.__lingxiVoiceClearTimer);
-        window.__lingxiVoiceClearTimer = null;
+    if (!root) return;
+    // 以本地态为准，不跟 DOM stop（流式重绘会短暂弄丢，导致「再按空格变开录」）
+    var ending = !!window.__lingxiVoiceOn;
+    if (ending) {
+      applyVoiceClass(false);
+      if (!tryClickStop(root)) {
+        // stop 按钮尚未挂上：多拍重试 + 保底 commit
+        [60, 160, 320, 600, 1000].forEach(function (ms) {
+          setTimeout(function () {
+            if (!tryClickStop(root)) clickVoiceCommit();
+          }, ms);
+        });
+      } else {
+        setTimeout(clickVoiceCommit, 150);
       }
-      applyVoiceClass(true);
       return;
     }
-    if (hasRecord && window.__lingxiVoiceSticky) {
-      if (!window.__lingxiVoiceClearTimer) {
-        window.__lingxiVoiceClearTimer = setTimeout(function () {
-          window.__lingxiVoiceSticky = false;
-          window.__lingxiVoiceClearTimer = null;
-          applyVoiceClass(false);
-        }, 450);
-      }
-      applyVoiceClass(true);
-      return;
+    applyVoiceClass(true);
+    if (!tryClickRecord(root)) {
+      [80, 200, 450].forEach(function (ms) {
+        setTimeout(function () { tryClickRecord(root); }, ms);
+      });
     }
-    if (!window.__lingxiVoiceSticky) applyVoiceClass(false);
   }
-  function updateLearningLayout() {
-    var panel = document.getElementById("learning-panel");
-    var cancel = document.getElementById("btn-enroll-cancel");
-    var capturing = !!(cancel && cancel.offsetParent !== null);
-    if (panel) panel.classList.toggle("lingxi-capturing", capturing);
+  function bindMicClickSync() {
+    var root = document.getElementById("mic-audio");
+    if (!root || root.__lingxiMicClickBound) return;
+    root.__lingxiMicClickBound = true;
+    root.addEventListener("click", function () {
+      // 与空格同一套本地态切换（点击穿透到原生按钮前先更新 UI）
+      var ending = !!window.__lingxiVoiceOn;
+      applyVoiceClass(!ending);
+      if (ending) setTimeout(clickVoiceCommit, 150);
+    }, true);
   }
+  function bindSpaceToggle() {
+    if (window.__lingxiSpaceBound) return;
+    window.__lingxiSpaceBound = true;
+    document.addEventListener("keydown", function (e) {
+      if (e.code !== "Space" && e.key !== " ") return;
+      if (e.repeat || e.altKey || e.ctrlKey || e.metaKey) return;
+      // 录音中：空格一律结束（即使焦点在输入框，否则第二次空格会「没反应」）
+      // 未录音：输入框内空格仍用于打字/输入法选词
+      if (!window.__lingxiVoiceOn && isTypingTarget(e.target)) return;
+      e.preventDefault();
+      toggleMicFromUser();
+    }, true);
+  }
+  // lingxi-capturing 由后端 learning_timer 写 elem_classes，勿再猜取消按钮可见性
+  // （Gradio 重绘瞬间会误判，导致点云视图与列表训练来回闪）。
   function chatScrollNode(root) {
     return root.querySelector('[role="log"]')
       || root.querySelector('.bubble-wrap')
@@ -2729,6 +2897,7 @@ UI_HEAD = """
     var root = document.getElementById("mic-audio");
     if (!root || window.__lingxiMicFaceObs) return;
     ensureMicFace();
+    bindMicClickSync();
     window.__lingxiMicFaceObs = new MutationObserver(function () {
       ensureMicFace();
       updateVoiceState();
@@ -2737,8 +2906,9 @@ UI_HEAD = """
   }
   function bind() {
     ensureMicFace();
+    bindMicClickSync();
+    bindSpaceToggle();
     updateVoiceState();
-    updateLearningLayout();
     ensureChatObserver();
     watchTtsStop();
     bindMicFaceObserver();
@@ -2746,15 +2916,18 @@ UI_HEAD = """
   if (document.readyState === "loading")
     document.addEventListener("DOMContentLoaded", bind);
   else bind();
-  // 仅同步语音/学习态 class，不轮询强制 unlock 输入框。
+  // 仅同步语音态 class，不轮询强制 unlock 输入框。
   setInterval(function () {
     ensureMicFace();
+    bindMicClickSync();
+    bindSpaceToggle();
     updateVoiceState();
-    updateLearningLayout();
     ensureChatObserver();
     watchTtsStop();
     bindMicFaceObserver();
   }, 500);
+  // 声波条跟流式 RMS（约 0.3s 一跳）；比 500ms 态同步更密一点
+  setInterval(syncVoiceBarsFromRms, 80);
 })();
 </script>
 """
@@ -2838,8 +3011,13 @@ def build_app(seed: int = 42) -> gr.Blocks:
                 )
                 status = gr.Markdown(app.status_text(), elem_id="status-md")
                 initial_learning = app.learning_panel_ui()
+                _learning_classes = (
+                    ["lingxi-capturing"]
+                    if initial_learning.get("phase") == "capturing" else []
+                )
                 with gr.Column(elem_id="learning-panel",
-                               visible=show_learning_panel) as learning_panel:
+                               visible=show_learning_panel,
+                               elem_classes=_learning_classes) as learning_panel:
                     with gr.Row(elem_id="learning-head", elem_classes=["learning-head"]):
                         gr.Markdown("### 在线学习", elem_id="learning-title")
                     with gr.Row(elem_id="learning-object-row"):
@@ -2898,8 +3076,10 @@ def build_app(seed: int = 42) -> gr.Blocks:
                     lines=1, max_lines=1, interactive=True,
                 )
                 gr.HTML(
-                    '<div class="voice-wave-bars" aria-label="语音输入中">'
-                    + '<i></i>' * 9 + '</div>',
+                    '<div class="voice-wave-bars" aria-label="正在听">'
+                    + '<i></i>' * 12
+                    + '</div><span class="voice-wave-hint">'
+                    '正在听，对着麦克风说话 · 再按空格发送</span>',
                     elem_id="voice-waveform",
                 )
             with gr.Column(elem_id="reply-audio-half", scale=1):
@@ -2911,8 +3091,13 @@ def build_app(seed: int = 42) -> gr.Blocks:
                 tts_stop_sig = gr.HTML(
                     "", elem_id="tts-stop-sig", visible=True)
 
+        # 流式 RMS 通道（隐藏）；声波条 JS 读 data-rms
+        voice_rms = gr.HTML(
+            '<span id="lingxi-voice-rms" data-rms="0"></span>',
+            elem_id="voice-rms",
+        )
         gr.HTML(
-            '<div id="ptt-hint" data-ptt-mode="direct_mic_toggle"></div>',
+            '<div id="ptt-hint" data-ptt-mode="space_toggle"></div>',
             elem_id="ptt-hint-wrap",
         )
         with gr.Accordion("对话记录", open=False, elem_id="chat-accordion"):
@@ -2922,12 +3107,24 @@ def build_app(seed: int = 42) -> gr.Blocks:
                 height=320, autoscroll=False,
             )
 
+        # 隐藏保底：空格停录时若 stop_recording 丢事件，JS 点此提交缓冲
+        voice_commit_btn = gr.Button(
+            "voice-commit", elem_id="btn-voice-commit", visible=False)
+
         box.submit(
             app.user_message, box, [box, chat, reply_audio, tts_stop_sig])
-        # VAD 回调仅做内存入队；关闭队列与进度动画，避免麦克风上闪橙红刷新图标。
+        # 流式累积 + 推 RMS；停麦走 stop_recording → voice_commit 整段识别发送。
         mic.stream(
-            app.voice_stream, mic, None,
+            app.voice_stream, mic, voice_rms,
             stream_every=0.3, queue=False, show_progress="hidden",
+        )
+        mic.stop_recording(
+            app.voice_commit, None, None,
+            show_progress="hidden",
+        )
+        voice_commit_btn.click(
+            app.voice_commit, None, None,
+            show_progress="hidden",
         )
         b_reset.click(app.btn_reset, None, chat)
         b_enroll.click(app.btn_enroll_start, None, chat)
@@ -2943,9 +3140,38 @@ def build_app(seed: int = 42) -> gr.Blocks:
                 classes.append("status-full")
             return classes
 
+        def _learning_panel_classes(
+            learning_visible, *, phase: str | None = None,
+        ) -> list[str]:
+            if learning_visible == "hidden" or learning_visible is False:
+                return []
+            if phase is None:
+                phase = str(app.learning_panel_ui().get("phase") or "")
+            return ["lingxi-capturing"] if phase == "capturing" else []
+
+        # 面板/学习区：仅在签名变化时 gr.update，避免 25fps/0.25s 无差异刷新闪烁
+        _panel_tick_sig: dict[str, object] = {
+            "title_vis": object(),
+            "learning_vis": object(),
+            "status_classes": object(),
+        }
+        _learn_tick_sig: dict[str, object] = {
+            "scene": object(),
+            "layout": object(),
+            "cloud_id": object(),
+        }
+        _learn_skip = tuple(gr.skip() for _ in range(10))
+
         def _on_scene_switch(scene_cn: str):
             hist, frame, status_txt = app.switch_scene(scene_cn)
             title_visible, learning_visible = _panel_visibility()
+            _panel_tick_sig["title_vis"] = title_visible
+            _panel_tick_sig["learning_vis"] = learning_visible
+            _panel_tick_sig["status_classes"] = tuple(
+                _status_panel_classes(learning_visible))
+            _learn_tick_sig["scene"] = object()
+            _learn_tick_sig["layout"] = object()
+            _learn_tick_sig["cloud_id"] = object()
             # 切到无学习区场景立刻清掉学习区文案，避免切换瞬间闪一下。
             if learning_visible == "hidden":
                 learning_md_upd = gr.update(value="", visible=False)
@@ -2957,7 +3183,10 @@ def build_app(seed: int = 42) -> gr.Blocks:
                 status_txt,
                 gr.update(
                     value=app._status_panel_title(), visible=title_visible),
-                gr.update(visible=learning_visible),
+                gr.update(
+                    visible=learning_visible,
+                    elem_classes=_learning_panel_classes(learning_visible),
+                ),
                 learning_md_upd,
                 gr.update(elem_classes=_status_panel_classes(learning_visible)),
             )
@@ -2978,14 +3207,32 @@ def build_app(seed: int = 42) -> gr.Blocks:
         def _tick_ui():
             hist, frame, status_txt, aux, tts, label, choice, stop_sig = app.tick()
             title_visible, learning_visible = _panel_visibility()
+            status_classes = tuple(_status_panel_classes(learning_visible))
+            # 学习区布局 class 只由 learning_timer 写；这里只在显隐变化时碰面板，
+            # 禁止 25fps 反复 elem_classes/visible 把列表训练视图刷闪。
+            if title_visible == _panel_tick_sig["title_vis"]:
+                title_upd = gr.skip()
+            else:
+                _panel_tick_sig["title_vis"] = title_visible
+                title_upd = gr.update(
+                    value=app._status_panel_title(), visible=title_visible)
+            if learning_visible == _panel_tick_sig["learning_vis"]:
+                learning_upd = gr.skip()
+            else:
+                _panel_tick_sig["learning_vis"] = learning_visible
+                learning_upd = gr.update(visible=learning_visible)
+            if status_classes == _panel_tick_sig["status_classes"]:
+                status_upd = gr.skip()
+            else:
+                _panel_tick_sig["status_classes"] = status_classes
+                status_upd = gr.update(elem_classes=list(status_classes))
             return (
                 hist, frame, status_txt,
                 gr.update(value=aux, label=label),
                 tts, choice, stop_sig,
-                gr.update(
-                    value=app._status_panel_title(), visible=title_visible),
-                gr.update(visible=learning_visible),
-                gr.update(elem_classes=_status_panel_classes(learning_visible)),
+                title_upd,
+                learning_upd,
+                status_upd,
             )
 
         timer = gr.Timer(TIMER_INTERVAL_S)  # 只读 latest-frame，不排队补旧帧
@@ -2994,11 +3241,16 @@ def build_app(seed: int = 42) -> gr.Blocks:
             [chat, camera, status, aux_img, reply_audio, aux_mode, tts_stop_sig,
              status_title, learning_panel, status_panel],
             queue=False)
+
         def _tick_learning():
+            scene_key = getattr(getattr(app, "spec", None), "key", None)
             # conveyor/package：主动清空/隐藏学习区子控件，避免父列 hidden 不稳时闪现。
-            if getattr(getattr(app, "spec", None), "key", None) in (
-                "package", "conveyor",
-            ):
+            if scene_key in ("package", "conveyor"):
+                if _learn_tick_sig["scene"] == scene_key:
+                    return _learn_skip
+                _learn_tick_sig["scene"] = scene_key
+                _learn_tick_sig["layout"] = object()
+                _learn_tick_sig["cloud_id"] = object()
                 hide = gr.update(visible=False)
                 return (
                     gr.update(value="", visible=False),
@@ -3010,39 +3262,98 @@ def build_app(seed: int = 42) -> gr.Blocks:
                     hide,
                     hide,
                     gr.update(value="", visible=False),
+                    gr.update(elem_classes=[]),
                 )
+            if _learn_tick_sig["scene"] != scene_key:
+                _learn_tick_sig["scene"] = scene_key
+                _learn_tick_sig["layout"] = object()
+                _learn_tick_sig["cloud_id"] = object()
+
             state = app.learning_panel_ui()
             capturing = state["phase"] == "capturing"
             show_training = state["phase"] in ("training", "passed", "failed")
-            return (
-                gr.update(value=state["message"], visible=not capturing),
-                gr.update(
+            targets_visible = bool(state["objects"]) and not capturing
+            layout_sig = (
+                state["phase"],
+                state["message"],
+                state["selected"],
+                tuple((item["slug"], item["label"]) for item in state["objects"]),
+                state["collect"],
+                state["cancel"],
+                state["train"],
+                state["recollect"],
+                show_training,
+                targets_visible,
+                round(float(state["train_percent"] or 0.0), 2),
+            )
+            cloud = state["cloud"]
+            cloud_id = id(cloud) if capturing and cloud is not None else None
+            layout_changed = layout_sig != _learn_tick_sig["layout"]
+            cloud_changed = capturing and cloud_id != _learn_tick_sig["cloud_id"]
+            if not layout_changed and not cloud_changed:
+                return _learn_skip
+
+            if layout_changed:
+                _learn_tick_sig["layout"] = layout_sig
+                md_upd = gr.update(
+                    value=state["message"], visible=not capturing)
+                targets_upd = gr.update(
                     choices=[(item["label"], item["slug"])
                              for item in state["objects"]],
                     value=state["selected"],
-                    visible=bool(state["objects"]) and not capturing,
-                ),
-                gr.update(
-                    value=(state["cloud"] if state["cloud"] is not None
-                           else aux_empty_frame()),
-                    visible=capturing,
-                ),
-                gr.update(value=state["coverage"], visible=False),
-                gr.update(visible=state["collect"]),
-                gr.update(visible=state["cancel"]),
-                gr.update(visible=state["train"]),
-                gr.update(visible=state["recollect"]),
-                gr.update(
+                    visible=targets_visible,
+                )
+                coverage_upd = gr.update(
+                    value=state["coverage"], visible=False)
+                collect_upd = gr.update(visible=state["collect"])
+                cancel_upd = gr.update(visible=state["cancel"])
+                train_upd = gr.update(visible=state["train"])
+                recollect_upd = gr.update(visible=state["recollect"])
+                progress_upd = gr.update(
                     value=training_progress_html(state["train_percent"]),
                     visible=show_training,
-                ),
+                )
+                panel_upd = gr.update(
+                    elem_classes=(
+                        ["lingxi-capturing"] if capturing else []
+                    ),
+                )
+            else:
+                md_upd = targets_upd = coverage_upd = gr.skip()
+                collect_upd = cancel_upd = train_upd = recollect_upd = gr.skip()
+                progress_upd = panel_upd = gr.skip()
+
+            if capturing and cloud_changed:
+                _learn_tick_sig["cloud_id"] = cloud_id
+                cloud_upd = gr.update(
+                    value=(cloud if cloud is not None else aux_empty_frame()),
+                    visible=True,
+                )
+            elif layout_changed and not capturing:
+                _learn_tick_sig["cloud_id"] = None
+                cloud_upd = gr.update(visible=False)
+            elif layout_changed and capturing:
+                # 进入采集但本帧尚无新点云：只保证显隐，避免用空帧刷掉旧图
+                _learn_tick_sig["cloud_id"] = cloud_id
+                cloud_upd = gr.update(
+                    value=(cloud if cloud is not None else aux_empty_frame()),
+                    visible=True,
+                )
+            else:
+                cloud_upd = gr.skip()
+
+            return (
+                md_upd, targets_upd, cloud_upd, coverage_upd,
+                collect_upd, cancel_upd, train_upd, recollect_upd,
+                progress_upd, panel_upd,
             )
 
         learning_timer = gr.Timer(0.25)
         learning_timer.tick(
             _tick_learning, None,
             [learning_md, learning_targets, learning_cloud, coverage_html,
-             b_enroll, b_enroll_cancel, b_train, b_recollect, train_progress],
+             b_enroll, b_enroll_cancel, b_train, b_recollect, train_progress,
+             learning_panel],
             queue=False)
     return demo
 

@@ -12,8 +12,10 @@ import pytest
 from lingxi.perception.enrollment import (
     ENROLL_NAME_ALIASES,
     EnrollmentStateStore,
+    background_mask_excluding,
     binary_mask_to_yolo_line,
     archive_enroll_dataset,
+    colored_world_points_from_masks,
     depth_crop_mask,
     enroll_dataset_dir,
     estimate_occupancy_volume,
@@ -24,7 +26,9 @@ from lingxi.perception.enrollment import (
     merge_and_publish_live_cloud,
     project_points_hidden_surface,
     quality_gate_recon,
+    render_cloud_from_camera,
     render_live_cloud_preview,
+    render_wrist_rgb_target_glow,
     sanitize_enroll_slug,
     _complete_front_labels,
 )
@@ -108,6 +112,49 @@ def test_fuse_and_project_hidden_surface():
     assert mask.shape == (48, 64)
 
 
+def test_fuse_preserves_xyzrgb_columns():
+    a = np.array([[0.0, 0.0, 0.05, 40, 220, 255]], dtype=np.float64)
+    b = np.array([[0.01, 0.0, 0.05, 95, 95, 105]], dtype=np.float64)
+    fused = fuse_point_clouds([a, b], max_points=10)
+    assert fused.shape == (2, 6)
+    assert fused[0, 3] == 40
+
+
+def test_render_cloud_from_camera_highlights_target_color():
+    # 相机看 +Z；点在光轴附近，目标青 / 背景灰
+    K = np.array([[200.0, 0, 64], [0, 200.0, 48], [0, 0, 1]], dtype=np.float64)
+    E = np.eye(4, dtype=np.float64)
+    tgt = np.array([[0.0, 0.0, 0.25, 40, 220, 255]] * 40, dtype=np.float64)
+    bg = np.array([[0.08, 0.0, 0.35, 95, 95, 105]] * 40, dtype=np.float64)
+    img = render_cloud_from_camera(
+        np.concatenate([tgt, bg], axis=0), K, E, (96, 128), size=(96, 128),
+    )
+    assert img.shape == (96, 128, 3) and img.dtype == np.uint8
+    cyan = ((img[..., 2] > 180) & (img[..., 1] > 160)
+            & (img[..., 0] < img[..., 2]))
+    assert cyan.any(), "target cyan should appear in wrist-camera preview"
+
+
+def test_colored_world_points_target_and_background():
+    h, w = 32, 40
+    depth = np.full((h, w), 0.4, dtype=np.float32)
+    K = np.array([[100.0, 0, w / 2], [0, 100.0, h / 2], [0, 0, 1]], dtype=np.float64)
+    E = np.eye(4, dtype=np.float64)
+    target = np.zeros((h, w), dtype=np.uint8)
+    target[10:18, 12:22] = 255
+    bg = background_mask_excluding(depth, target)
+    pts = colored_world_points_from_masks(
+        depth, K, E, target, background_mask=bg,
+        max_target_points=200, max_background_points=200,
+    )
+    assert pts.ndim == 2 and pts.shape[1] == 6
+    assert len(pts) > 0
+    # 至少有青色目标点；背景为木色/邻物棕（非灰、非青）
+    assert (pts[:, 3] < 80).any() and (pts[:, 5] > 200).any()
+    warm_bg = (pts[:, 3] > 90) & (pts[:, 5] < 160)
+    assert warm_bg.any()
+
+
 def test_live_cloud_preview_is_fixed_rgb_and_marks_done_view():
     views = [(0.0, 30.0, 0.3), (180.0, 30.0, 0.3)]
     empty = render_live_cloud_preview(None, views, size=(160, 160))
@@ -125,26 +172,48 @@ def test_live_cloud_preview_is_fixed_rgb_and_marks_done_view():
     assert green.any()
 
 
+def test_style_d_fades_outside_and_glows_target():
+    rgb = np.full((80, 100, 3), 180, dtype=np.uint8)
+    rgb[:, :, 1] = 160
+    rgb[:, :, 2] = 80  # warm desk
+    mask = np.zeros((80, 100), dtype=np.uint8)
+    mask[25:55, 35:65] = 255
+    rgb[mask > 0] = (200, 40, 40)  # bright target
+    out = render_wrist_rgb_target_glow(rgb, mask, size=(80, 100))
+    assert out.shape == (80, 100, 3)
+    # 目标区应明显亮于淡化后的外围
+    assert float(out[mask > 0].mean()) > float(out[mask == 0].mean()) + 25
+    # 外围仍可见（不是全黑）
+    assert float(out[mask == 0].mean()) > 15
+
+
 def test_live_cloud_grows_per_valid_view_and_is_capped():
     store = EnrollmentStateStore()
     views = [(0.0, 30.0, 0.3), (180.0, 30.0, 0.3)]
     p1 = np.column_stack((np.linspace(0, 0.02, 30),
-                          np.zeros(30), np.full(30, 0.05)))
-    p2 = p1 + np.array([0.03, 0.01, 0.0])
+                          np.zeros(30), np.full(30, 0.05),
+                          np.full(30, 40), np.full(30, 220), np.full(30, 255)))
+    p2 = p1.copy()
+    p2[:, :3] += np.array([0.03, 0.01, 0.0])
+    wrist = np.full((120, 160, 3), 100, dtype=np.uint8)
+    mask = np.zeros((120, 160), dtype=np.uint8)
+    mask[40:80, 50:110] = 255
     accum = merge_and_publish_live_cloud(
         store, None, p1, planned_views=views, completed_view_indices=[0],
         target=np.array([0.0, 0.0, 0.05]), views_done=1, views_total=2,
-        max_points=40)
+        max_points=40, preview_rgb=wrist, preview_mask=mask)
     first_n = len(accum)
     assert store.get()["views_done"] == 1
+    assert accum.shape[1] == 6
     accum = merge_and_publish_live_cloud(
         store, accum, p2, planned_views=views, completed_view_indices=[0, 1],
         target=np.array([0.0, 0.0, 0.05]), views_done=2, views_total=2,
-        max_points=40)
+        max_points=40, preview_rgb=wrist, preview_mask=mask)
     assert first_n <= len(accum) <= 40
     assert store.get()["views_done"] == 2
     _, image_a = store.get_images()
     assert image_a is not None
+    assert image_a.shape[2] == 3
     image_a[:] = 0
     _, image_b = store.get_images()
     assert image_b is not None and image_b.any()  # 锁内返回副本

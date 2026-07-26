@@ -46,7 +46,7 @@ def test_app_title_no_subtitle_constants():
         UI_CSS,
         re.S,
     ), "title must override Gradio overflow:auto to avoid a stray scrollbar thumb"
-    assert PTT_MODE == "direct_mic_toggle"
+    assert PTT_MODE == "space_toggle"
     assert PTT_CAPABLE is False
 
 
@@ -214,15 +214,38 @@ def test_layout_css_single_aux_equal_height_aspect_ratio():
 
     for needle in (
         "lingxi-voice-mode", "updateVoiceState", ".stop-button",
-        "updateLearningLayout", "ensureChatObserver", "__lingxiChatSig",
-        "__lingxiVoiceSticky", "lingxi-mic-breathe", "applyVoiceClass",
-        "lingxi-mic-face", "ensureMicFace",
+        "ensureChatObserver", "__lingxiChatSig",
+        "__lingxiVoiceOn", "lingxi-mic-breathe", "applyVoiceClass",
+        "lingxi-mic-face", "ensureMicFace", "bindMicClickSync", "micHasStop",
+        "bindSpaceToggle", "toggleMicFromUser",
     ):
         assert needle in UI_HEAD or needle in UI_CSS, needle
-    assert "__lingxiVoiceSticky" in UI_HEAD
+    # 采集布局 class 由后端相位驱动，禁止前端猜取消按钮（会闪烁）
+    assert "updateLearningLayout" not in UI_HEAD
+    assert "isGradioVisible" not in UI_HEAD
+    src = ui_app.Path(ui_app.__file__).read_text(encoding="utf-8")
+    assert "_learning_panel_classes" in src
+    # 列表/训练视图禁止无差异定时刷；仅签名变化才 gr.update
+    assert "_learn_tick_sig" in src
+    assert "_panel_tick_sig" in src
+    assert "_learn_skip" in src
+    # 采集结束后不得被 button display:!important 顶掉 Gradio .hidden
+    assert "button:not(.hidden):not(.hide)" in UI_CSS
+    assert "#btn-enroll-cancel.hidden" in UI_CSS
+    assert "display: none !important" in UI_CSS
+    assert "__lingxiVoiceOn" in UI_HEAD
+    assert "__lingxiVoiceSticky" not in UI_HEAD
     assert "lingxi-mic-breathe" in UI_CSS
     assert "lingxi-mic-face" in UI_CSS
     assert "ensureMicFace" in UI_HEAD
+    assert "bindMicClickSync" in UI_HEAD
+    assert "bindSpaceToggle" in UI_HEAD
+    assert "micHasStop" in UI_HEAD
+    assert "再按空格结束并发送" in UI_HEAD
+    assert "clickVoiceCommit" in UI_HEAD
+    assert "btn-voice-commit" in UI_CSS
+    assert 'data-ptt-mode="space_toggle"' in ui_app.Path(ui_app.__file__).read_text(
+        encoding="utf-8")
     assert "autoscroll=False" in ui_app.Path(ui_app.__file__).read_text(
         encoding="utf-8")
     assert "scrollbar-gutter: stable" in UI_CSS
@@ -260,10 +283,30 @@ def test_layout_css_single_aux_equal_height_aspect_ratio():
     ), "pending tracker must not steal clicks from textbox"
     assert re.search(
         r"#compose-input-half\.lingxi-voice-mode\s+#compose-box\s*\{[^}]*"
-        r"display:\s*block",
+        r"display:\s*none",
         UI_CSS,
         re.S,
-    ), "recording must not disable or hide keyboard input"
+    ), "recording replaces textbox with voice waveform"
+    assert re.search(
+        r"#compose-input-half\.lingxi-voice-mode\s+#voice-waveform\s*\{[^}]*"
+        r"display:\s*flex",
+        UI_CSS,
+        re.S,
+    ), "voice waveform must show while recording"
+    assert "syncVoiceBarsFromRms" in UI_HEAD
+    assert "lingxi-voice-rms" in UI_HEAD or "lingxi-voice-rms" in (
+        ui_app.Path(ui_app.__file__).read_text(encoding="utf-8"))
+    assert re.search(
+        r"#reply-audio-half\s*\{[^}]*overflow:\s*hidden[^}]*border-radius:\s*9px",
+        UI_CSS,
+        re.S,
+    ), "reply audio outer shell must clip rounded corners"
+    assert re.search(
+        r"#reply-audio\s+\.empty\s*,\s*#reply-audio\s+\.empty\s+\*\s*\{[^}]*"
+        r"display:\s*none",
+        UI_CSS,
+        re.S,
+    ), "empty reply-audio placeholder text must be hidden"
     assert "--lingxi-preview-fixed-h: 628px" in UI_CSS
     assert "grid-template-rows: var(--lingxi-preview-fixed-h)" in UI_CSS
     assert "syncPreviewHeight" not in UI_HEAD
@@ -466,6 +509,7 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
             recorded.setdefault("audio_ids", []).append(kw.get("elem_id"))
             recorded.setdefault("audio_autoplay", []).append(kw.get("autoplay"))
             self.stream = MagicMock(return_value=MagicMock())
+            self.stop_recording = MagicMock(return_value=MagicMock())
             recorded.setdefault("audio_instances", []).append(self)
 
     fake_app = MagicMock()
@@ -477,6 +521,7 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
     fake_app.status_text.return_value = "s"
     fake_app.user_message = MagicMock()
     fake_app.voice_stream = MagicMock()
+    fake_app.voice_commit = MagicMock()
     fake_app.voice_discard_incomplete = MagicMock()
     fake_app.btn_reset = MagicMock()
     fake_app.btn_enroll_start = MagicMock()
@@ -586,6 +631,12 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
     stream_kwargs = mic_streams[0].call_args.kwargs
     assert stream_kwargs.get("show_progress") == "hidden"
     assert stream_kwargs.get("queue") is False
+    mic_stops = [
+        inst.stop_recording for inst in recorded.get("audio_instances", [])
+        if inst.stop_recording.called
+    ]
+    assert mic_stops, "stop_recording must flush voice_commit"
+    assert mic_stops[0].call_args.args[0] is fake_app.voice_commit
     assert not hasattr(LingxiApp, "btn_fault")
 
     body = "\n".join(markdown_bodies)
@@ -600,6 +651,7 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
 def test_no_btn_fault_on_lingxi_app():
     assert not hasattr(LingxiApp, "btn_fault")
     assert hasattr(LingxiApp, "voice_discard_incomplete")
+    assert hasattr(LingxiApp, "voice_commit")
     assert hasattr(LingxiApp, "aux_frame")
     assert hasattr(LingxiApp, "set_aux_mode")
     assert callable(aux_empty_frame)
@@ -616,6 +668,83 @@ def test_voice_discard_incomplete_clears_vad_only():
     assert app._vbuf == []
     assert app._v_speech_sec == 0.0
     assert app._v_silence_sec == 0.0
+
+
+def test_voice_stream_buffers_without_auto_queue():
+    """语音模式只累积；静音不再自动截句入队。"""
+    import queue as queue_mod
+    app = LingxiApp.__new__(LingxiApp)
+    app._vad_lock = __import__("threading").Lock()
+    app._vad_reset()
+    app._switching = False
+    app._scene_failed = False
+    app._utt_queue = queue_mod.Queue()
+    app.request_interrupt = MagicMock()
+    app.logger = MagicMock()
+    sr = 16000
+    loud = (np.ones(int(sr * 0.4), dtype=np.int16) * 8000)
+    quiet = np.zeros(int(sr * 1.5), dtype=np.int16)
+    assert app._voice_stream((sr, loud)) > 0
+    app._voice_stream((sr, quiet))
+    assert app._utt_queue.empty()
+    assert app._v_speech_sec >= LingxiApp.VAD_MIN_SPEECH_SEC
+    assert sum(len(b) for b in app._vbuf) > 0
+    html = app.voice_stream((sr, loud))
+    assert "lingxi-voice-rms" in html
+    assert 'data-rms="' in html
+
+
+def test_voice_commit_queues_buffered_speech():
+    import queue as queue_mod
+    app = LingxiApp.__new__(LingxiApp)
+    app._vad_lock = __import__("threading").Lock()
+    app._vad_reset()
+    app._utt_queue = queue_mod.Queue()
+    app.logger = MagicMock()
+    app._append = MagicMock()
+    app._v_sr = 16000
+    app._v_speech_sec = 0.8
+    # 0.5s @ 16kHz → 超过 VAD_MIN_COMMIT_SEC
+    app._vbuf = [np.ones(8000, dtype=np.int16)]
+    app.voice_commit()
+    assert not app._utt_queue.empty()
+    audio, sr = app._utt_queue.get_nowait()
+    assert sr == 16000
+    assert len(audio) == 8000
+    assert app._vbuf == []
+    assert app._v_speech_sec == 0.0
+
+
+def test_voice_commit_by_total_duration_not_rms():
+    """停麦按缓冲总时长提交，不因能量门限误丢。"""
+    import queue as queue_mod
+    app = LingxiApp.__new__(LingxiApp)
+    app._vad_lock = __import__("threading").Lock()
+    app._vad_reset()
+    app._utt_queue = queue_mod.Queue()
+    app.logger = MagicMock()
+    app._append = MagicMock()
+    app._v_sr = 16000
+    app._v_speech_sec = 0.0  # 从未越过 RMS 门限
+    app._vbuf = [np.zeros(8000, dtype=np.int16)]  # 0.5s
+    app.voice_commit()
+    assert not app._utt_queue.empty()
+
+
+def test_voice_commit_empty_when_buffer_too_short():
+    import queue as queue_mod
+    app = LingxiApp.__new__(LingxiApp)
+    app._vad_lock = __import__("threading").Lock()
+    app._vad_reset()
+    app._utt_queue = queue_mod.Queue()
+    app.logger = MagicMock()
+    app._append = MagicMock()
+    app._vbuf = [np.zeros(800, dtype=np.int16)]  # 0.05s
+    app._v_speech_sec = 0.1
+    app.voice_commit()
+    assert app._utt_queue.empty()
+    assert app._vbuf == []
+    assert app._append.called
 
 
 def test_tick_returns_single_aux_and_stays_readonly():
