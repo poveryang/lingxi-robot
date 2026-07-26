@@ -215,8 +215,14 @@ def test_layout_css_single_aux_equal_height_aspect_ratio():
     for needle in (
         "lingxi-voice-mode", "updateVoiceState", ".stop-button",
         "updateLearningLayout", "ensureChatObserver", "__lingxiChatSig",
+        "__lingxiVoiceSticky", "lingxi-mic-breathe", "applyVoiceClass",
+        "lingxi-mic-face", "ensureMicFace",
     ):
-        assert needle in UI_HEAD, needle
+        assert needle in UI_HEAD or needle in UI_CSS, needle
+    assert "__lingxiVoiceSticky" in UI_HEAD
+    assert "lingxi-mic-breathe" in UI_CSS
+    assert "lingxi-mic-face" in UI_CSS
+    assert "ensureMicFace" in UI_HEAD
     assert "autoscroll=False" in ui_app.Path(ui_app.__file__).read_text(
         encoding="utf-8")
     assert "scrollbar-gutter: stable" in UI_CSS
@@ -226,6 +232,11 @@ def test_layout_css_single_aux_equal_height_aspect_ratio():
         UI_CSS,
         re.S,
     ), "chat must use a single scroll layer without horizontal jitter"
+    assert re.search(
+        r"#mic-audio\s*>\s*\*:not\(#lingxi-mic-face\)\s*\{[^}]*opacity:\s*0",
+        UI_CSS,
+        re.S,
+    ), "Gradio native orange mic must be visually suppressed under face overlay"
     assert "ensureTextInputEnabled" not in UI_HEAD
     assert "语音模式已开" not in UI_HEAD
     assert "已降级" not in UI_HEAD
@@ -455,6 +466,7 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
             recorded.setdefault("audio_ids", []).append(kw.get("elem_id"))
             recorded.setdefault("audio_autoplay", []).append(kw.get("autoplay"))
             self.stream = MagicMock(return_value=MagicMock())
+            recorded.setdefault("audio_instances", []).append(self)
 
     fake_app = MagicMock()
     fake_app.spec = SimpleNamespace(cn_name="桌面协作", ui_hint="h")
@@ -566,6 +578,14 @@ def test_build_app_layout_single_aux_status_card_timer_readonly():
     assert "取消采集" in joined
     assert "开始训练" in joined
     assert "mic-audio" in recorded["audio_ids"]
+    mic_streams = [
+        inst.stream for inst in recorded.get("audio_instances", [])
+        if inst.stream.called
+    ]
+    assert mic_streams, "microphone stream must be wired"
+    stream_kwargs = mic_streams[0].call_args.kwargs
+    assert stream_kwargs.get("show_progress") == "hidden"
+    assert stream_kwargs.get("queue") is False
     assert not hasattr(LingxiApp, "btn_fault")
 
     body = "\n".join(markdown_bodies)

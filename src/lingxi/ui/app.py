@@ -2434,37 +2434,55 @@ UI_CSS = """
   height: var(--lingxi-compose-h) !important; max-width: var(--lingxi-compose-h) !important;
   padding: 0 !important; margin: 0 !important; border: 0 !important; border-radius: 0 !important;
   border-right: 1px solid #e4e7ec !important; font-size: 0 !important;
-  background: transparent !important; overflow: visible !important;
+  background: #fff !important; overflow: hidden !important;
   line-height: 1 !important; flex: 0 0 auto !important;
   position: relative !important; z-index: 1 !important;
+  isolation: isolate !important;
 }
-#mic-audio [data-testid="block-label"],
-#mic-audio .icon-button-wrapper,
-#mic-audio .mic-select,
-#mic-audio .mic-wrap > div:first-child { display: none !important; }
-#mic-audio .audio-container, #mic-audio .mic-wrap, #mic-audio .controls {
+/* Gradio 用按钮自身橙红圆形背景画图标，藏 svg 无效；整棵子树视觉透明，点击仍穿透到按钮 */
+#mic-audio > *:not(#lingxi-mic-face) {
+  opacity: 0 !important;
+}
+#mic-audio .audio-container, #mic-audio .mic-wrap, #mic-audio .controls,
+#mic-audio .record-button, #mic-audio .stop-button, #mic-audio button {
   width: var(--lingxi-compose-h) !important; min-width: var(--lingxi-compose-h) !important;
   height: var(--lingxi-compose-h) !important; min-height: var(--lingxi-compose-h) !important;
   padding: 0 !important; margin: 0 !important; border: 0 !important;
+  position: absolute !important; inset: 0 !important;
+  background: transparent !important; box-shadow: none !important;
+}
+/* JS 注入的不透明脸：盖住一切原生橙红；pointer-events:none 保证仍能点到下层按钮 */
+#lingxi-mic-face {
+  position: absolute !important; inset: 0 !important;
+  z-index: 50 !important; pointer-events: none !important;
   display: flex !important; align-items: center !important; justify-content: center !important;
-  background: transparent !important;
+  background: #fff !important; opacity: 1 !important;
+  border: 0 !important; margin: 0 !important; padding: 0 !important;
 }
-#mic-audio .record-button, #mic-audio .stop-button {
-  position: relative !important; width: var(--lingxi-compose-h) !important;
-  min-width: var(--lingxi-compose-h) !important; height: var(--lingxi-compose-h) !important;
-  min-height: var(--lingxi-compose-h) !important; padding: 0 !important; margin: 0 !important;
-  border: 0 !important; border-radius: 0 !important; font-size: 0 !important;
-  background: transparent !important;
-}
-#mic-audio .record-button > *, #mic-audio .stop-button > * { display: none !important; }
-#mic-audio .record-button::before, #mic-audio .stop-button::before {
-  content: ""; display: block; width: 26px; height: 26px; margin: auto;
+#lingxi-mic-face::after {
+  content: ""; width: 26px; height: 26px; flex: 0 0 auto;
   background: center / contain no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none' stroke='%23344054' stroke-width='2.3' stroke-linecap='round'%3E%3Cpath d='M6 11 A4 4 0 0 1 6 17'/%3E%3Cpath d='M10 8 A8 8 0 0 1 10 20'/%3E%3Cpath d='M14 5 A12 12 0 0 1 14 23'/%3E%3C/svg%3E");
 }
-#mic-audio:has(.stop-button) {
-  background: #07c160 !important; color: #fff !important; border-color: #07c160 !important;
+body.lingxi-voice-mode #mic-audio,
+#compose-input-half.lingxi-voice-mode #mic-audio {
+  background: #07c160 !important; border-color: #07c160 !important;
 }
-#mic-audio .stop-button::before { filter: brightness(0) invert(1); }
+body.lingxi-voice-mode #lingxi-mic-face,
+#compose-input-half.lingxi-voice-mode #lingxi-mic-face {
+  background: #07c160 !important;
+}
+body.lingxi-voice-mode #lingxi-mic-face::after,
+#compose-input-half.lingxi-voice-mode #lingxi-mic-face::after {
+  width: 14px; height: 14px;
+  border-radius: 50%;
+  background: #fff !important;
+  background-image: none !important;
+  animation: lingxi-mic-breathe 1.15s ease-in-out infinite alternate;
+}
+@keyframes lingxi-mic-breathe {
+  from { transform: scale(0.82); opacity: 0.72; }
+  to { transform: scale(1.08); opacity: 1; }
+}
 #compose-box textarea, #compose-box input {
   min-height: var(--lingxi-compose-h) !important; height: var(--lingxi-compose-h) !important;
   max-height: var(--lingxi-compose-h) !important; padding-top: 8px !important;
@@ -2616,13 +2634,53 @@ UI_HEAD = """
     // 若已有 stop token 也立刻停一次
     if (sig.querySelector("[data-token]")) stopReplyAudio();
   }
-  function updateVoiceState() {
+  function ensureMicFace() {
+    // 不透明遮罩盖住 Gradio 原生橙红圆按钮；保持为最后一个子节点。
     var root = document.getElementById("mic-audio");
-    var recording = !!(root && root.querySelector(".stop-button"));
-    document.body.classList.toggle("lingxi-voice-mode", recording);
+    if (!root) return;
+    var face = document.getElementById("lingxi-mic-face");
+    if (!face) {
+      face = document.createElement("div");
+      face.id = "lingxi-mic-face";
+      face.setAttribute("aria-hidden", "true");
+    }
+    if (root.lastElementChild !== face) root.appendChild(face);
+  }
+  function applyVoiceClass(on) {
+    document.body.classList.toggle("lingxi-voice-mode", on);
     var compose = document.getElementById("compose-input-half");
-    if (compose) compose.classList.toggle("lingxi-voice-mode", recording);
-    if (root) root.title = recording ? "正在听，再点停止" : "语音输入";
+    if (compose) compose.classList.toggle("lingxi-voice-mode", on);
+    var root = document.getElementById("mic-audio");
+    if (root) root.title = on ? "正在听，再点停止" : "语音输入";
+    ensureMicFace();
+  }
+  function updateVoiceState() {
+    // 流式 chunk 重绘会短暂拿掉 .stop-button；粘滞绿底，避免闪原生橙红。
+    ensureMicFace();
+    var root = document.getElementById("mic-audio");
+    var hasStop = !!(root && root.querySelector(".stop-button"));
+    var hasRecord = !!(root && root.querySelector(".record-button"));
+    if (hasStop) {
+      window.__lingxiVoiceSticky = true;
+      if (window.__lingxiVoiceClearTimer) {
+        clearTimeout(window.__lingxiVoiceClearTimer);
+        window.__lingxiVoiceClearTimer = null;
+      }
+      applyVoiceClass(true);
+      return;
+    }
+    if (hasRecord && window.__lingxiVoiceSticky) {
+      if (!window.__lingxiVoiceClearTimer) {
+        window.__lingxiVoiceClearTimer = setTimeout(function () {
+          window.__lingxiVoiceSticky = false;
+          window.__lingxiVoiceClearTimer = null;
+          applyVoiceClass(false);
+        }, 450);
+      }
+      applyVoiceClass(true);
+      return;
+    }
+    if (!window.__lingxiVoiceSticky) applyVoiceClass(false);
   }
   function updateLearningLayout() {
     var panel = document.getElementById("learning-panel");
@@ -2667,21 +2725,35 @@ UI_HEAD = """
     window.__lingxiChatSig = root.innerText || "";
     scrollChatTop(root);
   }
+  function bindMicFaceObserver() {
+    var root = document.getElementById("mic-audio");
+    if (!root || window.__lingxiMicFaceObs) return;
+    ensureMicFace();
+    window.__lingxiMicFaceObs = new MutationObserver(function () {
+      ensureMicFace();
+      updateVoiceState();
+    });
+    window.__lingxiMicFaceObs.observe(root, {childList: true, subtree: true});
+  }
   function bind() {
+    ensureMicFace();
     updateVoiceState();
     updateLearningLayout();
     ensureChatObserver();
     watchTtsStop();
+    bindMicFaceObserver();
   }
   if (document.readyState === "loading")
     document.addEventListener("DOMContentLoaded", bind);
   else bind();
   // 仅同步语音/学习态 class，不轮询强制 unlock 输入框。
   setInterval(function () {
+    ensureMicFace();
     updateVoiceState();
     updateLearningLayout();
     ensureChatObserver();
     watchTtsStop();
+    bindMicFaceObserver();
   }, 500);
 })();
 </script>
@@ -2852,8 +2924,11 @@ def build_app(seed: int = 42) -> gr.Blocks:
 
         box.submit(
             app.user_message, box, [box, chat, reply_audio, tts_stop_sig])
-        # VAD 回调仅做内存入队，关闭 Gradio 队列，避免持续录音锁住文字输入。
-        mic.stream(app.voice_stream, mic, None, stream_every=0.3, queue=False)
+        # VAD 回调仅做内存入队；关闭队列与进度动画，避免麦克风上闪橙红刷新图标。
+        mic.stream(
+            app.voice_stream, mic, None,
+            stream_every=0.3, queue=False, show_progress="hidden",
+        )
         b_reset.click(app.btn_reset, None, chat)
         b_enroll.click(app.btn_enroll_start, None, chat)
         b_enroll_cancel.click(app.btn_enroll_cancel, None, chat)
