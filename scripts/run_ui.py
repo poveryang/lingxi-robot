@@ -17,7 +17,7 @@ from lingxi.ui.app import build_app, launch_kwargs
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, default=7861)
-    # OVD-01-A 演示配置：GUEST_LAYOUT=(-0.02,0.18) + seed=33（见 docs/ovd-spike.md）
+    # OVD-01-A 演示配置：GUEST_LAYOUT=(-0.02,0.18) + seed=33（见 docs/archive/2026-07-28/ovd-spike.md）
     p.add_argument("--seed", type=int, default=33)
     p.add_argument("--share", action="store_true", help="生成 HTTPS 临时链接（启用麦克风）")
     args = p.parse_args()

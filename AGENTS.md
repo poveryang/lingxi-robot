@@ -7,7 +7,7 @@
 
 自然语言 + 语音驱动的具身智能机器人（ManiSkill 3 仿真 Franka Panda）：桌面协作 +
 工业流水线持续分拣，RGBD 感知，公司黑客松参赛项目（2026-07-20~27）。
-背景/计划：docs/planning.md、docs/roadmap-v2.md；完整历史：docs/development-log.md。
+历史计划与完整开发日志已归档：docs/archive/2026-07-28/（planning、roadmap-v2、development-log 等）。
 
 ## 分工（2026-07-25 重组）
 
