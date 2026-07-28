@@ -20,18 +20,22 @@ DEFAULT_CSS = Path(__file__).with_name("project-doc.css")
 DEFAULT_PDF = REPO / "artifacts" / "submission" / "灵犀万象-项目说明-草案.pdf"
 DEFAULT_HTML = Path(__file__).with_name("project-doc.html")
 
-TODO_CELL_RE = re.compile(r"<td>【待用户填写】</td>")
+TODO_CELL_RE = re.compile(r"<td>【待填】</td>")
+MERMAID_FENCE_RE = re.compile(r"```mermaid\n(.*?)```\n?", re.S)
 
 
 def md_to_html_body(md_text: str) -> str:
-    md = MarkdownIt("commonmark", {"breaks": False, "html": False}).enable("table")
+    # ```mermaid fence → <div class="mermaid">（浏览器端由本地 vendor/mermaid.min.js 渲染）
+    md_text = MERMAID_FENCE_RE.sub(
+        lambda m: '<div class="mermaid">\n' + m.group(1) + "</div>\n", md_text
+    )
+    md = MarkdownIt("commonmark", {"breaks": False, "html": True}).enable("table")
     html = md.render(md_text)
     # Highlight explicit placeholder cells
-    html = TODO_CELL_RE.sub('<td class="todo-cell">【待用户填写】</td>', html)
+    html = TODO_CELL_RE.sub('<td class="todo-cell">【待填】</td>', html)
     # Wrap remaining placeholder phrases
-    html = html.replace("【待用户填写】", '<span class="todo">【待用户填写】</span>')
-    html = html.replace("组地址待填", '<span class="todo">组地址待填</span>')
-    html = html.replace("（待填）", '<span class="todo">（待填）</span>')
+    html = html.replace("【待填】", '<span class="todo">【待填】</span>')
+    html = html.replace("地址待填", '<span class="todo">地址待填</span>')
     # Assign table classes by order / nearby heading context is fragile;
     # use column-count heuristics via sequential tagging.
     tables = list(re.finditer(r"<table>", html))
@@ -53,9 +57,11 @@ def md_to_html_body(md_text: str) -> str:
     parts.append(out[last:])
     html = "".join(parts)
     # Mark appendix block
-    html = html.replace(
-        "<h2>附录 A｜答辩 FAQ（入围后；不挤占正文页）</h2>",
-        '<div class="appendix"><h2>附录 A｜答辩 FAQ（入围后；不挤占正文页）</h2>',
+    html = re.sub(
+        r"<h2>(附录 A[^<]*)</h2>",
+        r'<div class="appendix"><h2>\1</h2>',
+        html,
+        count=1,
     )
     if '<div class="appendix">' in html and not html.rstrip().endswith("</div>"):
         html = html.rstrip() + "\n</div>\n"
@@ -71,17 +77,23 @@ def build_document(md_path: Path, css_path: Path) -> str:
     css = css_path.read_text(encoding="utf-8")
     banner = (
         '<div class="meta-banner">'
-        "<strong>待用户填写（提交前必填）</strong>："
-        "战队名、队长名、GitLab Hackathon 组地址。"
-        "本文档为可更新草案，非正式最终提交。"
+        "<strong>提交前必填</strong>：GitLab Hackathon 组地址。"
         "</div>"
     )
     footer = (
         '<p class="footer-note">'
-        "待填项复核：战队名 / 队长名 / GitLab Hackathon 组地址 "
-        "仍为占位，勿当作已填。"
+        "Submarine · 杨俊杰 ｜ 待填项复核：GitLab Hackathon 组地址。"
         "</p>"
     )
+    mermaid_scripts = ""
+    if 'class="mermaid"' in body:
+        mermaid_scripts = (
+            '<script src="vendor/mermaid.min.js"></script>\n'
+            "<script>mermaid.initialize({startOnLoad: true, theme: 'neutral', "
+            "flowchart: {htmlLabels: true, curve: 'linear', "
+            "nodeSpacing: 30, rankSpacing: 22, padding: 6, useMaxWidth: true}, "
+            "themeVariables: {fontSize: '13px'}});</script>"
+        )
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -95,6 +107,7 @@ def build_document(md_path: Path, css_path: Path) -> str:
 {banner}
 {body}
 {footer}
+{mermaid_scripts}
 </body>
 </html>
 """
@@ -108,6 +121,8 @@ def render_pdf(html: str, html_out: Path, pdf_out: Path) -> None:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
         page.goto(html_out.resolve().as_uri(), wait_until="load")
+        if 'class="mermaid"' in html:
+            page.wait_for_selector(".mermaid svg", timeout=15000)
         page.emulate_media(media="print")
         page.pdf(
             path=str(pdf_out),

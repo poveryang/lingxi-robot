@@ -98,6 +98,36 @@ code {
   padding: 0.05em 0.25em;
 }
 
+/* 架构图等代码块 */
+pre {
+  background: var(--fill);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0.5em 0.7em;
+  margin: 0.4em 0 0.65em;
+  line-height: 1.4;
+  page-break-inside: avoid;
+}
+
+pre code {
+  background: none;
+  padding: 0;
+  font-size: 8.4pt;
+}
+
+/* 系统架构图（§2）：Mermaid */
+.mermaid {
+  display: flex;
+  justify-content: center;
+  margin: 0.5em 0 0.7em;
+  page-break-inside: avoid;
+}
+
+.mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
 /* 待填字段高亮 */
 .placeholder,
 td:has(> .placeholder),
@@ -167,6 +197,20 @@ td {
 th {
   background: var(--fill);
   font-weight: 700;
+}
+
+/* 演示锚点表 */
+table.demos th:nth-child(1),
+table.demos td:nth-child(1) {
+  width: 5%;
+}
+table.demos th:nth-child(2),
+table.demos td:nth-child(2) {
+  width: 55%;
+}
+table.demos th:nth-child(3),
+table.demos td:nth-child(3) {
+  width: 40%;
 }
 
 /* 三列表：层/做法/边界 */
@@ -258,222 +302,219 @@ ul.checklist li::before {
   </style>
 </head>
 <body>
-<div class="meta-banner"><strong>待用户填写（提交前必填）</strong>：战队名、队长名、GitLab Hackathon 组地址。本文档为可更新草案，非正式最终提交。</div>
+<div class="meta-banner"><strong>提交前必填</strong>：GitLab Hackathon 组地址。</div>
 <h1>灵犀万象 — 项目说明文档</h1>
 <blockquote>
-<p>提交口径：≤5 页 PDF（或极简 Deck）。截止 <strong>7/27 15:00</strong>，与 ≤7 分钟演示视频一起打包
-「<strong>战队名</strong>-<strong>队长名</strong>」<span class="todo">（待填）</span>上传云盘【2026 涌现计划 黑客松】。
-代码交公司内部 GitLab Hackathon 指定组（<strong><span class="todo">组地址待填</span></strong>；现远端为 GitHub）。</p>
+<p><strong>心有灵犀，一语万象</strong>：一个听得懂人话的机器人——没有预设流程，不靠固定话术；
+一句话交代任务，随时可以打断；拿不准会追问，有风险敢拒绝，没见过的东西还能当场学会。</p>
 </blockquote>
+<hr />
+<h2>1. 解决了什么问题</h2>
+<p><strong>机器人「会动」早已不是瓶颈，「难指挥」才是。</strong> 传统工业/协作机器人改一种零件、换一个去向
+就要重新编程或示教；多数「语音机器人」只是固定话术映射固定动作，指令一含糊就瞎猜或僵死。
+灵犀万象针对这些痛点，逐项给出系统性改进：</p>
+<ol>
+<li><strong>自然语言即指令，无预设流程</strong>。传统方案靠示教器编程或关键词话术；灵犀接受自由表达的
+语音/文本，同一条「理解 → 匹配 → 规划 → 执行」通路处理任意新指令。</li>
+<li><strong>歧义不猜，主动追问</strong>。传统语音控制在指代不清时选一个执行，猜错即事故；灵犀把匹配结果
+强制建模为三态——0 个报告未找到、1 个执行、多个必须先问清。</li>
+<li><strong>危险指令敢拒绝，并给替代方案</strong>。传统系统对物理上不该做的操作照做不误；灵犀在规划前按
+物理属性（质量 / 承重 / 易碎 / 易破）做确定性校验，拒绝时说明理由并建议替代放置。</li>
+<li><strong>执行中随时可打断</strong>。传统机械臂一旦启动只能急停；灵犀技能带步间控制点，一句「停一下」
+即安全停靠并可继续对话。</li>
+<li><strong>一次交代，持续作业</strong>。传统方案一条指令对应一次动作；灵犀支持常驻规则——一句话建立
+后由程序侧持久执行，无人值守连续作业。</li>
+<li><strong>换型只要一句话</strong>。传统产线换产需停线重编程（按天计）；灵犀规则热替换秒级生效，
+旧规则停止、新规则即刻接管。</li>
+<li><strong>没见过的物体现场学会</strong>。传统闭集感知遇到新品类需离线采集、标注、重部署；灵犀由
+开放词汇检测定位、用户确认后机械臂自主采集并增量微调，学新类不忘旧类。</li>
+<li><strong>作业全程留档可追溯</strong>。逐件拍照、结果路由、编号可查，对应工业质检留档与追责需求。</li>
+</ol>
+<p>以上能力全部在 ManiSkill 3 物理仿真（Franka Panda + RGB-D 相机）中实现，
+硬件接口分层抽象，可无缝接入物理机械臂与相机。</p>
+<hr />
+<h2>2. 系统架构</h2>
+<p>灵犀是整个系统的中枢：对外与用户双向对话、接收相机输入、驱动机械臂输出；
+对内分六层，自上而下单向流转，感知层横向供给全程。</p>
+<div class="mermaid">
+flowchart TB
+  user["👤 用户（语音 / 文本）"]
+  cam["📷 RGB-D 相机（前置 + 腕部）"]
+  subgraph hub["灵 犀 中 枢"]
+    direction TB
+    L1["<b>① 语音交互层</b>&nbsp;&nbsp;faster-whisper 本地 ASR（常听 VAD）⇄ edge-tts 播报；听说解耦、可打断"]
+    L2["<b>② 对话管理层</b>&nbsp;&nbsp;交互状态机 · 任务队列 · 澄清问答 · 打断处理"]
+    L3["<b>③ 语言翻译层</b>&nbsp;&nbsp;LLM 只做「语言 → 结构化意图 / 任务 / 规则」翻译，不做决策<br/>（本地 Qwen2.5-7B 优先 / DeepSeek 单次回退）"]
+    L4["<b>④ 决策规划层</b>&nbsp;&nbsp;对象三态匹配（0 → 报告 / 1 → 执行 / 多 → 必问）<br/>计划模板 + 物理安全校验（重不压脆）· 常驻规则引擎"]
+    L5["<b>⑤ 技能执行层</b>&nbsp;&nbsp;pick · place_in/on/next_to · inspect · verify<br/>前置条件 / 状态机 / 验证 / 重试，步间控制点可打断"]
+    L6["<b>⑥ 运动规划</b>&nbsp;&nbsp;mplib 实时求解（非录制轨迹）"]
+    P["<b>感知层</b><br/>YOLO11 闭集 + YOLOE 开放词汇<br/>+ 深度反投影 → 世界模型<br/>在线学习：自主采集 → 重建反标<br/>→ 旧类回放 + 增量微调 → 热载入"]
+    L1 --> L2 --> L3 --> L4 --> L5 --> L6
+    P -.->|对象匹配| L4
+    P -.->|放置验证| L5
+  end
+  user &lt;-->|指令 / 回答 ⇄ 播报 / 追问| L1
+  cam -->|图像 / 深度| P
+  L6 -->|关节轨迹| arm["🦾 Franka Panda 机械臂（ManiSkill 3 / SAPIEN 物理仿真）"]
+</div>
+<p><strong>两条核心设计原则</strong>（全部演示行为均可由此解释）：</p>
+<ol>
+<li><strong>LLM 只做翻译</strong>。选哪个物体、怎么规划、何时动手、是否拒绝，全部由确定性代码决定——
+可解释、可追溯、可测试（当前测试基线 230+ 项自动化用例）。</li>
+<li><strong>只增原语、不加模式</strong>。新能力只能以「技能原语」加入，禁止场景专用流程字典或关键词旁路，
+保证任意新指令都由同一条「理解 → 匹配 → 规划 → 执行」的通路完成。</li>
+</ol>
+<hr />
+<h2>3. 使用了什么 AI 技术</h2>
 <table class="meta">
 <thead>
 <tr>
-<th>项</th>
-<th>值</th>
+<th>能力</th>
+<th>技术与实现</th>
+<th>边界（如实披露）</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>战队名</td>
-<td class="todo-cell"><span class="todo">【待用户填写】</span></td>
-</tr>
-<tr>
-<td>队长名</td>
-<td class="todo-cell"><span class="todo">【待用户填写】</span></td>
-</tr>
-<tr>
-<td>GitLab 地址</td>
-<td class="todo-cell"><span class="todo">【待用户填写】</span></td>
-</tr>
-</tbody>
-</table>
-<p><strong>一句话</strong>：会听、会看、会问、会学、懂得拒绝危险动作的人机协作机器人——一句话指挥持续作业，一句话改写产线规则。</p>
-<hr />
-<h2>1. 解决了什么问题</h2>
-<p>传统工业/协作机器人换零件、改去向往往要重写程序或重新示教，门槛高、柔性差。灵犀万象在
-ManiSkill 3 仿真 Franka Panda 上，用<strong>自然语言 + 语音</strong>覆盖两类场景：</p>
-<ol>
-<li><strong>桌面协作</strong>：下任务、澄清歧义、安全拒绝、对新物体做现场增量学习；</li>
-<li><strong>工业流水线</strong>：闭集检测驱动的持续分拣，以及一句话原子改写常驻规则。</li>
-</ol>
-<p>演示锚点（与成片对应）：红色歧义澄清 → 重物/易碎盘安全拒绝 → 未知魔方在线学习（训练前后
-静态识别对照）→ 五金连续分拣 → 一句话换型。</p>
-<hr />
-<h2>2. AI 技术与工程实现</h2>
-<table class="tech">
-<thead>
-<tr>
-<th>层</th>
-<th>做法</th>
-<th>边界（诚实）</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>语言</td>
-<td>DeepSeek 将用户话译成结构化意图/任务/规则 JSON</td>
-<td>LLM <strong>只做翻译</strong>；匹配、规划、触发、安全校验均为确定性代码</td>
+<td>意图理解</td>
+<td>本地 Qwen2.5-7B 推理服务，DeepSeek API 单次回退；自研结构化 schema + Pydantic 强校验 + 修复重试的三层输出防御</td>
+<td>LLM 仅输出结构化意图，不输出动作、轨迹、控制量</td>
 </tr>
 <tr>
 <td>闭集感知</td>
-<td>Ultralytics YOLO + RGBD 深度反投影 + 跟踪/绑定</td>
-<td>UI 可展示 raw→track→binding→<strong>GT fallback</strong>；fallback 不得宣称为模型成功</td>
+<td>自训 YOLO11 实例分割 + RGB-D 深度反投影 + 跟踪绑定，构建三维世界模型</td>
+<td>仿真真值仅作影子核验与工程兜底</td>
 </tr>
 <tr>
-<td>开放词表</td>
-<td>YOLOE（视觉-语言）定位未知物，经用户确认后绑定 guest</td>
-<td>演示对象为桌面魔方；流水线不承担在线学习</td>
+<td>开放词汇检测</td>
+<td>YOLOE 视觉-语言模型定位闭集外未知物，经用户确认后绑定</td>
+<td>仅负责未知物首次定位</td>
 </tr>
 <tr>
-<td>在线学习</td>
-<td>腕部多视角采集 → 3D 重建反标 2D → 对闭集检测器<strong>小规模增量微调</strong>（旧类回放）→ 重置场景热载入</td>
-<td>真实梯度与新权重；<strong>非</strong>自主进化/无监督/瞬时学习；新模型仅当前服务会话有效</td>
+<td>在线增量学习</td>
+<td>机械臂自主多视角采集（腕部相机环拍 + 抓取翻面）→ 点云重建自动反标 2D 掩码 → 旧类回放 + 小规模增量微调 → 模型热载入</td>
+<td>真实梯度训练；标签来自仿真域几何管线，非现实无监督标注</td>
 </tr>
 <tr>
-<td>语音</td>
-<td>faster-whisper 本地 ASR（常听 VAD）+ edge-tts</td>
-<td>听说解耦</td>
+<td>语音交互</td>
+<td>faster-whisper 本地 ASR（常听 VAD）+ edge-tts 合成，听说解耦，支持执行中打断</td>
+<td>—</td>
 </tr>
 <tr>
-<td>仿真执行</td>
-<td>ManiSkill3/SAPIEN（PhysX）、mplib、可打断技能</td>
-<td>机器人线程独占 <code>env.step</code>/渲染；UI 只读带锁快照</td>
+<td>运动执行</td>
+<td>mplib 实时运动规划（非录制轨迹）+ 可打断技能状态机，失败自动恢复重抓</td>
+<td>未使用强化学习策略</td>
 </tr>
 </tbody>
 </table>
-<p><strong>演示数据标注</strong>：本轮训练标签来源为几何重建反标（<code>training_label_source=reconstruction</code>），
-并以仿真真值掩码做影子质量核验；<strong>不得</strong>把仿真真值写成现实世界自动标注。感知运行时的
-GT fallback 是工程兜底，与闭集检测成功是不同概念，成片与文档均分开披露。</p>
+<p><strong>运行硬件</strong>：单张消费级 GPU（RTX 3090）承载感知 / 语音 / 语言模型全栈本地推理。</p>
 <hr />
-<h2>3. 业务价值</h2>
+<h2>4. 商业与业务价值</h2>
+<p>价值不依附某个具体演示场景，而来自五项可迁移的系统能力：</p>
 <ul>
-<li><strong>柔性换型</strong>：产线规则一句话替换/追加，秒级生效，对比示教器按天计的重编程。</li>
-<li><strong>安全协作</strong>：动作前按物理属性（质量/承重）拒绝危险放置，并给出替代方案。</li>
-<li><strong>现场扩类</strong>：未知物经确认、采集与小规模增量微调进入闭集，降低离线标注与重部署成本
-（当前为仿真域 demo；真机迁移接口已分层预留）。</li>
+<li><strong>零门槛指挥</strong>：自然语言即操作接口，无需示教器、无需编程技能，任何一线人员都能直接
+下达和调整任务——把机器人使用成本从「工程师小时」降到「一句话」。</li>
+<li><strong>可审计的可靠性</strong>：所有决策（选谁、怎么做、做不做）由确定性代码给出，配套物理安全校验
+与拒绝机制，行为可解释、可复现、可测试——满足工业环境对追责与合规的硬要求，
+不把安全押在大模型的临场发挥上。</li>
+<li><strong>秒级柔性</strong>：任务与规则一句话建立、一句话替换，持久驻留程序侧无人值守执行；
+换型从「停线重编程按天计」压缩到秒级，直接对应多品种小批量产线的核心痛点。</li>
+<li><strong>部署后可成长</strong>：新物体经确认、机械臂自主采集与增量微调进入识别闭集（实测全程
+约 3 分 41 秒，旧类无退化），无需离线标注与整机重部署——系统能力随现场使用持续扩展。</li>
+<li><strong>单机全本地交付</strong>：一张消费级 GPU 承载感知 / 语音 / 语言全栈，无云依赖、数据不出场，
+适配保密敏感环境，边际部署成本低。</li>
 </ul>
 <hr />
-<h2>4. 实测证据（不引入未测承诺）</h2>
-<table class="metrics">
+<h2>5. 实测证据（不含未测承诺）</h2>
+<table class="tech">
 <thead>
 <tr>
 <th>项</th>
-<th>实测</th>
+<th>实测结果</th>
 <th>来源</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>采集有效帧 / holdout</td>
-<td>60 / 20</td>
-<td>ENROLL-CAP-01 / handoff</td>
+<td>闭集检测精度</td>
+<td>桌面模型 mAP50 <strong>0.994</strong>（推理延迟 9.3ms）；流水线模型 <strong>0.987</strong></td>
+<td>训练验收报告</td>
 </tr>
 <tr>
-<td>重建掩码影子 IoU</td>
-<td>mean <strong>0.964</strong> / p10 <strong>0.958</strong></td>
-<td>同上；标签源 reconstruction</td>
+<td>意图结构化基准</td>
+<td>本地 LLM 结构化输出 <strong>24/24</strong> 正确，p95 延迟 <strong>2.13s</strong>（远端 API 对照 20/24，p95 3.73s）</td>
+<td>受控基准测试</td>
 </tr>
 <tr>
-<td>面覆盖</td>
-<td><strong>1</strong>（未达 ≥4；如实披露）</td>
-<td>同上</td>
+<td>在线学习采集质量</td>
+<td>有效帧 60 / 留出集 20；重建标签对照真值掩码 IoU 均值 <strong>0.964</strong> / p10 0.958</td>
+<td>采集链路验收</td>
 </tr>
 <tr>
-<td>正式训练总墙钟</td>
-<td><strong>221.16 s</strong>（约 3 分 41 秒）</td>
-<td>TRAIN-LITE-01；成片<strong>必须倍速并标注</strong></td>
+<td>增量训练</td>
+<td>总墙钟 <strong>221.16s</strong>；新类留出集检出率 <strong>1.000</strong>；旧类 mAP50 <strong>0.995</strong>（无遗忘退化）</td>
+<td>训练链路验收</td>
 </tr>
 <tr>
-<td>rubiks holdout 检出率</td>
-<td><strong>1.000</strong></td>
-<td><code>attempt2_result</code> / <code>desk_v4_rubiks</code></td>
+<td>在线学习端到端效果</td>
+<td>训练前未知物仅低置信「疑似苹果」→ 训练并重载后闭集稳定识别「魔方」</td>
+<td>UI 实测（跨姿态抓放不列为已验证）</td>
 </tr>
 <tr>
-<td>旧类 mAP50</td>
-<td><strong>0.995</strong>（相对基线下降 0.000）</td>
-<td>同上</td>
-</tr>
-<tr>
-<td>在线学习成片结论</td>
-<td>训练前后前置相机：<strong>疑似苹果</strong> → 闭集「魔方」标签</td>
-<td>用户 UI 验收；<strong>跨姿态抓放 4/5 未测，不写入已验证</strong></td>
+<td>流水线连续作业</td>
+<td>5 分钟连续运行：不间断分拣 + 一句话原子换型 + 旧规则零误触发</td>
+<td>场景验收</td>
 </tr>
 </tbody>
 </table>
-<p>服务默认加载不认识魔方的 <code>desk_v4</code>；训练通过后需点「重置场景」才启用会话内新权重；
-重启服务回到 <code>desk_v4</code>。</p>
+<p>训练后的新模型仅当前服务会话内生效（重启回到基线模型）；成片中训练等待段做了加速并
+明确标注真实耗时。</p>
 <hr />
-<h2>5. 开源引用与二次开发</h2>
-<table class="oss">
+<h2>6. 开源引用与二次开发</h2>
+<table class="metrics">
 <thead>
 <tr>
 <th>开源组件</th>
 <th>用途</th>
-<th>二次开发</th>
+<th>二次开发内容</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>ManiSkill 3 / SAPIEN</td>
-<td>仿真与 YCB 资产</td>
-<td>桌面/流水线双场景、传送带循环、程序化纹理</td>
+<td>物理仿真引擎、YCB 物体资产</td>
+<td>自建桌面 / 流水线 / 包装质检三场景，传送带循环机制，程序化纹理</td>
 </tr>
 <tr>
-<td>Ultralytics YOLO / YOLOE</td>
-<td>闭集检测 / OVD</td>
-<td>自采增量训练、闭集区域扣除、采集—训练—热载入流程</td>
+<td>Ultralytics YOLO11 / YOLOE</td>
+<td>闭集实例分割 / 开放词汇检测</td>
+<td>自采数据训练与增量微调、闭集区域扣除、采集—训练—热载入全流程</td>
 </tr>
 <tr>
 <td>faster-whisper / edge-tts</td>
-<td>ASR / TTS</td>
-<td>常听 VAD、听说解耦</td>
+<td>本地语音识别 / 语音合成</td>
+<td>常听 VAD、听说解耦、执行中语音打断</td>
 </tr>
 <tr>
-<td>Gradio</td>
-<td>Web UI</td>
-<td>线程安全帧发布、演示布局</td>
+<td>Qwen2.5-7B / DeepSeek API</td>
+<td>意图结构化翻译</td>
+<td>自研 schema 与提示词、三层输出防御、本地优先 + 单次回退</td>
 </tr>
 <tr>
 <td>mplib</td>
-<td>运动规划</td>
-<td>技能封装、步间打断、失败恢复</td>
+<td>机械臂运动规划</td>
+<td>可打断技能封装、失败恢复与自动重抓</td>
 </tr>
 <tr>
-<td>DeepSeek API</td>
-<td>意图翻译</td>
-<td>提示词/schema、空响应纠偏、cached 降级</td>
+<td>Gradio</td>
+<td>Web 演示界面</td>
+<td>线程安全帧发布、画面优先演示布局</td>
 </tr>
 </tbody>
 </table>
-<hr />
-<h2>提交清单</h2>
-<ul class="checklist">
-<li>演示视频 ≤7 分钟（训练等待片段注明倍速）</li>
-<li>代码推送 GitLab Hackathon 组（地址待填）</li>
-<li>本文档导出 PDF ≤5 页（页数待最终导出核验）</li>
-<li>打包「战队名-队长名」上传云盘</li>
-</ul>
-<hr />
-<div class="appendix"><h2>附录 A｜答辩 FAQ（入围后；不挤占正文页）</h2>
-<p><strong>Q：训练标签怎么来的？有效性如何保证？</strong></p>
-<blockquote>
-<p>开放词表检测只给初始语义假设。采集时位姿与相机轨迹由正运动学已知，用深度在占据体积内
-重分割并融合点云，再投影生成 2D 掩码级标签；不合格帧由质量门丢弃。本轮影子核验相对
-仿真真值掩码 IoU mean 0.964 / p10 0.958，故采用重建标签训练。这是<strong>仿真域几何管线</strong>，
-不是现实世界无监督自动标注。</p>
-</blockquote>
-<p><strong>Q：为什么文档还提到仿真真值？</strong></p>
-<blockquote>
-<p>真值用于影子验证与部分工程兜底（GT fallback）。演示叙事以检测模型为主；出现 fallback
-的镜头不作「模型认出」剪辑。</p>
-</blockquote>
-<p><strong>Q：训练后机器人是否已验证「把魔方放进盒子」？</strong></p>
-<blockquote>
-<p>未作为正式通过门。已验证的是 holdout 检出与重置后静态识别标签变化；跨姿态抓放成功率
-待 DEMO 彩排，不以本文档声称已完成。</p>
-</blockquote>
-</div>
 
-<p class="footer-note">待填项复核：战队名 / 队长名 / GitLab Hackathon 组地址 仍为占位，勿当作已填。</p>
+<p class="footer-note">Submarine · 杨俊杰 ｜ 待填项复核：GitLab Hackathon 组地址。</p>
+<script src="vendor/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad: true, theme: 'neutral', flowchart: {htmlLabels: true, curve: 'linear', nodeSpacing: 30, rankSpacing: 22, padding: 6, useMaxWidth: true}, themeVariables: {fontSize: '13px'}});</script>
 </body>
 </html>

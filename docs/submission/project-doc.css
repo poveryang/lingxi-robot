@@ -92,6 +92,36 @@ code {
   padding: 0.05em 0.25em;
 }
 
+/* 架构图等代码块 */
+pre {
+  background: var(--fill);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0.5em 0.7em;
+  margin: 0.4em 0 0.65em;
+  line-height: 1.4;
+  page-break-inside: avoid;
+}
+
+pre code {
+  background: none;
+  padding: 0;
+  font-size: 8.4pt;
+}
+
+/* 系统架构图（§2）：Mermaid */
+.mermaid {
+  display: flex;
+  justify-content: center;
+  margin: 0.5em 0 0.7em;
+  page-break-inside: avoid;
+}
+
+.mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
 /* 待填字段高亮 */
 .placeholder,
 td:has(> .placeholder),
@@ -161,6 +191,20 @@ td {
 th {
   background: var(--fill);
   font-weight: 700;
+}
+
+/* 演示锚点表 */
+table.demos th:nth-child(1),
+table.demos td:nth-child(1) {
+  width: 5%;
+}
+table.demos th:nth-child(2),
+table.demos td:nth-child(2) {
+  width: 55%;
+}
+table.demos th:nth-child(3),
+table.demos td:nth-child(3) {
+  width: 40%;
 }
 
 /* 三列表：层/做法/边界 */
