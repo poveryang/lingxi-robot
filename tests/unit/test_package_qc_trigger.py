@@ -46,6 +46,22 @@ def test_taskspec_inspect_plan_contains_no_place_steps():
     assert all("place" not in step.skill for step in goal.steps)
 
 
+def test_package_pick_place_defaults_to_gentle():
+    """质检成品盒默认轻柔轨迹，减轻密排夹散。"""
+    snap = _package_snapshot()
+    plan = make_plan(
+        manager_mod.TaskGoal(ActionType.PLACE_ON, "package_01", "inspect_platform_01"),
+        snap,
+    )
+    assert all(s.args.get("gentle") for s in plan.steps if "gentle" in s.args)
+    assert "轻拿轻放" in plan.explanation
+    plan_in = make_plan(
+        manager_mod.TaskGoal(ActionType.PLACE_IN, "package_01", "ok_bin_01"),
+        snap,
+    )
+    assert plan_in.steps[0].args.get("gentle") is True
+
+
 def test_phrase_each_qc_uses_all_matching_and_never_routes():
     intent = UserIntent(
         intent=IntentType.TASK,

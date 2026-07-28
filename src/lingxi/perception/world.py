@@ -491,7 +491,8 @@ class PerceivedWorldModel(WorldModel):
                 id(d): detection_display_label(
                     d.shape, getattr(d, "confidence", 1.0),
                     bound_oid=id_of.get(id(d)),
-                    name_by_oid=name_by_oid)
+                    name_by_oid=name_by_oid,
+                    detector_class=getattr(d, "class_name", None))
                 for d in frame.detections
             }
             self._viz = np.concatenate(

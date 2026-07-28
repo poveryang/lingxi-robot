@@ -134,3 +134,71 @@ def test_rubiks_mislabel_coerced_to_guest_cube_pick():
     assert task["object_query"]["category"] == "cube"
     assert task["object_query"]["shape"] == "rubiks"
     assert "object_id" not in task["object_query"]
+
+
+def test_leaked_instance_ids_in_category_coerced_for_place_on():
+    """「把它放到盘子上」LLM 误写 category=safe_can_01/plate_01 → 须可过 schema。"""
+    raw = json.dumps({
+        "intent": "task",
+        "tasks": [{
+            "action": "place_on",
+            "object_query": {"category": "safe_can_01"},
+            "reference_query": {"category": "plate_01"},
+        }],
+        "reply_text": "",
+    })
+    data = json.loads(normalize_intent_json(raw, "把它放到盘子上"))
+    task = data["tasks"][0]
+    assert task["object_query"]["object_id"] == "safe_can_01"
+    assert task["object_query"]["category"] == "can"
+    assert task["reference_query"]["object_id"] == "plate_01"
+    assert task["reference_query"]["category"] == "plate"
+    parsed = UserIntent.model_validate(data)
+    assert parsed.tasks[0].object_query.object_id == "safe_can_01"
+    assert parsed.tasks[0].object_query.category == "can"
+    assert parsed.tasks[0].reference_query.object_id == "plate_01"
+    assert parsed.tasks[0].reference_query.category == "plate"
+
+
+def test_conveyor_bin_aliases_fill_position_hint():
+    raw = json.dumps({
+        "intent": "task",
+        "tasks": [{
+            "action": "place_in",
+            "object_query": {"category": "padlock"},
+            "target_query": {},
+            "all_matching": True,
+            "standing": True,
+        }],
+    })
+    data = json.loads(normalize_intent_json(
+        raw, "把流水线上的挂锁都挑到废料盒里"))
+    assert data["tasks"][0]["target_query"]["position_hint"] == "left"
+    data2 = json.loads(normalize_intent_json(
+        raw, "把挂锁都放到左边的物料盒"))
+    assert data2["tasks"][0]["target_query"]["position_hint"] == "left"
+
+
+def test_place_in_with_plate_reference_becomes_place_on():
+    """「把它放到盘子里面去」LLM 标 place_in + reference=plate → 勿问哪个盒子。"""
+    raw = json.dumps({
+        "intent": "task",
+        "tasks": [{
+            "action": "place_in",
+            "object_query": {
+                "shape": "can", "category": "can", "object_id": "safe_can_01",
+            },
+            "reference_query": {
+                "shape": "plate", "category": "plate", "object_id": "plate_01",
+            },
+        }],
+    })
+    data = json.loads(normalize_intent_json(raw, "把它放到盘子里面去"))
+    task = data["tasks"][0]
+    assert task["action"] == "place_on"
+    assert task["reference_query"]["category"] == "plate"
+    assert task["reference_query"]["object_id"] == "plate_01"
+    assert "target_query" not in task
+    parsed = UserIntent.model_validate(data)
+    assert parsed.tasks[0].action == ActionType.PLACE_ON
+    assert parsed.tasks[0].reference_query.category == "plate"

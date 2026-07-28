@@ -113,7 +113,7 @@ CN_NAMES = {
     **{f"part_clamp_{i:02d}": f"夹钳{i}号" for i in range(1, 6)},
     "part_foam_brick_01": "泡棉块1号", "part_foam_brick_02": "泡棉块2号",
     "part_foam_brick_03": "泡棉块3号",
-    "defect_bin_01": "左边的废料盒", "good_bin_01": "右边的成品盒",
+    "defect_bin_01": "左边的物料盒", "good_bin_01": "右边的物料盒",
     **{f"package_{i:02d}": f"成品盒{i}" for i in range(1, 7)},
     "ok_bin_01": "OK盒",
     "ng_bin_01": "NG盒",
@@ -137,7 +137,7 @@ UI_BASE_CN = {
     **{f"part_padlock_{i:02d}": "挂锁" for i in range(1, 6)},
     **{f"part_clamp_{i:02d}": "夹钳" for i in range(1, 6)},
     **{f"part_foam_brick_{i:02d}": "泡棉块" for i in range(1, 4)},
-    "defect_bin_01": "左侧盒", "good_bin_01": "右侧盒",
+    "defect_bin_01": "物料盒", "good_bin_01": "物料盒",
     **{f"package_{i:02d}": "成品盒" for i in range(1, 7)},
     "ok_bin_01": "OK盒",
     "ng_bin_01": "NG盒",
@@ -217,28 +217,37 @@ def detection_display_label(
     name_by_oid: dict[str, str] | None = None,
     ovd_suffix: str | None = None,
     lang: str = "zh",
+    detector_class: str | None = None,
 ) -> str:
-    """RGBD/YOLO 可视化标签：人可读名；conf<0.90 →「苹果（86%）」；禁止内部 ID。"""
+    """RGBD/YOLO 可视化标签：人可读名；conf<0.90 →「苹果（86%）」；禁止内部 ID。
+
+    实例短名优先（含低置信）：YOLO 将 gelatin_box 映射为语义 shape=box，
+    若低置信只按 shape 查表会误显示「盒子」。
+    """
     conf = float(confidence) if confidence is not None else 1.0
-    if lang == "en":
-        class_name = (EN_SHAPES.get(shape or "")
-                      or (shape or "object").replace("_", "-"))
+    if bound_oid and name_by_oid and bound_oid in name_by_oid:
+        base = name_by_oid[bound_oid]
+    elif bound_oid:
+        base = display_base_name(bound_oid, lang=lang)
     else:
-        class_name = (CN_SHAPES.get(shape or "")
-                      or (cn_name(shape or "") if shape else "物体"))
+        key = detector_class or shape or ""
+        if lang == "en":
+            base = (EN_SHAPES.get(key)
+                    or EN_SHAPES.get(shape or "")
+                    or (key or "object").replace("_", "-"))
+        else:
+            base = (CN_SHAPES.get(key)
+                    or CN_SHAPES.get(shape or "")
+                    or (cn_name(key) if key else "物体"))
     if conf < DETECTION_DISPLAY_CONF:
         pct = int(round(conf * 100))
-        # 低置信：中文名+百分比；不写「疑似」、不绑实例 ID
+        # 低置信：短名+百分比；不写「疑似」、不暴露内部 ID
         if lang == "en":
-            tag = f"{class_name} ({pct}%)"
+            tag = f"{base} ({pct}%)"
         else:
-            tag = f"{class_name}（{pct}%）"
-    elif bound_oid and name_by_oid and bound_oid in name_by_oid:
-        tag = name_by_oid[bound_oid]
-    elif bound_oid:
-        tag = display_base_name(bound_oid, lang=lang)
+            tag = f"{base}（{pct}%）"
     else:
-        tag = class_name
+        tag = base
     if ovd_suffix:
         tag = f"{tag}/{ovd_suffix}"
     return tag

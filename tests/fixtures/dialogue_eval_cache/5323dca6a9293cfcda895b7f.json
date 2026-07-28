@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"task\",\"tasks\":[{\"action\":\"place_next_to\",\"object_query\":{\"category\":\"apple\"},\"reference_query\":{\"category\":\"banana\"}}],\"reply_text\":\"\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 5629
+}

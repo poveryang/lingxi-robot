@@ -62,13 +62,14 @@ BIN_INNER_EXTENTS = {
     NG_BIN_ID: (0.115, 0.115, 0.095, 0.095),
 }
 PACKAGE_LAYOUT = {
-    # 6 盒平行整齐摆放：一条近基座直线，减小抓取前干扰并提高“当前目标唯一性”。
-    "package_01": (-0.18, -0.20),
-    "package_02": (-0.18, -0.12),
-    "package_03": (-0.18, -0.04),
-    "package_04": (-0.18, 0.04),
-    "package_05": (-0.18, 0.12),
-    "package_06": (-0.18, 0.20),
+    # 6 盒平行整齐摆放：一条近基座直线。y 间距 0.10m（008_pudding_box 短边≈0.074m），
+    # 邻盒缝隙约 2.6cm，避免夹取时把一排「夹散」。
+    "package_01": (-0.18, -0.25),
+    "package_02": (-0.18, -0.15),
+    "package_03": (-0.18, -0.05),
+    "package_04": (-0.18, 0.05),
+    "package_05": (-0.18, 0.15),
+    "package_06": (-0.18, 0.25),
 }
 # 盒内可放置点（用于 reachability 断言）
 BIN_DROP_POINTS = {
@@ -98,6 +99,8 @@ class PackageQCEnv(BaseEnv):
     SUPPORTED_ROBOTS = ["panda"]
     SUPPORTED_REWARD_MODES = ("none", "sparse")
     agent: Panda
+    # 成品盒沿 y 排队：合拢方向固定为 x，避免夹爪扫散邻盒（同传送带约定）
+    GRASP_CLOSING_DIR = (1.0, 0.0, 0.0)
 
     def __init__(
         self,

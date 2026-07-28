@@ -39,6 +39,10 @@ from lingxi.dialogue.resolver import describe
 from lingxi.skills.base import SkillCancelled, SkillErrorCode
 from lingxi.skills.core import CARRY_Z, LIFT_Z, SKILL_REGISTRY
 
+_PLACE_SKILLS = frozenset({
+    "place_in", "place_on", "place_next_to", "place_on_table",
+})
+
 
 class RobotState(str, Enum):
     IDLE = "idle"
@@ -899,6 +903,7 @@ class Orchestrator:
         retry_budget, replan_budget = 1, 1
         outcome = "plan_failed"
         outcome_msg = ""
+        fail_code = None
 
         while steps:
             self._apply_patch_if_any(plan, steps)
@@ -907,6 +912,9 @@ class Orchestrator:
             kwargs = dict(step.args)
             if step.skill == "pick":
                 kwargs["max_retries"] = 0  # 重试叙事由编排器负责
+                # 抓起前记桌面起点（持物后位姿会跟夹爪走，不能事后补）
+                self._record_pick_start(
+                    step.args.get("object_id") or plan.goal.object_id)
             if step.skill == "inspect":
                 kwargs.setdefault("trace_append", self._append_package_trace_record)
             result = SKILL_REGISTRY[step.skill]["fn"](self.session, **kwargs)
@@ -929,6 +937,11 @@ class Orchestrator:
             self._log(result_record)
 
             if result.success:
+                if step.skill in _PLACE_SKILLS:
+                    oid = step.args.get("object_id") or plan.goal.object_id
+                    tid = (step.args.get("target_id")
+                           or getattr(plan.goal, "target_id", None))
+                    self._record_place_end(oid, tid)
                 if step.skill == "place_in":
                     mark_placed = getattr(self.session.world, "mark_placed", None)
                     if mark_placed is not None:
@@ -968,7 +981,12 @@ class Orchestrator:
             code = result.error_code
             if code == SkillErrorCode.GRASP_MISSED and retry_budget > 0:
                 retry_budget -= 1
-                self._emit("retry", "第一次抓取没有成功，我会调整接近位置并重试一次。")
+                # concise 下也不刷屏；夹取失败永不走语音播报
+                self._emit(
+                    "retry",
+                    "第一次抓取没有成功，我会调整接近位置并重试一次。",
+                    chatter=True,
+                )
                 continue
             if code == SkillErrorCode.OBJECT_DROPPED and replan_budget > 0:
                 replan_budget -= 1
@@ -976,6 +994,7 @@ class Orchestrator:
                 if getattr(plan, "_perception_decision", None) is not None:
                     outcome_msg = (
                         f"{describe(obj)}在移动过程中掉落；等待下一帧模型检测后再抓取。")
+                    fail_code = code
                     break
                 self._emit("replan", f"{describe(obj)}在移动过程中掉落了，我重新抓取。")
                 steps.appendleft(PlanStep("pick", {"object_id": obj}))
@@ -987,6 +1006,7 @@ class Orchestrator:
                     new_plan = make_plan(plan.goal, self.session.world.snapshot())
                     if getattr(plan, "_perception_decision", None) is not None:
                         outcome_msg = "结果不符合预期；检测直驱任务不使用 GT 重规划抓取。"
+                        fail_code = code
                         break
                     steps = deque(new_plan.steps)
                     continue
@@ -998,12 +1018,19 @@ class Orchestrator:
                     outcome_msg = f"重新规划失败：{e}"
                     break
             outcome_msg = f"{result.message}。需要你的协助。"
+            fail_code = code
             break
         else:
             outcome, outcome_msg = "plan_done", self._done_message(plan)
 
         self._flush_video()
-        self._emit(outcome, outcome_msg)
+        emit_data = {}
+        if fail_code is not None:
+            emit_data["error_code"] = (
+                fail_code.value if isinstance(fail_code, SkillErrorCode)
+                else str(fail_code)
+            )
+        self._emit(outcome, outcome_msg, emit_data or None)
         return outcome
 
     def _apply_patch_if_any(self, plan: Plan, steps: deque):
@@ -1018,15 +1045,65 @@ class Orchestrator:
         self._emit("patched", f"好的，改放到{describe(new_target)}。",
                    {"new_target": new_target})
 
+    def _object_xyz(self, object_id: str) -> Optional[list[float]]:
+        """当前物体世界系 xyz：优先世界快照，其次仿真 actor。"""
+        if not object_id:
+            return None
+        try:
+            snap = self.session.world.snapshot()
+        except Exception:  # noqa: BLE001
+            snap = []
+        for e in snap:
+            if e.get("id") != object_id:
+                continue
+            pos = (e.get("state") or {}).get("position")
+            if pos is None:
+                break
+            return [float(pos[0]), float(pos[1]), float(pos[2])]
+        objects = getattr(self.session.base_env, "objects", None) or {}
+        actor = objects.get(object_id)
+        if actor is None:
+            return None
+        try:
+            p = actor.pose.sp.p
+            return [float(p[0]), float(p[1]), float(p[2])]
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _record_pick_start(self, object_id: str) -> None:
+        journal = getattr(self.session, "pose_journal", None)
+        if journal is None or not object_id:
+            return
+        pos = self._object_xyz(object_id)
+        if pos is None:
+            return
+        journal.mark_pick_start(object_id, pos, logger=self.logger)
+
+    def _record_place_end(self, object_id: str, target_id: Optional[str]) -> None:
+        journal = getattr(self.session, "pose_journal", None)
+        if journal is None or not object_id:
+            return
+        pos = self._object_xyz(object_id)
+        if pos is None:
+            return
+        journal.mark_place_end(
+            object_id, pos, target_id=target_id, logger=self.logger)
+
     def _safe_cancel(self, plan: Plan):
         """取消的安全语义：夹着物体则放回拾取原位，再回安全高度。"""
         self.control.reset()
         held = self.session.world.grasped_id()
         try:
-            if held and plan.pickup_xy:
+            pickup_xy = plan.pickup_xy
+            if held and not pickup_xy:
+                journal = getattr(self.session, "pose_journal", None)
+                origin = journal.pick_origin(held) if journal is not None else None
+                if origin is not None:
+                    pickup_xy = (float(origin[0]), float(origin[1]))
+            if held and pickup_xy:
                 self._emit("say", f"我先把{describe(held)}放回原处。")
                 tcp_q = self.session.base_env.agent.tcp.pose.sp.q
-                x, y = plan.pickup_xy
+                x, y = pickup_xy
                 self.session.move_to_pose(sapien.Pose([x, y, CARRY_Z], tcp_q))
                 self.session.move_to_pose(sapien.Pose([x, y, 0.06], tcp_q))
                 self.session.open_gripper()

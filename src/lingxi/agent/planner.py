@@ -56,9 +56,11 @@ def make_plan(goal: TaskGoal, snapshot: list[dict]) -> Plan:
     # 易破/易碎或较重 → 已有轻柔轨迹（慢接近/慢移动/低位轻放）；夹爪仍仅开合，无力控
     soft = bool(attrs.get("breakable") or attrs.get("fragile"))
     heavy = attrs.get("weight") == "heavy"
-    gentle = soft or heavy
+    # 质检成品盒密排：默认轻柔，降低扫邻/弹飞概率（不标 breakable，避免 UI「易破」）
+    is_package = str(goal.object_id).startswith("package_")
+    gentle = soft or heavy or is_package
     soft_note = ("。我会轻柔夹取、轻拿轻放" if soft
-                 else ("。我会轻拿轻放" if heavy else ""))
+                 else ("。我会轻拿轻放" if (heavy or is_package) else ""))
 
     if goal.action.value == "pick":
         steps.append(PlanStep("pick", {"object_id": goal.object_id,

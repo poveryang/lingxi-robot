@@ -137,6 +137,7 @@ class ModelDetector:
             if det is None:
                 continue
             det.confidence = conf
+            det.class_name = cname
             if conf >= self.conf:
                 high.append(det)
             elif conf >= CONF_LOW_MIN:

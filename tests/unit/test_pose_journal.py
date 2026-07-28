@@ -106,3 +106,49 @@ def test_t6_log_to_only_emits_moved_objects_with_old_and_new_positions():
     assert row["object_id"] == "apple_01"
     assert np.allclose(np.array(row["old_position"]), p0)
     assert np.allclose(np.array(row["new_position"]), p1)
+
+
+def test_mark_pick_start_and_place_end_with_logs():
+    start = _arr(0.16, -0.18, 0.03)
+    end = _arr(-0.20, -0.25, 0.04)
+    journal = PoseJournal(maxlen=8)
+    logger = _CaptureLogger()
+
+    journal.mark_pick_start("banana_01", start, logger=logger, ts=1.0)
+    assert np.allclose(journal.pick_origin("banana_01"), start)
+    assert journal.place_end("banana_01") is None
+
+    journal.mark_place_end(
+        "banana_01", end, target_id="left_bin_01", logger=logger, ts=2.0)
+    assert np.allclose(journal.place_end("banana_01"), end)
+    tr = journal.last_transfer("banana_01")
+    assert tr is not None
+    assert np.allclose(tr.start, start)
+    assert np.allclose(tr.end, end)
+    assert tr.target_id == "left_bin_01"
+
+    kinds = [r["kind"] for r in logger.rows]
+    assert kinds == ["pick_start", "place_end"]
+    assert logger.rows[0]["position"] == [0.16, -0.18, 0.03]
+    assert logger.rows[1]["target_id"] == "left_bin_01"
+    assert logger.rows[1]["start_position"] == [0.16, -0.18, 0.03]
+
+
+def test_pure_pick_keeps_start_without_end():
+    start = _arr(0.05, 0.0, 0.04)
+    journal = PoseJournal(maxlen=8)
+    journal.mark_pick_start("safe_can_01", start, ts=10.0)
+    assert np.allclose(journal.pick_origin("safe_can_01"), start)
+    assert journal.place_end("safe_can_01") is None
+    tr = journal.last_transfer("safe_can_01")
+    assert tr is not None and tr.end is None
+
+
+def test_reset_clears_pick_and_place_memory():
+    journal = PoseJournal(maxlen=8)
+    journal.mark_pick_start("apple_01", _arr(0.1, 0.0, 0.03), ts=1.0)
+    journal.mark_place_end("apple_01", _arr(0.0, 0.1, 0.03), ts=2.0)
+    journal.reset()
+    assert journal.pick_origin("apple_01") is None
+    assert journal.place_end("apple_01") is None
+    assert journal.last_transfer("apple_01") is None

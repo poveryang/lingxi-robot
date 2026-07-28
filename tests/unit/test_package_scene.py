@@ -59,11 +59,14 @@ def test_scene_registry_and_build_scene():
         inner_y = ok_ext[2] + ok_ext[3]
         assert max(inner_x, inner_y) >= 0.22
         assert min(inner_x, inner_y) >= 0.18
-        # 6 盒应保持平行整齐布局：同一 x，y 递增。
+        # 6 盒应保持平行整齐布局：同一 x，y 递增；邻间距 ≥0.10m 防夹散。
         ys = [float(PACKAGE_LAYOUT[oid][1]) for oid in PACKAGE_IDS]
         xs = [float(PACKAGE_LAYOUT[oid][0]) for oid in PACKAGE_IDS]
         assert max(xs) - min(xs) <= 1e-9
         assert ys == sorted(ys)
+        gaps = [ys[i + 1] - ys[i] for i in range(len(ys) - 1)]
+        assert all(g >= 0.099 for g in gaps)
+        assert env.unwrapped.GRASP_CLOSING_DIR == (1.0, 0.0, 0.0)
     finally:
         env.close()
 

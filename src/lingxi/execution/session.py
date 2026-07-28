@@ -27,6 +27,7 @@ from mani_skill.examples.motionplanning.panda.motionplanner import (
 )
 from mani_skill.utils.structs.pose import to_sapien_pose
 
+from lingxi.scene.pose_journal import PoseJournal
 from lingxi.scene.world_model import WorldModel
 from lingxi.skills.base import ControlHandle
 from lingxi.video import (
@@ -41,7 +42,8 @@ OPEN, CLOSED = 1, -1
 
 # mplib plan_screw 默认 qpos_step=0.1：近工作空间边缘会走出数百～上千航点，
 # 观感极慢（package 场景 OK/NG 盒角实测 screw n≈340–800）。先粗后细。
-_SCREW_QPOS_STEPS = (0.25, 0.15, 0.10)
+# 0.25 过粗时流水线持物易抖落；0.15 兼顾速度与稳定性。
+_SCREW_QPOS_STEPS = (0.15, 0.12, 0.10)
 # 单段轨迹航点软上限；超出则优先换策略 / 降采样，避免单次 place_in 三千步。
 _MAX_TRAJ_WAYPOINTS = 220
 
@@ -154,6 +156,7 @@ class RobotSession:
             print_env_info=False,
         )
         self.world = WorldModel(env)
+        self.pose_journal = PoseJournal()
         self.control = ControlHandle()
         self.gripper_state = OPEN
         self.capture_every = capture_every
@@ -448,11 +451,11 @@ class RobotSession:
         for _ in range(t):
             self._step(np.hstack([qpos, self.gripper_state]))
 
-    def open_gripper(self):
-        self.set_gripper(OPEN)
+    def open_gripper(self, t: int = 8):
+        self.set_gripper(OPEN, t=t)
 
-    def close_gripper(self):
-        self.set_gripper(CLOSED)
+    def close_gripper(self, t: int = 8):
+        self.set_gripper(CLOSED, t=t)
 
     def settle(self, t: int = 12):
         """保持当前位形空转若干步，等物理稳定（放置后必须调用再验证）。"""
@@ -468,6 +471,7 @@ class RobotSession:
         self.fault_queue.clear()
         if hasattr(self.world, "reset"):
             self.world.reset()
+        self.pose_journal.reset()
         self.settle(4)          # 刷新接触缓存，消除 is_grasping 误报
         self.capture_frame()    # 刷新 UI 画面
         self.frames.clear()     # 重置动作不进任务视频

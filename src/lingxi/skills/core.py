@@ -33,6 +33,7 @@ RELEASE_Z = 0.10    # 释放高度（壁沿 0.05 + 余量）
 GENTLE_RELEASE_Z = 0.075   # 轻放释放高度（易破/重物：贴近壁沿，落差减半）
 GENTLE_SLOW = 3            # 轻柔轨迹：每轨迹点保持仿真步数（慢接近/慢移动）
 GENTLE_SETTLE = 30         # 轻放后稳定步数
+GENTLE_GRIPPER_STEPS = 24  # 轻柔合拢：加长夹爪到位保持，减轻瞬时冲击
 FINGER_LENGTH = 0.025
 INSPECT_EYE_Z_OFFSET = 0.16
 INSPECT_TARGET_Z_OFFSET = 0.02
@@ -150,7 +151,7 @@ def _pick_once(session, object_id: str, attempt: int, target_position=None,
     # ---- DESCEND + GRASP（夹爪仅位置开合，无力控/无力矩伪称）----
     if not session.move_to_pose(grasp_pose, slow=slow):
         return _fail("pick", "descend", SkillErrorCode.PLAN_FAILED, "下降段规划失败")
-    session.close_gripper()
+    session.close_gripper(t=GENTLE_GRIPPER_STEPS if gentle else 8)
 
     grasp_ok = session.world.is_grasped(object_id)
     if grasp_ok and session.consume_fault("grasp_miss"):

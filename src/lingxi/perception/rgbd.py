@@ -43,6 +43,7 @@ class Detection:
     pixels: int = 0
     bbox: tuple = (0, 0, 0, 0)      # 像素 (x, y, w, h)，标注/UI 用
     confidence: float = 1.0         # 模型置信度；HSV 默认为 1
+    class_name: str | None = None   # YOLO 类名（如 gelatin_box）；展示优先于 shape
 
 
 @dataclass
@@ -265,7 +266,8 @@ def _default_det_tag(det: Detection, bound_oid: str | None) -> str:
     """无 tags 覆盖时的人可读标签（仍禁止直接暴露下划线内部 ID）。"""
     from lingxi.scene.catalog import detection_display_label
     return detection_display_label(
-        det.shape, getattr(det, "confidence", 1.0), bound_oid=bound_oid)
+        det.shape, getattr(det, "confidence", 1.0), bound_oid=bound_oid,
+        detector_class=getattr(det, "class_name", None))
 
 
 def annotate(frame: PerceptionFrame,

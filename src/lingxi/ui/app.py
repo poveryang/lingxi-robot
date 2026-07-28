@@ -292,6 +292,9 @@ class LingxiApp:
         from lingxi.voice.asr import WhisperASR
         from lingxi.voice.tts import create_tts
         self.asr = WhisperASR(logger=self.logger)   # 模型懒加载，启动不阻塞
+        threading.Thread(
+            target=self.asr.warm_start, daemon=True, name="asr-warm"
+        ).start()
         self.tts = create_tts(logger=self.logger)   # 默认 Piper 本地；edge 可回退
         # 流式麦克风 VAD 状态（点一次开启，停顿自动截句发送）
         self._vad_lock = threading.Lock()
@@ -776,7 +779,7 @@ class LingxiApp:
 
     @staticmethod
     def _status_conveyor_bins(snap: list) -> str:
-        """流水线右栏：废料盒 / 成品盒 各有什么、各几个。"""
+        """流水线右栏：物料盒（左/右）各有什么、各几个。"""
         defect_id, good_id = "defect_bin_01", "good_bin_01"
         by_bin: dict[str, list[str]] = {defect_id: [], good_id: []}
         for e in snap:
@@ -789,8 +792,8 @@ class LingxiApp:
 
         sections = []
         for bin_id, label in (
-            (defect_id, "废料盒（左）"),
-            (good_id, "成品盒（右）"),
+            (defect_id, "物料盒（左）"),
+            (good_id, "物料盒（右）"),
         ):
             oids = by_bin[bin_id]
             sections.append(
@@ -816,12 +819,8 @@ class LingxiApp:
         snap = orch.snapshot()
         scene_key = getattr(getattr(self, "spec", None), "key", "desk")
         if scene_key == "conveyor":
-            body = LingxiApp._status_conveyor_bins(snap)
-            llm = getattr(self, "llm", None)
-            llm_line = llm.local_ui_status() if llm is not None else ""
-            if llm_line:
-                return f"{body}\n\n{llm_line}"
-            return body
+            # 流水线右栏只展示料盒计数，不挂本地语音/LLM 就绪文字
+            return LingxiApp._status_conveyor_bins(snap)
         if scene_key == "package":
             trace_ids = set(PACKAGE_TRACE_ID_BY_OBJECT)
             package_rows_by_oid: dict[str, dict] = {}
@@ -838,7 +837,7 @@ class LingxiApp:
                 return []
 
             def _accept_qc_record(oid, routed_bin, photo_path) -> bool:
-                """入盒记录与纯 inspect（inspect_only / 有腕拍）均纳入统计与预览。"""
+                """入盒记录与纯 inspect（inspect_only / 有腕拍）均纳入统计与追溯。"""
                 if oid not in trace_ids:
                     return False
                 if routed_bin in package_bins:
@@ -899,84 +898,69 @@ class LingxiApp:
                 package_rows_by_oid.values(), key=lambda row: row.get("id", "")
             )
             summary = summarize_trace_rows(package_rows)
-            row_lines = [
-                f"- {row['id']}：{row['result']}" for row in package_rows
-                if row.get("id") and row.get("result")
-            ]
-            if not row_lines:
-                row_lines = ["- 暂无已处理成品盒（开始分拣后会显示追溯明细）。"]
 
-            photo_cells: list[str] = []
-            for row in package_rows:
+            # 逐件追溯 = 预览网格（图上已带编号/结果）；不再单开「实时预览」
+            trace_cells: list[str] = []
+            for row in package_rows[:6]:
+                caption = f"<strong>{row['id']}</strong>｜{row['result']}"
                 photo_path = row.get("photo_path")
-                if not isinstance(photo_path, str):
-                    continue
-                photo_file = Path(photo_path).expanduser()
-                if not photo_file.is_file():
-                    continue
-                photo_url = f"/gradio_api/file={photo_file.as_posix()}"
-                photo_cells.append(
-                    (
-                        f"<div><strong>{row['id']}</strong>｜{row['result']}<br>"
-                        f"<img src=\"{photo_url}\" alt=\"{row['id']}\" "
-                        "style=\"width:100%;max-height:120px;object-fit:cover;"
-                        "border-radius:6px;\"/></div>"
-                    )
-                )
-                if len(photo_cells) >= 6:
-                    break
-            while len(photo_cells) < 6:
-                photo_cells.append(
-                    '<div style="color:#666;">暂无照片</div>'
+                if isinstance(photo_path, str):
+                    photo_file = Path(photo_path).expanduser()
+                    if photo_file.is_file():
+                        photo_url = f"/gradio_api/file={photo_file.as_posix()}"
+                        trace_cells.append(
+                            f"<div>{caption}<br>"
+                            f"<img src=\"{photo_url}\" alt=\"{row['id']}\" "
+                            "style=\"width:100%;max-height:120px;object-fit:cover;"
+                            "border-radius:6px;\"/></div>"
+                        )
+                        continue
+                trace_cells.append(
+                    f"<div style=\"color:#666;\">{caption}<br>暂无照片</div>"
                 )
 
-            if package_rows:
+            if trace_cells:
+                if len(trace_cells) % 2:
+                    trace_cells.append('<div style="color:#666;"></div>')
                 gallery_rows = [
                     "<table style=\"width:100%;table-layout:fixed;border-collapse:separate;"
                     "border-spacing:6px 4px;\">"
                 ]
-                for idx in range(0, 6, 2):
+                for idx in range(0, len(trace_cells), 2):
                     gallery_rows.append("<tr>")
                     gallery_rows.append(
-                        f"<td style=\"width:50%;vertical-align:top;\">{photo_cells[idx]}</td>"
+                        f"<td style=\"width:50%;vertical-align:top;\">{trace_cells[idx]}</td>"
                     )
                     gallery_rows.append(
                         f"<td style=\"width:50%;vertical-align:top;\">"
-                        f"{photo_cells[idx + 1]}</td>"
+                        f"{trace_cells[idx + 1]}</td>"
                     )
                     gallery_rows.append("</tr>")
                 gallery_rows.append("</table>")
-                gallery = "\n".join(gallery_rows)
+                trace_body = "\n".join(gallery_rows)
             else:
-                gallery = "暂无实时预览（处理完成且生成照片后显示）。"
+                trace_body = "- 暂无已处理成品盒（开始分拣后会显示追溯明细）。"
 
-            body = (
+            return (
                 "**质检统计**\n"
                 f"- OK：{summary['ok_count']}\n"
                 f"- NG：{summary['ng_count']}\n\n"
-                "**逐件追溯（系统分配编号）**\n"
-                f"{chr(10).join(row_lines)}\n\n"
-                "**实时预览**\n"
-                f"{gallery}"
+                "**逐件追溯**\n"
+                f"{trace_body}"
             )
-        else:
-            # 编号仅按面板可见对象；料盒不进列表；不展示位置/inside/grasped
-            visible = [e for e in snap if e["id"] not in UI_STATUS_HIDDEN_IDS]
-            name_by_oid = display_names_for_ids([e["id"] for e in visible])
-            obj_lines = []
-            for e in visible:
-                tags = object_display_tags(e["id"], e.get("attributes") or {})
-                name = name_by_oid.get(e["id"], e["id"])
-                if tags:
-                    obj_lines.append(f"- {name}：{'｜'.join(tags)}")
-                else:
-                    obj_lines.append(f"- {name}")
-            body = "\n".join(obj_lines) if obj_lines else "当前没有可显示的场景对象。"
-        llm = getattr(self, "llm", None)
-        llm_line = llm.local_ui_status() if llm is not None else ""
-        if llm_line:
-            return f"{body}\n\n{llm_line}"
-        return body
+        # desk：编号仅按面板可见对象；料盒不进列表；不展示位置/inside/grasped
+        visible = [e for e in snap if e["id"] not in UI_STATUS_HIDDEN_IDS]
+        name_by_oid = display_names_for_ids([e["id"] for e in visible])
+        obj_lines = []
+        for e in visible:
+            tags = object_display_tags(e["id"], e.get("attributes") or {})
+            name = name_by_oid.get(e["id"], e["id"])
+            if tags:
+                obj_lines.append(f"- {name}：{'｜'.join(tags)}")
+            else:
+                obj_lines.append(f"- {name}")
+        # 桌面右栏只展示对象列表，不挂本地语音/LLM 就绪文字
+        return "\n".join(obj_lines) if obj_lines else "当前没有可显示的场景对象。"
 
     def _read_view_bundle(self) -> tuple[object, str, object]:
         """同代读取 (frame, status, percep)。混代或切换中返回占位。"""
@@ -1283,6 +1267,73 @@ class LingxiApp:
         )
         return "", self.history(), audio, sig
 
+    def _ingest_spoken_text(self, text: str, *, source: str = "spoken_text") -> bool:
+        """语音等价入口：打断在途任务 → 对话。返回 True 表示应对回复做 TTS。"""
+        text = (text or "").strip()
+        if not text:
+            return False
+        was_cancel = _looks_like_cancel(text)
+        # 有有效文本后再取消在途计划，并等到 idle 再提交，避免排队被 cancel 清空。
+        # 非取消口令勿 clear_ovd：否则 OVD「是的」前会把确认态清成 idle，再问一遍。
+        self.request_interrupt(
+            source=source, publish_ack=False, cancel_plan=True,
+            clear_ovd=was_cancel)
+        self._wait_plan_idle(8.0)
+        self._user_message(text)
+        if was_cancel or self._last_reply == CANCEL_ACK:
+            return False
+        return bool((self._last_reply or "").strip())
+
+    def _synthesize_last_reply(self, *, enqueue: bool = True) -> str | None:
+        """合成最近助手回复；若合成期间被打断则丢弃。
+
+        enqueue=True：交给 tick 的 ``_tts_out``（麦克风 Whisper 路径）。
+        enqueue=False：仅返回路径供 Gradio 事件直接写入 reply_audio（browser_asr）。
+        """
+        import time as _t
+        reply = (self._last_reply or "").strip()
+        if not reply:
+            return None
+        gen = self._tts_gen
+        path = self.tts.synthesize(reply)
+        if gen != self._tts_gen or not path:
+            return None
+        self._last_spoken = reply
+        if enqueue:
+            with self._interrupt_lock:
+                if gen != self._tts_gen:
+                    return None
+                self._tts_out.append(path)
+        elif gen != self._tts_gen:
+            return None
+        self._last_tts_at = _t.time()
+        return path
+
+    def spoken_text_message(self, text: str):
+        """浏览器 ASR 提交：与麦克风 Whisper 同一套对话 + TTS 播报。"""
+        try:
+            text = (text or "").strip()
+            self.logger.log("ui", "spoken_text", text=text[:120], n=len(text))
+            if not text:
+                return "", self.history(), gr.skip(), gr.skip()
+            should_speak = self._ingest_spoken_text(text)
+            hist = self.history()
+            if not should_speak:
+                audio, sig, _ = self._tts_stop_payload()
+                return "", hist, audio, sig
+            path = self._synthesize_last_reply(enqueue=False)
+            if path:
+                return "", hist, path, gr.skip()
+            return "", hist, gr.skip(), gr.skip()
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            self.logger.log(
+                "ui", "spoken_text_crash", error=repr(e),
+                traceback=traceback.format_exc())
+            self._append("assistant", "（语音入口出错，已记录日志，请重试）")
+            audio, sig, _ = self._tts_stop_payload()
+            return "", self.history(), audio, sig
+
     # ---------------- 语音输入（点按开麦 → 累积 → 再点停麦整段 ASR → 对话 → TTS） ----------------
     # 交互：点一次进语音模式并保持录音；再点一次才停录、识别并发送。不因静音自动截句/回灰。
     VAD_RMS_THRESHOLD = int(__import__("os").environ.get("LINGXI_VAD_RMS", 280))
@@ -1421,25 +1472,9 @@ class LingxiApp:
                     continue
                 # 有有效文本后再取消在途计划，并等到 idle 再提交，避免排队被 cancel 清空。
                 # 非取消口令勿 clear_ovd：否则 OVD「是的」前会把确认态清成 idle，再问一遍。
-                was_cancel = _looks_like_cancel(text)
-                self.request_interrupt(
-                    source="vad_utterance", publish_ack=False, cancel_plan=True,
-                    clear_ovd=was_cancel)
-                self._wait_plan_idle(8.0)
-                self._user_message(text)
-                # 取消口令不播报 ack，避免停播后立刻又出声
-                if was_cancel or self._last_reply == CANCEL_ACK:
-                    continue
-                gen = self._tts_gen
-                tts_path = self.tts.synthesize(self._last_reply)
-                if gen != self._tts_gen:
-                    continue  # 合成期间被打断，丢弃旧音频
-                if tts_path:
-                    self._last_spoken = self._last_reply
-                    with self._interrupt_lock:
-                        if gen == self._tts_gen:
-                            self._tts_out.append(tts_path)
-                    self._last_tts_at = _t.time()
+                if not self._ingest_spoken_text(text, source="vad_utterance"):
+                    continue  # 取消口令等：不播报 ack
+                self._synthesize_last_reply()
             except Exception as e:  # noqa: BLE001 - 工作线程绝不允许死
                 import traceback
                 self.logger.log("ui", "voice_worker_crash", error=repr(e),
@@ -1837,6 +1872,21 @@ class LingxiApp:
         return self.history()
 
     # ---------------- 定时刷新（只读 + 事件搬运，不做重活） ----------------
+    @staticmethod
+    def _event_should_speak(ev) -> bool:
+        """执行事件是否语音播报。夹取失败只上屏、不播。"""
+        kind = getattr(ev, "kind", "") or ""
+        msg = getattr(ev, "message", "") or ""
+        data = getattr(ev, "data", None) or {}
+        if kind == "retry":
+            return False
+        err = data.get("error_code")
+        if err == "grasp_missed":
+            return False
+        if "抓取" in msg and ("未成功" in msg or "没有成功" in msg):
+            return False
+        return kind == "plan_failed" or "协助" in msg
+
     def _speak(self, text: str):
         """合成一段播报并送往前端（独立线程调用，不阻塞 tick）。"""
         gen = getattr(self, "_tts_gen", 0)
@@ -1874,7 +1924,7 @@ class LingxiApp:
                         continue
                 if ev.message and ev.kind != "video_saved":
                     self._append("assistant", ev.message)
-                    if ev.kind == "plan_failed" or "协助" in ev.message:
+                    if LingxiApp._event_should_speak(ev):
                         threading.Thread(target=self._speak, args=(ev.message,),
                                          daemon=True).start()
         self._maybe_ask_low_conf()
@@ -1893,39 +1943,12 @@ class LingxiApp:
         )
 
     def _maybe_ask_low_conf(self):
-        """O1：空闲且感知有低置信检测时，用相对空间话术主动问询（每会话最多一次）。"""
-        from lingxi.dialogue.manager import DialogueState
+        """低置信主动问询已关闭：入盒遮挡等常见误检不应打断演示对话。
 
-        ok, gen, orch, dm, snap = self._try_begin_control()
-        if not ok:
-            return
-        if getattr(self, "_low_conf_asked", False):
-            return
-        if orch.state != RobotState.IDLE:
-            return
-        if dm.state == DialogueState.WAITING_CLARIFICATION:
-            return
-        sess = orch.session
-        lows = getattr(sess.world, "last_low_conf", None) or []
-        if not lows:
-            return
-        det = lows[0]
-        label = getattr(det, "shape", None)
-        if label:
-            from lingxi.scene.catalog import cn_name
-            label = cn_name(label)
-        with self._dm_lock:
-            turn = dm.ask_low_conf(det.position, snap, guessed_label=label)
-
-            def _mark(_o):
-                return turn.reply
-
-            committed, payload = self._try_commit_control(gen, _mark)
-        if not committed:
-            return
-        self._low_conf_asked = True
-        self._append("assistant", turn.reply)
-        threading.Thread(target=self._speak, args=(turn.reply,), daemon=True).start()
+        原 O1 行为：空闲时见 last_low_conf 就问「那是什么」（如香蕉入盒后）。
+        用户要求不主动发问；仍保留方法与 tick 调用点，便于日后开关恢复。
+        """
+        return
 
 
 # ---------------------------------------------------------------------------
@@ -2559,23 +2582,18 @@ body.lingxi-voice-mode #lingxi-mic-face::after,
 #compose-box [data-testid="status-tracker"] {
   pointer-events: none !important;
 }
+/* 录音区声波：几何/配色对齐 Gradio 播报 WaveSurfer（barWidth=2, gap=2, 灰条） */
 #voice-waveform {
   display: none !important; flex: 1 1 0 !important;
   height: var(--lingxi-compose-h) !important; min-width: 0 !important;
   border: 0; border-radius: 0; background: #f7f8fa;
-  align-items: center; justify-content: flex-start; gap: 10px;
-  margin: 0 !important; padding: 0 12px !important;
+  align-items: center; justify-content: stretch; gap: 0;
+  margin: 0 !important; padding: 4px 8px !important;
   box-sizing: border-box !important;
 }
-.voice-wave-bars {
-  display: flex; align-items: center; gap: 3px; height: 28px; flex: 0 0 auto;
-}
-.voice-wave-bars i {
-  display: block; width: 3px; height: 5px; border-radius: 2px;
-  background: #07c160; transition: height 60ms linear;
-}
-.voice-wave-hint {
-  font-size: 12px; color: #667085; white-space: nowrap; user-select: none;
+#voice-wave-canvas {
+  display: block; width: 100% !important; height: 32px !important;
+  max-height: 32px !important; flex: 1 1 auto !important; min-width: 0 !important;
 }
 #voice-rms {
   display: none !important; width: 0 !important; height: 0 !important;
@@ -2585,6 +2603,10 @@ body.lingxi-voice-mode #lingxi-mic-face::after,
 /* 录音中：输入框换成声波，条高跟麦克风能量，便于确认「有没有在说话」 */
 body.lingxi-voice-mode #compose-box,
 #compose-input-half.lingxi-voice-mode #compose-box { display: none !important; }
+body.lingxi-voice-mode #compose-input-half,
+#compose-input-half.lingxi-voice-mode {
+  background: #f7f8fa !important;  /* 与播报半区同底 */
+}
 body.lingxi-voice-mode #voice-waveform,
 #compose-input-half.lingxi-voice-mode #voice-waveform {
   display: flex !important;
@@ -2667,16 +2689,85 @@ body.lingxi-voice-mode #voice-waveform,
   height: 100% !important; overflow: hidden !important;
 }
 #ptt-hint-wrap, #ptt-hint { display: none !important; }
-#btn-voice-commit {
-  display: none !important; width: 0 !important; height: 0 !important;
+#btn-voice-commit, #btn-browser-asr {
+  /* visible="hidden" 仍在 DOM；此处只做视觉隐藏，保留 JS .click() */
+  position: absolute !important; width: 1px !important; height: 1px !important;
   margin: 0 !important; padding: 0 !important; overflow: hidden !important;
-  position: absolute !important; pointer-events: none !important;
+  clip: rect(0, 0, 0, 0) !important; border: 0 !important;
+  opacity: 0 !important; pointer-events: none !important;
 }
 """
 
 UI_HEAD = """
 <script>
 (function () {
+  // 演示捷径：?browser_asr=1 或 localStorage.lingxi_browser_asr=1
+  // → 用浏览器/Mac 自带语音识别出字，再走同一文本通道；关掉即回服务器 Whisper。
+  function browserAsrEnabled() {
+    try {
+      if (new URLSearchParams(location.search).get("browser_asr") === "1") return true;
+      if (localStorage.getItem("lingxi_browser_asr") === "1") return true;
+    } catch (e) {}
+    return false;
+  }
+  // 劫持 getUserMedia：用 AnalyserNode 驱动声波（不依赖 Gradio RMS HTML 推送）
+  function installMicAnalyserHook() {
+    if (window.__lingxiMicHooked) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    window.__lingxiMicHooked = true;
+    var orig = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = function (constraints) {
+      return orig(constraints).then(function (stream) {
+        try {
+          if (constraints && constraints.audio) attachMicAnalyser(stream);
+        } catch (e) {}
+        return stream;
+      });
+    };
+  }
+  function attachMicAnalyser(stream) {
+    if (!stream) return;
+    try {
+      if (window.__lingxiMicStream === stream && window.__lingxiAnalyser) return;
+      if (window.__lingxiAudioCtx) {
+        try { window.__lingxiAudioCtx.close(); } catch (e) {}
+      }
+      var Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      var ctx = new Ctx();
+      var src = ctx.createMediaStreamSource(stream);
+      var analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.55;
+      src.connect(analyser);
+      window.__lingxiAudioCtx = ctx;
+      window.__lingxiAnalyser = analyser;
+      window.__lingxiMicStream = stream;
+      window.__lingxiAnalyserBuf = new Uint8Array(analyser.fftSize);
+    } catch (e) {}
+  }
+  function liveMicRms() {
+    var an = window.__lingxiAnalyser;
+    var buf = window.__lingxiAnalyserBuf;
+    if (!an || !buf) return null;
+    try {
+      if (window.__lingxiAudioCtx && window.__lingxiAudioCtx.state === "suspended") {
+        window.__lingxiAudioCtx.resume();
+      }
+      an.getByteTimeDomainData(buf);
+      var sum = 0;
+      for (var i = 0; i < buf.length; i++) {
+        var v = (buf[i] - 128) / 128;
+        sum += v * v;
+      }
+      // 映射到与服务端 int16 RMS 相近量级，复用同一套条高曲线
+      return Math.sqrt(sum / buf.length) * 4500;
+    } catch (e) {
+      return null;
+    }
+  }
+  installMicAnalyserHook();
+
   function stopReplyAudio() {
     var root = document.getElementById("reply-audio");
     if (!root) return;
@@ -2723,22 +2814,78 @@ UI_HEAD = """
     }
     if (root.lastElementChild !== face) root.appendChild(face);
   }
+  function voiceWaveAccent() {
+    var v = getComputedStyle(document.documentElement)
+      .getPropertyValue("--color-accent").trim();
+    return v || "#ff7c00";
+  }
+  function fillRoundRect(ctx, x, y, w, h, r) {
+    var rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+    ctx.fill();
+  }
   function applyVoiceBars(rms) {
-    var bars = document.querySelectorAll("#voice-waveform .voice-wave-bars i");
-    if (!bars.length) return;
+    // 与播报侧 WaveSurfer 一致：barWidth=2, barGap=2, barRadius=2,
+    // waveColor=rgba(128,128,128,0.5)，近端用 accent 作 progress。
+    var canvas = document.getElementById("voice-wave-canvas");
+    if (!canvas) return;
+    var wrap = document.getElementById("voice-waveform");
+    var cssW = Math.max(
+      40, (wrap && wrap.clientWidth) || canvas.clientWidth || 200);
+    var cssH = 32;
+    var dpr = window.devicePixelRatio || 1;
+    var pw = Math.floor(cssW * dpr), ph = Math.floor(cssH * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
+    canvas.style.width = cssW + "px";
+    canvas.style.height = cssH + "px";
+    var ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    var barW = 2, gap = 2, step = barW + gap;
+    var n = Math.max(8, Math.floor(cssW / step));
+    if (!window.__lingxiWaveLevels) window.__lingxiWaveLevels = [];
+    var buf = window.__lingxiWaveLevels;
+    if (!window.__lingxiVoiceOn) {
+      buf.length = 0;
+      return;
+    }
     // int16 RMS：安静约 <200，正常说话常 400–3000+
     var level = Math.max(0, Math.min(1, (rms - 80) / 2200));
-    for (var i = 0; i < bars.length; i++) {
-      var shape = 0.4 + 0.6 * Math.abs(Math.sin(i * 1.35 + level * 6.2));
-      var h = 4 + level * 24 * shape;
-      bars[i].style.height = h.toFixed(1) + "px";
-      bars[i].style.opacity = (0.45 + 0.55 * level).toFixed(2);
+    buf.push(level);
+    while (buf.length > n) buf.shift();
+    var mid = cssH / 2;
+    var accent = voiceWaveAccent();
+    for (var i = 0; i < n; i++) {
+      var idx = i - (n - buf.length);
+      var v = idx >= 0 ? buf[idx] : 0;
+      var h = Math.max(2, 2 + v * (cssH - 6));
+      var x = i * step;
+      var y = mid - h / 2;
+      var live = idx >= 0 && idx >= buf.length - 4 && v > 0.04;
+      ctx.fillStyle = live ? accent : "rgba(128, 128, 128, 0.5)";
+      fillRoundRect(ctx, x, y, barW, h, 2);
     }
   }
   function syncVoiceBarsFromRms() {
-    if (!window.__lingxiVoiceOn) return;
-    var el = document.getElementById("lingxi-voice-rms");
-    var rms = el ? parseFloat(el.getAttribute("data-rms") || "0") : 0;
+    if (!window.__lingxiVoiceOn) {
+      applyVoiceBars(0);
+      return;
+    }
+    var rms = liveMicRms();
+    if (rms == null) {
+      var el = document.getElementById("lingxi-voice-rms");
+      rms = el ? parseFloat(el.getAttribute("data-rms") || "0") : 0;
+    }
     if (!isFinite(rms)) rms = 0;
     applyVoiceBars(rms);
   }
@@ -2751,8 +2898,8 @@ UI_HEAD = """
     var root = document.getElementById("mic-audio");
     if (root) root.title = on ? "正在听，再按空格结束并发送" : "按空格开始语音";
     ensureMicFace();
-    if (on) syncVoiceBarsFromRms();
-    else applyVoiceBars(0);
+    if (!on) window.__lingxiWaveLevels = [];
+    syncVoiceBarsFromRms();
   }
   function micHasStop(root) {
     return !!(root && root.querySelector("button.stop-button, .stop-button"));
@@ -2790,6 +2937,150 @@ UI_HEAD = """
     var b = host.querySelector("button") || host;
     try { b.click(); } catch (e) {}
   }
+  function setComponentText(rootOrEl, text) {
+    var box = rootOrEl;
+    if (box && box.querySelector) {
+      box = box.querySelector("textarea") || box.querySelector("input") || box;
+    }
+    if (!box) return false;
+    try {
+      var proto = (box.tagName || "").toUpperCase() === "TEXTAREA"
+        ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      var desc = Object.getOwnPropertyDescriptor(proto, "value");
+      if (desc && desc.set) desc.set.call(box, text);
+      else box.value = text;
+      box.dispatchEvent(new Event("input", {bubbles: true}));
+      box.dispatchEvent(new Event("change", {bubbles: true}));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+  function submitTypedText(text) {
+    // 纯文本通道（无 TTS）；browser_asr 请用 submitSpokenText
+    text = (text || "").trim();
+    if (!text) return false;
+    var root = document.getElementById("compose-box");
+    if (!setComponentText(root, text)) return false;
+    try {
+      var box = root.querySelector("textarea") || root.querySelector("input") || root;
+      var enter = new KeyboardEvent("keydown", {
+        key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true
+      });
+      box.dispatchEvent(enter);
+      var form = box.closest("form");
+      if (form && form.requestSubmit) form.requestSubmit();
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+  function submitSpokenText(text) {
+    // 浏览器 ASR → 填主输入框 → 点隐藏按钮走 spoken_text_message（对话 + TTS）
+    // 注意：勿用 visible=False 的独立 Textbox（Gradio 不渲染，设值无效）。
+    text = (text || "").trim();
+    if (!text) return false;
+    var compose = document.getElementById("compose-box");
+    if (!setComponentText(compose, text)) return false;
+    setTimeout(function () {
+      var host = document.getElementById("btn-browser-asr");
+      var b = host && (host.querySelector("button") || host);
+      if (!b) {
+        console.warn("[lingxi] btn-browser-asr missing; fallback typed submit");
+        submitTypedText(text);
+        return;
+      }
+      try { b.click(); } catch (e) { submitTypedText(text); }
+    }, 120);
+    return true;
+  }
+  function browserSpeechRecognition() {
+    return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  }
+  // 浏览器/Mac 识别：说完停顿约 1.1s 自动断句提交（仍可再按空格手动结束）
+  var BROWSER_ASR_SILENCE_MS = 1100;
+  function clearBrowserAsrSilenceTimer() {
+    if (window.__lingxiBrowserSilenceTimer) {
+      clearTimeout(window.__lingxiBrowserSilenceTimer);
+      window.__lingxiBrowserSilenceTimer = null;
+    }
+  }
+  function finishBrowserAsrUtterance() {
+    if (!window.__lingxiVoiceOn || !browserAsrEnabled()) return;
+    var text = (window.__lingxiBrowserText || "").trim();
+    if (!text) return;
+    applyVoiceClass(false);
+    stopBrowserAsr(true);
+  }
+  function armBrowserAsrSilenceCommit() {
+    clearBrowserAsrSilenceTimer();
+    window.__lingxiBrowserSilenceTimer = setTimeout(function () {
+      window.__lingxiBrowserSilenceTimer = null;
+      finishBrowserAsrUtterance();
+    }, BROWSER_ASR_SILENCE_MS);
+  }
+  function stopBrowserAsr(submit) {
+    clearBrowserAsrSilenceTimer();
+    var rec = window.__lingxiBrowserRec;
+    var text = (window.__lingxiBrowserText || "").trim();
+    window.__lingxiBrowserText = "";
+    window.__lingxiBrowserHeard = false;
+    if (rec) {
+      try { rec.onresult = null; rec.onerror = null; rec.onend = null; } catch (e) {}
+      try { rec.stop(); } catch (e) {}
+      window.__lingxiBrowserRec = null;
+    }
+    if (submit && text) {
+      setTimeout(function () { submitSpokenText(text); }, 40);
+    }
+    return text;
+  }
+  function startBrowserAsr() {
+    var Ctor = browserSpeechRecognition();
+    if (!Ctor) {
+      window.__lingxiBrowserText = "";
+      return false;
+    }
+    stopBrowserAsr(false);
+    var rec = new Ctor();
+    rec.lang = "zh-CN";
+    rec.continuous = true;
+    rec.interimResults = true;
+    window.__lingxiBrowserText = "";
+    window.__lingxiBrowserHeard = false;
+    rec.onresult = function (ev) {
+      var out = "";
+      for (var i = 0; i < ev.results.length; i++) {
+        out += ev.results[i][0].transcript || "";
+      }
+      window.__lingxiBrowserText = out;
+      if (out.trim()) {
+        window.__lingxiBrowserHeard = true;
+        // 每次有新字都重置静音计时：停顿 BROWSER_ASR_SILENCE_MS 即断句
+        armBrowserAsrSilenceCommit();
+      }
+    };
+    rec.onerror = function () {};
+    rec.onend = function () {
+      // Chrome/Mac 常在一句话说完后自行 end；有字则直接提交
+      if (!window.__lingxiVoiceOn || !browserAsrEnabled()) return;
+      if ((window.__lingxiBrowserText || "").trim()) {
+        finishBrowserAsrUtterance();
+      }
+    };
+    try {
+      rec.start();
+      window.__lingxiBrowserRec = rec;
+      // 单独拉一条麦流给声波（不点 Gradio 录制，避免与系统识别抢设备）
+      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        navigator.mediaDevices.getUserMedia({audio: true}).then(attachMicAnalyser)
+          .catch(function () {});
+      }
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
   function tryClickStop(root) {
     var stop = root && root.querySelector("button.stop-button, .stop-button");
     if (!stop) return false;
@@ -2809,6 +3100,19 @@ UI_HEAD = """
     if (!root) return;
     // 以本地态为准，不跟 DOM stop（流式重绘会短暂弄丢，导致「再按空格变开录」）
     var ending = !!window.__lingxiVoiceOn;
+    if (browserAsrEnabled()) {
+      if (ending) {
+        applyVoiceClass(false);
+        stopBrowserAsr(true);
+      } else {
+        applyVoiceClass(true);
+        if (!startBrowserAsr()) {
+          applyVoiceClass(false);
+          alert("当前浏览器不支持语音识别。请用 Chrome/Edge，或改回服务器 Whisper（去掉 ?browser_asr=1）。");
+        }
+      }
+      return;
+    }
     if (ending) {
       applyVoiceClass(false);
       if (!tryClickStop(root)) {
@@ -2834,7 +3138,14 @@ UI_HEAD = """
     var root = document.getElementById("mic-audio");
     if (!root || root.__lingxiMicClickBound) return;
     root.__lingxiMicClickBound = true;
-    root.addEventListener("click", function () {
+    root.addEventListener("click", function (ev) {
+      if (browserAsrEnabled()) {
+        // 浏览器 ASR 模式：完全接管，阻止 Gradio 原生麦
+        ev.preventDefault();
+        ev.stopPropagation();
+        toggleMicFromUser();
+        return;
+      }
       // 与空格同一套本地态切换（点击穿透到原生按钮前先更新 UI）
       var ending = !!window.__lingxiVoiceOn;
       applyVoiceClass(!ending);
@@ -2926,8 +3237,8 @@ UI_HEAD = """
     watchTtsStop();
     bindMicFaceObserver();
   }, 500);
-  // 声波条跟流式 RMS（约 0.3s 一跳）；比 500ms 态同步更密一点
-  setInterval(syncVoiceBarsFromRms, 80);
+  // 声波跟浏览器 Analyser（优先）/ 服务端 RMS；比 500ms 态同步更密
+  setInterval(syncVoiceBarsFromRms, 50);
 })();
 </script>
 """
@@ -3076,10 +3387,8 @@ def build_app(seed: int = 42) -> gr.Blocks:
                     lines=1, max_lines=1, interactive=True,
                 )
                 gr.HTML(
-                    '<div class="voice-wave-bars" aria-label="正在听">'
-                    + '<i></i>' * 12
-                    + '</div><span class="voice-wave-hint">'
-                    '正在听，对着麦克风说话 · 再按空格发送</span>',
+                    '<canvas id="voice-wave-canvas" width="320" height="32" '
+                    'aria-label="正在听"></canvas>',
                     elem_id="voice-waveform",
                 )
             with gr.Column(elem_id="reply-audio-half", scale=1):
@@ -3109,10 +3418,19 @@ def build_app(seed: int = 42) -> gr.Blocks:
 
         # 隐藏保底：空格停录时若 stop_recording 丢事件，JS 点此提交缓冲
         voice_commit_btn = gr.Button(
-            "voice-commit", elem_id="btn-voice-commit", visible=False)
+            "voice-commit", elem_id="btn-voice-commit", visible="hidden")
+        # 浏览器 ASR：读主输入框（常在 DOM）→ spoken 通道（对话 + TTS）
+        # 必须用 visible="hidden"：False 时 Gradio 不渲染，JS 无法 .click()
+        browser_asr_btn = gr.Button(
+            "browser-asr", elem_id="btn-browser-asr", visible="hidden")
 
         box.submit(
             app.user_message, box, [box, chat, reply_audio, tts_stop_sig])
+        browser_asr_btn.click(
+            app.spoken_text_message, box,
+            [box, chat, reply_audio, tts_stop_sig],
+            show_progress="hidden",
+        )
         # 流式累积 + 推 RMS；停麦走 stop_recording → voice_commit 整段识别发送。
         mic.stream(
             app.voice_stream, mic, voice_rms,

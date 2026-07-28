@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"chitchat\",\"reply_text\":\"我可以帮你抓取、移动、堆叠或放入盒子里的小物件，还能逐个质检。你试试说：把香蕉放进左边盒子。\"}",
+ "model": "deepseek-v4-flash",
+ "usage": 5601
+}

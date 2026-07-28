@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"clarify_answer\",\"object_query\":{\"category\":\"box\"}}",
+ "model": "deepseek-v4-flash",
+ "usage": 5735
+}

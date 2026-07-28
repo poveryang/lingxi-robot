@@ -12,8 +12,9 @@ from lingxi.agent.schemas import TargetQuery
 from lingxi.dialogue.resolver import Resolution, ResolutionStatus, describe, resolve_target
 
 # Schema 枚举 ↔ 表层词表（双语 token，非整句模板）
+# 废料盒=流水线左盒旧称（播报名已改为物料盒，但旧话术仍须能定边）
 _POSITION_TOKENS: dict[str, tuple[str, ...]] = {
-    "left": ("left", "左"),
+    "left": ("left", "左", "废料盒", "废料"),
     "right": ("right", "右"),
 }
 _COLOR_TOKENS: dict[str, tuple[str, ...]] = {

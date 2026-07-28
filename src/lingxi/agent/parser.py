@@ -46,6 +46,8 @@ place_on_table（拿出来放回桌面）、inspect（腕拍留档，不搬运�
 - 若原句包含单数代词（"它/这个/那个"），只做标记 `contains_pronoun=true`；
   若包含复数代词（"它们/这些/那些/那两个/这两个"）标记 `contains_plural_pronoun=true`；
   不要在 JSON 里臆造 object_id，实际指代由程序侧确定性消解；
+  category/shape 只能填类别枚举（can/plate/box…），禁止把 safe_can_01、plate_01
+  等实例 ID 写入 category；若确需点名实例，用 object_id 字段；
 - 一句话包含多个任务（如"把A放X，把B放Y"）→ intent=task，tasks 数组按顺序列出每个子任务；
 - place_in/place_on/place_next_to/place_on_table 已包含抓取过程，不要拆成 pick+place 两个任务；\
 pick 只用于"拿起来/举着"这类只抓不放的指令；\
@@ -67,7 +69,8 @@ pick 只用于"拿起来/举着"这类只抓不放的指令；\
   [place_on+platform, inspect, place_in OK, place_in NG]（均 all_matching）；
 - 持续性任务（流水线场景说"把…都放进…"，或用户说"一直/持续/每当来一个就…"）\
 → standing=true（常驻规则，之后新出现的匹配物体也自动处理）；\
-流水线场景中按类别描述一类零件的放置指令（如"挂锁放到废料盒"、"夹钳放到成品盒"），\
+流水线场景中按类别描述一类零件的放置指令（如"挂锁放到左边物料盒"、"夹钳放到右边物料盒"，\
+亦兼容旧称废料盒/成品盒），\
 零件会源源不断到来，默认就是持续任务 → standing=true；\
 已有持续任务在跑时再下新的持续指令且未要求停旧规则 → standing_mode=append（默认也可省略），\
 照常输出 standing=true 任务（规则会追加，同类替换旧规则）；\
@@ -172,6 +175,10 @@ FEWSHOT = [
      '"reply_text":""}'),
     ("都移过去",
      '{"intent":"clarify_answer","select_all":true,"reply_text":""}'),
+    ("把流水线上的挂锁都放进左边物料盒",
+     '{"intent":"task","tasks":[{"action":"place_in","object_query":{"category":"padlock"},'
+     '"target_query":{"position_hint":"left"},"all_matching":true,"standing":true}],'
+     '"reply_text":""}'),
     ("把流水线上的挂锁都放进废料盒",
      '{"intent":"task","tasks":[{"action":"place_in","object_query":{"category":"padlock"},'
      '"target_query":{"position_hint":"left"},"all_matching":true,"standing":true}],'
@@ -284,6 +291,18 @@ def normalize_intent_json(raw: str, user_text: str,
     # 重复 position_hint：不静默 last-wins，降为未指定。
     _clear_duplicate_position_hints(data, meta.duplicates, meta)
 
+    # ObjectQuery.category 合法枚举（与 schemas.ObjectQuery 同步）
+    _VALID_OBJ_CATEGORIES = frozenset({
+        "box", "banana", "apple", "cube", "cup", "ball", "can", "plate",
+        "padlock", "foam_brick", "clamp", "part", "platform",
+    })
+    _VALID_OBJ_SHAPES = frozenset({
+        "box", "banana", "apple", "rubiks", "cup", "ball",
+        "padlock", "foam_brick", "wrench",
+        "cube", "cylinder", "can", "plate", "marker", "clamp",
+        "platform",
+    })
+
     def _fix_platform_reference(query: dict) -> dict:
         """中间/检视平台常被写成非法 category/object_id；归一成 category=platform。"""
         out = dict(query)
@@ -307,8 +326,63 @@ def normalize_intent_json(raw: str, user_text: str,
             out.setdefault("category", "platform")
         return out
 
+    def _coerce_leaked_instance_id(query: dict, *, id_key: str = "object_id") -> dict:
+        """LLM 把 safe_can_01/plate_01 误写入 category/shape → 迁到 id 并回填合法类别。
+
+        日志证据：ui_20260726_190820「把它放到盘子上」→ category=safe_can_01/plate_01
+        导致 Pydantic 校验失败、整句无法理解。
+        """
+        from lingxi.scene.catalog import OBJECT_META
+
+        out = dict(query)
+        leaked = None
+        for key in ("category", "shape"):
+            val = out.get(key)
+            if isinstance(val, str) and val in OBJECT_META:
+                leaked = val
+                break
+        if leaked is None:
+            return out
+        if not out.get(id_key):
+            out[id_key] = leaked
+        meta = OBJECT_META[leaked]
+        meta_cat = meta.get("category")
+        if meta_cat in _VALID_OBJ_CATEGORIES:
+            out["category"] = meta_cat
+        elif out.get("category") == leaked:
+            out.pop("category", None)
+        meta_shape = meta.get("shape")
+        if meta_shape in _VALID_OBJ_SHAPES:
+            if out.get("shape") in (None, leaked):
+                out["shape"] = meta_shape
+        elif out.get("shape") == leaked:
+            out.pop("shape", None)
+        return out
+
+    def _coerce_target_leaked_id(query: dict) -> dict:
+        """target_query 里误写的实例 ID（category=left_bin_01）→ target_id。"""
+        from lingxi.scene.catalog import OBJECT_META
+
+        out = dict(query)
+        for key in ("category", "shape", "target_id"):
+            val = out.get(key)
+            if not (isinstance(val, str) and val in OBJECT_META):
+                continue
+            if key != "target_id":
+                out.setdefault("target_id", val)
+                out.pop(key, None)
+            meta = OBJECT_META[val]
+            ph = meta.get("position_hint")
+            if ph in ("left", "right") and not out.get("position_hint"):
+                out["position_hint"] = ph
+            color = meta.get("color")
+            if color in ("gray", "yellow") and not out.get("color"):
+                out["color"] = color
+            break
+        return out
+
     def _fix_object_query(query: dict) -> dict:
-        out = _fix_platform_reference(query)
+        out = _coerce_leaked_instance_id(_fix_platform_reference(query))
         # LLM 偶发把 is_ng 写成字符串
         if "is_ng" in out and not isinstance(out["is_ng"], bool):
             val = out["is_ng"]
@@ -346,21 +420,65 @@ def normalize_intent_json(raw: str, user_text: str,
         for task in data.get("tasks") or []:
             if not isinstance(task, dict):
                 continue
+            def _is_plate_query(q: dict | None) -> bool:
+                if not isinstance(q, dict):
+                    return False
+                if q.get("category") == "plate" or q.get("shape") == "plate":
+                    return True
+                oid = q.get("object_id") or q.get("target_id")
+                return isinstance(oid, str) and (
+                    oid == "plate_01" or oid.startswith("plate_")
+                )
+
+            # 盘子是叠放参照物不是料盒：place_in(+target 或误写的 reference)→ place_on
+            # 日志：ui_20260726_192210「把它放到盘子里面去」被标成 place_in +
+            # reference_query=plate，空 target → 误问「哪个盒子」
             if task.get("action") == "place_in":
                 target = task.get("target_query")
-                if (isinstance(target, dict)
-                        and (target.get("category") == "plate"
-                             or target.get("shape") == "plate")):
+                ref0 = task.get("reference_query")
+                plate_src = (target if _is_plate_query(target)
+                             else ref0 if _is_plate_query(ref0) else None)
+                if plate_src is not None:
+                    plate_ref: dict[str, Any] = {"category": "plate"}
+                    oid = plate_src.get("object_id") or plate_src.get("target_id")
+                    if isinstance(oid, str) and oid.startswith("plate"):
+                        plate_ref["object_id"] = oid
                     task["action"] = "place_on"
-                    task["reference_query"] = {"category": "plate"}
+                    task["reference_query"] = plate_ref
                     task.pop("target_query", None)
             ref = task.get("reference_query")
             if isinstance(ref, dict):
-                task["reference_query"] = _fix_platform_reference(ref)
+                task["reference_query"] = _coerce_leaked_instance_id(
+                    _fix_platform_reference(ref))
             objq = task.get("object_query")
             if isinstance(objq, dict):
                 task["object_query"] = _coerce_guest_cube_query(
                     _fix_object_query(objq), text)
+            tq = task.get("target_query")
+            if isinstance(tq, dict):
+                task["target_query"] = _coerce_target_leaked_id(tq)
+            # 流水线料盒：播报名已改为物料盒；旧称废料盒/成品盒仍可从原文定左右
+            if task.get("action") == "place_in":
+                tq = task.get("target_query")
+                if not isinstance(tq, dict):
+                    tq = {}
+                    task["target_query"] = tq
+                if not (tq.get("position_hint") or tq.get("color")
+                        or tq.get("target_id")):
+                    if any(m in text for m in (
+                        "废料盒", "左边物料盒", "左侧物料盒",
+                        "左边的物料盒", "左物料盒",
+                    )):
+                        tq["position_hint"] = "left"
+                    elif any(m in text for m in (
+                        "右边物料盒", "右侧物料盒",
+                        "右边的物料盒", "右物料盒",
+                    )):
+                        tq["position_hint"] = "right"
+                    elif ("成品盒" in text
+                          and any(m in text for m in (
+                              "夹钳", "泡棉", "挂锁", "流水", "零件"))):
+                        tq["position_hint"] = "right"
             # 「提/拿/抓起来」被误标成 inspect → pick（魔方指认前常见）
             if (task.get("action") == "inspect"
                     and any(m in text for m in ("提起来", "拿起来", "抓起来", "捡起来"))

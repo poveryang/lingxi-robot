@@ -32,6 +32,8 @@ def test_status_panel_desk_path_keeps_existing_output_semantics():
     assert "- 罐头：⚠重" in text
     assert "- 盘子：⚠易碎" in text
     assert "质检统计" not in text
+    assert "本地语音识别就绪" not in text
+    assert "本地语言模型就绪" not in text
 
 
 def test_status_panel_package_includes_counts_trace_id_and_ng():
@@ -60,17 +62,20 @@ def test_status_panel_package_includes_counts_trace_id_and_ng():
 
     assert "- OK：1" in text
     assert "- NG：1" in text
-    assert f"{ok_trace_id}：OK" in text
-    assert f"{ng_trace_id}：NG" in text
-    assert "逐件追溯（系统分配编号）" in text
-    assert "实时预览" in text
+    assert f"{ok_trace_id}" in text and "OK" in text
+    assert f"{ng_trace_id}" in text and "NG" in text
+    assert "**逐件追溯**" in text
+    assert "系统分配编号" not in text
+    assert "实时预览" not in text
+    assert "本地语音识别就绪" not in text
+    assert "本地语言模型就绪" not in text
     assert "场景对象" not in text
     assert "在线学习" not in text
     assert "<table" in text
 
 
 def test_status_panel_package_without_trace_data_shows_placeholder():
-    app = SimpleNamespace(spec=SimpleNamespace(key="package"), llm=None)
+    app = SimpleNamespace(spec=SimpleNamespace(key="package"), llm=None, asr=None)
     orch = SimpleNamespace(snapshot=lambda: [])
 
     text = LingxiApp._status_from_orch(app, orch)
@@ -78,7 +83,9 @@ def test_status_panel_package_without_trace_data_shows_placeholder():
     assert "- OK：0" in text
     assert "- NG：0" in text
     assert "暂无已处理成品盒" in text
-    assert "暂无实时预览" in text
+    assert "暂无实时预览" not in text
+    assert "本地语音识别就绪" not in text
+    assert "本地语言模型就绪" not in text
 
 
 def test_status_panel_package_reads_bounded_deque_records():
@@ -116,7 +123,8 @@ def test_status_panel_visibility_and_titles_per_scene():
 
 
 def test_status_panel_conveyor_shows_bin_counts_by_type():
-    app = SimpleNamespace(spec=SimpleNamespace(key="conveyor"), llm=None)
+    asr = SimpleNamespace(ui_status=lambda: "本地语音识别就绪")
+    app = SimpleNamespace(spec=SimpleNamespace(key="conveyor"), llm=None, asr=asr)
     orch = SimpleNamespace(
         snapshot=lambda: [
             {"id": "part_padlock_01", "state": {"inside": "defect_bin_01"}},
@@ -128,30 +136,51 @@ def test_status_panel_conveyor_shows_bin_counts_by_type():
         ]
     )
     text = LingxiApp._status_from_orch(app, orch)
-    assert "**废料盒（左）** · 2 件" in text
+    assert "**物料盒（左）** · 2 件" in text
     assert "- 挂锁 ×2" in text
-    assert "**成品盒（右）** · 1 件" in text
+    assert "**物料盒（右）** · 1 件" in text
     assert "- 夹钳" in text
+    assert "本地语音识别就绪" not in text
+    assert "本地语言模型就绪" not in text
+    assert "废料盒" not in text and "成品盒" not in text
     assert "场景对象" not in text
     assert "质检统计" not in text
 
 
 def test_status_panel_conveyor_empty_bins_placeholder():
-    app = SimpleNamespace(spec=SimpleNamespace(key="conveyor"), llm=None)
+    app = SimpleNamespace(spec=SimpleNamespace(key="conveyor"), llm=None, asr=None)
     orch = SimpleNamespace(snapshot=lambda: [])
     text = LingxiApp._status_from_orch(app, orch)
-    assert "**废料盒（左）** · 0 件" in text
-    assert "**成品盒（右）** · 0 件" in text
+    assert "**物料盒（左）** · 0 件" in text
+    assert "**物料盒（右）** · 0 件" in text
     assert "（空）" in text
 
 
+def test_event_should_not_speak_grasp_missed():
+    from lingxi.execution.orchestrator import ExecEvent
+
+    assert LingxiApp._event_should_speak(
+        ExecEvent("retry", "第一次抓取没有成功，我会调整接近位置并重试一次.")
+    ) is False
+    assert LingxiApp._event_should_speak(
+        ExecEvent(
+            "plan_failed",
+            "第 2 次抓取挂锁未成功。需要你的协助。",
+            {"error_code": "grasp_missed"},
+        )
+    ) is False
+    assert LingxiApp._event_should_speak(
+        ExecEvent("plan_failed", "运动规划失败。需要你的协助。")
+    ) is True
+
+
 def test_status_panel_package_includes_inspect_only_in_stats_and_preview(tmp_path):
-    """纯 inspect 写入 routed_bin=inspect_only，也应进质检统计与实时预览。"""
+    """纯 inspect 写入 routed_bin=inspect_only，也应进质检统计与逐件追溯图。"""
     ok_oid = next(oid for oid in PACKAGE_IDS if not is_ng(oid))
     ng_oid = next(oid for oid in PACKAGE_IDS if is_ng(oid))
     photo = tmp_path / "inspect.png"
     photo.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
-    app = SimpleNamespace(spec=SimpleNamespace(key="package"), llm=None)
+    app = SimpleNamespace(spec=SimpleNamespace(key="package"), llm=None, asr=None)
     orch = SimpleNamespace(
         snapshot=lambda: [],
         trace_records=[
@@ -173,7 +202,9 @@ def test_status_panel_package_includes_inspect_only_in_stats_and_preview(tmp_pat
     assert "- OK：1" in text
     assert "- NG：1" in text
     assert "PKG-" in text
-    assert "实时预览" in text
+    assert "**逐件追溯**" in text
+    assert "实时预览" not in text
+    assert "系统分配编号" not in text
     assert "<table" in text
     assert "inspect_only" not in text or "OK" in text  # 展示用 OK/NG，不暴露内部 bin 名
     assert f"/gradio_api/file={photo.as_posix()}" in text

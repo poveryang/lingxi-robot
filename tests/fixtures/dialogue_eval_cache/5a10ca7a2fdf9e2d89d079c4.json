@@ -1,0 +1,5 @@
+{
+ "content": "{\n  \"intent\": \"task\",\n  \"tasks\": [\n    {\n      \"action\": \"place_in\",\n      \"object_query\": {\n        \"color\": \"red\"\n      },\n      \"target_query\": {\n        \"position_hint\": \"right\"\n      }\n    }\n  ],\n  \"reply_text\": \"\"\n}",
+ "model": "deepseek-v4-flash",
+ "usage": 5763
+}

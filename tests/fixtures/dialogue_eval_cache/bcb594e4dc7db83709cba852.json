@@ -1,0 +1,5 @@
+{
+ "content": "{\"intent\":\"task\",\"tasks\":[{\"action\":\"place_on_table\",\"object_query\":{\"color\":\"red\",\"category\":\"apple\"}}],\"contains_pronoun\":true}",
+ "model": "deepseek-v4-flash",
+ "usage": 5886
+}

@@ -205,7 +205,8 @@ class TestStandingLanguage:
         assert turn.standing_rule.target_id == "defect_bin_01"
         assert turn.standing_rule.object_query.category == "padlock"
         assert turn.standing_rule.zone is not None
-        assert "停止" in turn.reply  # 告知用户可随时叫停
+        assert "物料盒" in turn.reply
+        assert "废料盒" not in turn.reply
 
     def test_typed_place_defaults_to_standing_on_conveyor(self):
         """流水线场景按类放置（2026-07-17 用户实测话术）应默认解析为常驻规则。"""
@@ -222,7 +223,7 @@ class TestStandingLanguage:
         from lingxi.dialogue.manager import DialogueManager
         from lingxi.scene.registry import SCENES
         dm = DialogueManager(scene=SCENES["conveyor"])
-        dm.standing_desc = ["挂锁 → 左边的废料盒", "泡棉块 → 右边的成品盒"]
+        dm.standing_desc = ["挂锁 → 左边的物料盒", "泡棉块 → 右边的物料盒"]
         turn = dm.handle("现在把挂锁放到黄色盒子，泡棉块放到灰色盒子",
                          self._conveyor_snapshot())
         got = {(r.object_query.category, r.target_id) for r in turn.standing_rules}

@@ -218,12 +218,20 @@ def test_layout_css_single_aux_equal_height_aspect_ratio():
         "__lingxiVoiceOn", "lingxi-mic-breathe", "applyVoiceClass",
         "lingxi-mic-face", "ensureMicFace", "bindMicClickSync", "micHasStop",
         "bindSpaceToggle", "toggleMicFromUser",
+        "browserAsrEnabled", "liveMicRms", "installMicAnalyserHook",
+        "armBrowserAsrSilenceCommit", "BROWSER_ASR_SILENCE_MS",
+        "submitSpokenText", "btn-browser-asr",
     ):
         assert needle in UI_HEAD or needle in UI_CSS, needle
     # 采集布局 class 由后端相位驱动，禁止前端猜取消按钮（会闪烁）
     assert "updateLearningLayout" not in UI_HEAD
     assert "isGradioVisible" not in UI_HEAD
     src = ui_app.Path(ui_app.__file__).read_text(encoding="utf-8")
+    assert "spoken_text_message" in src
+    assert "submitSpokenText" in UI_HEAD
+    assert 'elem_id="btn-browser-asr"' in src
+    assert 'visible="hidden"' in src
+    assert "browser-asr-box" not in src
     assert "_learning_panel_classes" in src
     # 列表/训练视图禁止无差异定时刷；仅签名变化才 gr.update
     assert "_learn_tick_sig" in src
@@ -294,6 +302,10 @@ def test_layout_css_single_aux_equal_height_aspect_ratio():
         re.S,
     ), "voice waveform must show while recording"
     assert "syncVoiceBarsFromRms" in UI_HEAD
+    assert "voice-wave-canvas" in UI_HEAD or "voice-wave-canvas" in (
+        ui_app.Path(ui_app.__file__).read_text(encoding="utf-8"))
+    assert "voice-wave-bars" not in UI_CSS
+    assert "rgba(128, 128, 128, 0.5)" in UI_HEAD
     assert "lingxi-voice-rms" in UI_HEAD or "lingxi-voice-rms" in (
         ui_app.Path(ui_app.__file__).read_text(encoding="utf-8"))
     assert re.search(

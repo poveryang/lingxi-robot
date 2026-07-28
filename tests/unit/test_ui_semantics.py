@@ -137,6 +137,17 @@ def test_low_conf_closed_detection_name_pct_not_suspected_or_instance():
     assert "safe_can" not in can_lo
     assert "疑似" not in can_lo
 
+    # gelatin_box 语义 shape=box；入盒遮挡常 <0.90，不得显示成「盒子」
+    gel_lo = detection_display_label(
+        "box", 0.80, bound_oid="gelatin_box_01",
+        name_by_oid={"gelatin_box_01": "果冻"})
+    assert gel_lo == "果冻（80%）"
+    assert "盒子" not in gel_lo
+    gel_unbound = detection_display_label(
+        "box", 0.80, detector_class="gelatin_box")
+    assert gel_unbound == "果冻（80%）"
+    assert "盒子" not in gel_unbound
+
 
 def test_annotate_low_conf_yellow_high_conf_green():
     high = Detection("red", np.zeros(3), shape="apple",

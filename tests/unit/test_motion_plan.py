@@ -11,7 +11,8 @@ from lingxi.simulation.package_scene import OK_BIN_ID
 
 
 def test_plan_to_pose_prefers_coarse_screw_and_logs():
-    assert _SCREW_QPOS_STEPS[0] >= 0.2
+    assert _SCREW_QPOS_STEPS[0] >= 0.12
+    assert _SCREW_QPOS_STEPS[0] <= 0.18
     _, env, session = build_scene("package", seed=42)
     events: list[dict] = []
     session.motion_listeners.append(events.append)

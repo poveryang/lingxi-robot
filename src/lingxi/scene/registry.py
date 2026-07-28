@@ -44,10 +44,10 @@ SCENES: dict[str, SceneSpec] = {
         cn_name="工业流水线",
         description=(
             "工业流水线场景：传送带持续送来挂锁（缺陷件）和夹钳/泡棉等合格件，"
-            "左边是灰色废料盒，右边是黄色成品盒。用户下达持续分拣规则"
-            "（如'把挂锁都放进废料盒'）时应视为常驻任务（standing=true）；"
-            "说'别再抓挂锁改把夹钳放进黄盒'时应原子替换规则（standing_mode=replace）。"),
-        ui_hint="试试：把流水线上的挂锁都挑到废料盒里（下达后自动持续分拣，可随时说停止）。",
+            "左边是灰色物料盒，右边是黄色物料盒。用户下达持续分拣规则"
+            "（如'把挂锁都放进左边物料盒'）时应视为常驻任务（standing=true）；"
+            "说'别再抓挂锁改把夹钳放进右边物料盒'时应原子替换规则（standing_mode=replace）。"),
+        ui_hint="试试：把流水线上的挂锁都挑到左边物料盒里（下达后自动持续分拣，可随时说停止）。",
         continuous=True,
         narration="concise",
         # conveyor_hw_v2：VIS-01 r4 冻结前视角采集、独立 holdout 过闸门。
