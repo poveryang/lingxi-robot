@@ -30,4 +30,6 @@ runs/segment/
 .DS_Store
 *.pt
 *.ts
+*.mov
 assets/textures/
+!assets/demo.mp4

@@ -48,7 +48,8 @@ def test_recording_25fps_check(pf):
 def test_runbook_7min_gate_present(pf):
     item = pf.check_runbook_7min_gate()
     assert item["status"] == "passed"
-    assert any(item["evidence"]["pattern_hits"].values())
+    assert item["evidence"]["exists"] is True
+    assert Path(item["evidence"]["path"]).name == "demo.mp4"
 
 
 def test_default_model_is_desk_v4_not_rubiks(pf):

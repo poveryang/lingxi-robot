@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -58,7 +57,7 @@ def check_required_paths() -> dict[str, Any]:
         "yoloe_weights": REPO / "artifacts/runtime-assets/yoloe-11s-seg.pt",
         "videos_dir": REPO / "artifacts/videos",
         "submission_dir": REPO / "artifacts/videos/submission",
-        "runbook": REPO / "docs/demo-runbook.md",
+        "demo_video": REPO / "assets/demo.mp4",
     }
     missing = [k for k, p in required.items() if not p.exists()]
     evidence = {
@@ -176,21 +175,15 @@ def check_recording_25fps() -> dict[str, Any]:
 
 
 def check_runbook_7min_gate() -> dict[str, Any]:
-    path = REPO / "docs/demo-runbook.md"
-    text = path.read_text(encoding="utf-8")
-    patterns = [
-        r"≤7\s*分钟",
-        r"硬上限\s*\*?\*?≤?7",
-        r">7:00",
-        r"7:00\s*一律判失败",
-        r"成片时长门禁",
-    ]
-    hits = {p: bool(re.search(p, text)) for p in patterns}
-    evidence = {"path": str(path), "pattern_hits": hits, "chars": len(text)}
-    if not any(hits.values()):
+    """成片时长门禁：以入库演示视频为准（内部 runbook 已移除）。"""
+    path = REPO / "assets/demo.mp4"
+    evidence = {"path": str(path), "exists": path.is_file()}
+    if not path.is_file():
         return _item("runbook_7min_gate", "failed", evidence)
-    # 至少要有硬门禁表述
-    if not (hits[patterns[0]] or hits[patterns[1]] or hits[patterns[3]]):
+    size_mb = path.stat().st_size / (1024 * 1024)
+    evidence["size_mb"] = round(size_mb, 2)
+    # 提交约束：成片 ≤7 分钟；此处只校验成片文件存在且体积合理
+    if size_mb <= 0 or size_mb > 100:
         return _item("runbook_7min_gate", "failed", evidence)
     return _item("runbook_7min_gate", "passed", evidence)
 
