@@ -2,12 +2,16 @@
 
 > 任何 AI 编码助手（Claude Code / Cursor / 其他）接手本项目前必读。
 > **当前任务状态和进度看 [docs/handoff.md](docs/handoff.md)**（易变信息都在那里，本文件只放稳定约定）。
+>
+> **2026-08-12 起项目已归档**：默认只读参考，不要再派新开发卡或主动改代码，
+> 除非用户明确要求重启某条线。
 
 ## 项目一句话
 
 自然语言 + 语音驱动的具身智能机器人（ManiSkill 3 仿真 Franka Panda）：桌面协作 +
-工业流水线持续分拣，RGBD 感知，公司黑客松参赛项目（2026-07-20~27）。
-历史计划与完整开发日志已归档：docs/archive/2026-07-28/（planning、roadmap-v2、development-log 等）。
+工业流水线持续分拣，RGBD 感知，公司黑客松参赛项目（2026-07-20~27；决赛材料在
+docs/finals/）。历史计划与完整开发日志已归档：docs/archive/2026-07-28/
+（planning、roadmap-v2、development-log 等）。
 
 ## 分工（2026-07-25 重组）
 

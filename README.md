@@ -2,6 +2,8 @@
 
 > 队名：Submarine ｜ 单人参赛 ｜ 2026 公司黑客松（已提交，tag `submission-rc1`）
 >
+> **状态：2026-08-12 起仓库已归档，仅作只读参考。**
+>
 > **心有灵犀，一语万象——一个听得懂、问得清、做得到、还能当场学会的机器人搭档。**
 
 灵犀是一套自然语言 + 语音驱动的具身智能系统：ManiSkill 3 物理仿真中的 Franka Panda
@@ -73,15 +75,14 @@ artifacts/                    # models / runtime-assets / dataset / logs / video
 docs/                         # 见 docs/README.md 索引；历史归档 docs/archive/
 ```
 
-## 状态（2026-07-28）
+## 状态（2026-08-12 归档）
 
 黑客松提交已完成：演示视频（≤7 分钟）+ 项目说明 PDF（`docs/submission/` 渲染）。
-开发阶段 A–H（环境基线 → 技能闭环 → 语言澄清 → 失败恢复 → UI → 多场景流水线 →
-RGBD 感知 → 语音）全部完成，此后又完成成品包装质检场景、开放词汇 + 在线增量学习、
-本地 LLM 接入与浏览器 ASR 通道。快速测试基线 435 passed。
+开发阶段 A–H 及后续质检场景、开放词汇 + 在线增量学习、本地 LLM、浏览器 ASR 均已收口。
+决赛 PPT 文稿见 [docs/finals/](docs/finals/)；概念演示见 `scripts/run_concept_demo.py`。
 
-入围后待启：现场长稳与降级演练（LIVE-OPS）、六面采集与增量训练产品化、
-Kitting 连续配料场景等，见 [docs/requirements-pool.md](docs/requirements-pool.md)。
+**本仓库已归档，不再主动开发。** 未做需求仍记在
+[docs/requirements-pool.md](docs/requirements-pool.md)，仅供日后重启参考。
 
 ## 常用命令
 

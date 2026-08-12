@@ -1,0 +1,32 @@
+# 概念演示：本地视频分段播放（无真机 / 无 USB / 无仿真渲染）
+#
+# 用法：
+#   1. 把手机录像拷到 video 路径（或改路径）
+#   2. 用播放器看时间轴，填 lower / raise 的起止秒（或帧号）
+#   3. uv run python scripts/run_concept_demo.py --port 7861
+#
+# 演示话术：
+#   - 开场画面停在「手臂举起」
+#   - 说「把手放下」→ 播报 + 播放放下段 → 停住
+#   - 说「把手举起来」→ 播报 + 播放举起段 → 结束
+
+video: artifacts/videos/concept_demo/arm_demo.mp4
+
+# 开场冻结帧：建议取「放下」片段的第一帧（手臂举起）
+# 优先用 seconds；若设 frames 则覆盖 seconds
+idle_raised:
+  seconds: 0.0
+
+# 「把手放下」播放区间 [start, end)，播完停在 end
+lower:
+  start_seconds: 0.0
+  end_seconds: 4.5
+  reply: "好的，把手放下。"
+
+# 「把手举起来」播放区间，播完演示结束
+raise:
+  start_seconds: 4.5
+  end_seconds: 9.0
+  reply: "好的，把手举起来。"
+
+done_reply: "好的，动作完成。"
