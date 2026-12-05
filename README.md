@@ -2,7 +2,7 @@
 
 > **心有灵犀，一语万象——一个听得懂、问得清、做得到、还能当场学会的机器人搭档。**
 >
-> 状态：2026-08-12 起仓库已归档，仅作只读参考。
+> 状态：开发中。2026-08-12 曾归档为只读，仓库现已恢复可写。
 
 ## 演示
 
@@ -43,6 +43,8 @@
 
 ```bash
 # 依赖 uv (https://docs.astral.sh/uv/)
+# toppra 0.6.3（mplib 的依赖）只有源码包。Ubuntu/Debian 需先安装：
+#   sudo apt install python3-dev build-essential
 uv sync
 
 # 环境自检：CUDA / Vulkan / SAPIEN 渲染 / ManiSkill

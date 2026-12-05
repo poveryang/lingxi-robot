@@ -13,6 +13,9 @@ from unittest.mock import MagicMock, patch
 import gradio.route_utils as route_utils
 import pytest
 
+# 仓库根：子进程必须在可导入的检出目录里跑，不能写死某台机器的绝对路径。
+_REPO = Path(__file__).resolve().parents[2]
+
 # import 不得安装补丁：先捕获真上游，再加载 app
 _REAL_UPSTREAM = route_utils.delete_files_created_by_app
 
@@ -176,7 +179,7 @@ def test_import_app_does_not_patch_route_utils():
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
-        cwd="/data/yjunj/lingxi-robot",
+        cwd=_REPO,
         capture_output=True,
         text=True,
         check=False,
